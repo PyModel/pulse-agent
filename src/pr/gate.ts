@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
+import { DEFAULT_MAX_TEXT_BYTES, readBoundedFile } from "../core/fs-guard.js";
 import { InputError, decide, fetchPrState, verifyPr } from "./gate-engine.js";
 import type { Gate, Target } from "./types.js";
 
@@ -23,8 +23,8 @@ export function evaluateOfflineGate(raw: string) {
   let data: unknown;
   try {
     data = JSON.parse(raw);
-  } catch (err) {
-    throw new InputError([`input: not JSON (${err instanceof Error ? err.message : String(err)})`]);
+  } catch {
+    throw new InputError(["input: not JSON"]);
   }
   return decide(data);
 }
@@ -38,8 +38,18 @@ export async function checkGate(
   signal: AbortSignal,
 ): Promise<Gate> {
   signal.throwIfAborted();
-  const raw = readFileSync(resolve(path), "utf8");
-  const data = JSON.parse(raw) as Record<string, unknown>;
+  const raw = readBoundedFile(resolve(path), DEFAULT_MAX_TEXT_BYTES);
+  let data: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new InputError(["input: must be a JSON object"]);
+    }
+    data = parsed as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof InputError) throw err;
+    throw new InputError(["input: not JSON"]);
+  }
   const decision = decide(data);
   if (data.repo !== target.repo || data.pr !== target.pr || data.head_sha !== head) {
     throw new Error("gate target mismatch");

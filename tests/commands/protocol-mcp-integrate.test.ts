@@ -2,16 +2,18 @@
 // Proves 100% JSON/NDJSON schema conformance across every CLI subcommand,
 // self-contained integration export, and end-to-end MCP server conformance.
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { IntegrateOutputSchema } from "../../src/commands/integrate.js";
-import { createPulseMcpServer } from "../../src/commands/mcp.js";
+import { createPulseMcpServer, shutdownPulseMcpServer } from "../../src/commands/mcp.js";
+import { runRunCommand } from "../../src/commands/run.js";
 import {
   DoctorOutputSchema,
+  ErrorOutputSchema,
   GateVerdictOutputSchema,
   GenerateDryRunOutputSchema,
   HistoryOutputSchema,
@@ -50,7 +52,7 @@ describe("100% CLI JSON/NDJSON Schema conformance & integrate", () => {
 
   afterEach(() => rmSync(cwd, { recursive: true, force: true }));
 
-  it("validates doctor, run --dry-run, run json, run ndjson, history, generate --dry-run, gate, and integrate", () => {
+  it("validates doctor, run --dry-run, run json, run ndjson, history, generate --dry-run, gate, and integrate", async () => {
     // doctor
     const doc = runCli(["doctor", "--repo", cwd, "--output", "json"]);
     expect([0, 1]).toContain(doc.status);
@@ -128,10 +130,80 @@ describe("100% CLI JSON/NDJSON Schema conformance & integrate", () => {
     const integParsed = IntegrateOutputSchema.parse(JSON.parse(integ.stdout));
     expect(integParsed.skill_markdown).not.toContain("../../vendor/");
     expect(integParsed.mcp.mcpServers.pulse.args).toContain("mcp");
+    expect(existsSync(integParsed.cli_path)).toBe(true);
+    expect(existsSync(integParsed.mcp.mcpServers.pulse.args[0] ?? "")).toBe(true);
+
+    // integrate validation: rejects non-all format with --output json and unsafe --command
+    const badFormat = runCli(["integrate", "--format", "mcp", "--output", "json"]);
+    expect(badFormat.status).toBe(2);
+    expect(() => ErrorOutputSchema.parse(JSON.parse(badFormat.stderr))).not.toThrow();
+
+    const badCmd = runCli(["integrate", "--command", "pulse;rm -rf /", "--output", "json"]);
+    expect(badCmd.status).toBe(2);
+    expect(() => ErrorOutputSchema.parse(JSON.parse(badCmd.stderr))).not.toThrow();
+
+    // ErrorOutputSchema on invalid repo, bad --limit, and invalid .pulse.yml
+    const badDoc = runCli(["doctor", "--repo", join(cwd, "missing"), "--output", "json"]);
+    expect(badDoc.status).toBe(2);
+    expect(() => ErrorOutputSchema.parse(JSON.parse(badDoc.stderr))).not.toThrow();
+
+    const badHist = runCli(["history", "--repo", cwd, "--limit", "abc", "--output", "json"]);
+    expect(badHist.status).toBe(2);
+    expect(() => ErrorOutputSchema.parse(JSON.parse(badHist.stderr))).not.toThrow();
+
+    // gate failing verdict (exit 1) and invalid JSON (exit 2 without echoing raw input)
+    const failingEvidence = JSON.parse(readFileSync(EXAMPLE_GATE, "utf8"));
+    failingEvidence.draft = true;
+    const gateFail = runCli(["gate", "-"], { input: JSON.stringify(failingEvidence) });
+    expect(gateFail.status).toBe(1);
+    expect(GateVerdictOutputSchema.parse(JSON.parse(gateFail.stdout)).may_land).toBe(false);
+
+    const gateBad = runCli(["gate", "-"], { input: "SECRET_RAW_PAYLOAD_XYZ{" });
+    expect(gateBad.status).toBe(2);
+    expect(gateBad.stderr).toContain("input: not JSON");
+    expect(gateBad.stderr).not.toContain("SECRET_RAW_PAYLOAD_XYZ");
+
+    // empty-repo dry-run json & ndjson obey RunDryRunOutputSchema / RunEventSchema
+    const emptyRepo = mkdtempSync(join(tmpdir(), "pulse-empty-"));
+    try {
+      const emptyDry = runCli(["run", "--repo", emptyRepo, "--dry-run", "--output", "json"]);
+      expect(emptyDry.status).toBe(0);
+      expect(RunDryRunOutputSchema.parse(JSON.parse(emptyDry.stdout)).runnable_count).toBe(0);
+
+      const emptyNd = runCli(["run", "--repo", emptyRepo, "--dry-run", "--output", "ndjson"]);
+      expect(emptyNd.status).toBe(0);
+      const ev = RunEventSchema.parse(JSON.parse(emptyNd.stdout.trim()));
+      expect(ev.type).toBe("dry_run");
+    } finally {
+      rmSync(emptyRepo, { recursive: true, force: true });
+    }
+
+    // doctor reports invalid .pulse.yml as a failing check
+    writeFileSync(join(cwd, ".pulse.yml"), "max_attempts: -5\n");
+    const docInvalid = runCli(["doctor", "--repo", cwd, "--output", "json"]);
+    expect(docInvalid.status).toBe(1);
+    const docInvalidParsed = DoctorOutputSchema.parse(JSON.parse(docInvalid.stdout));
+    expect(docInvalidParsed.checks.some((c) => c.name === "Pulse config" && !c.passed)).toBe(true);
+    rmSync(join(cwd, ".pulse.yml"), { force: true });
 
     // Checked-in SKILL.md also has zero broken relative vendor links
     const skillMd = readFileSync(resolve("skills/pulse/SKILL.md"), "utf8");
     expect(skillMd).not.toContain("../../vendor/");
+
+    // Pure-Node text mode runs without Bun or OpenTUI (unmocked runRunCommand falls back to plain-runner)
+    const plainCode = await runRunCommand({
+      agent: "claude",
+      repo: cwd,
+      jobs: "lint",
+      maxAttempts: 1,
+      output: "text",
+      dryRun: false,
+      failFast: false,
+      watch: false,
+      debounce: 0,
+    });
+    expect(plainCode).toBe(0);
+    expect(existsSync(join(cwd, ".pulse.lock"))).toBe(false);
   });
 });
 
@@ -143,7 +215,18 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
     mkdirSync(join(cwd, ".github/workflows"), { recursive: true });
     writeFileSync(
       join(cwd, ".github/workflows/ci.yml"),
-      "jobs:\n  unit:\n    steps:\n      - run: grep -qx green target.txt\n",
+      [
+        "jobs:",
+        "  unit:",
+        "    steps:",
+        "      - run: grep -qx green target.txt",
+        "  unsupported:",
+        "    steps:",
+        "      - uses: actions/setup-node@v4",
+        "        with:",
+        "          node-version: 24",
+        "      - run: echo unsupported-step",
+      ].join("\n"),
     );
     writeFileSync(join(cwd, "target.txt"), "red\n");
     writeFileSync(join(cwd, ".gitignore"), ".pulse/\n.pulse.lock\n");
@@ -162,15 +245,54 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
         ],
         { cwd, stdio: "ignore" },
       );
-    git("init", "-q");
+    git("init", "-q", "-b", "main");
     git("add", ".");
     git("commit", "-qm", "init");
   });
 
   afterEach(() => rmSync(cwd, { recursive: true, force: true }));
 
-  it("drives discovery, gate evaluation, and a brand-new mock CLI agent repair end-to-end over MCP", async () => {
-    const server = createPulseMcpServer();
+  it("enforces secure defaults: blocks out-of-root paths and disables agent_cmd unless opted in", async () => {
+    const defaultServer = createPulseMcpServer();
+    const client = new Client({ name: "untrusted-client", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([defaultServer.connect(st), client.connect(ct)]);
+    try {
+      const blocked = await client.callTool({ name: "pulse_doctor", arguments: { repo: cwd } });
+      expect(blocked.isError).toBe(true);
+      expect((blocked.content as Array<{ text: string }>)[0]?.text).toContain("outside allowed");
+    } finally {
+      await client.close();
+      await shutdownPulseMcpServer(defaultServer);
+    }
+
+    const scopedServer = createPulseMcpServer({ allowedRoots: [cwd] });
+    const client2 = new Client({ name: "scoped-client", version: "1.0.0" });
+    const [ct2, st2] = InMemoryTransport.createLinkedPair();
+    await Promise.all([scopedServer.connect(st2), client2.connect(ct2)]);
+    try {
+      const blockedCmd = await client2.callTool({
+        name: "pulse_run",
+        arguments: {
+          repo: cwd,
+          jobs: ["unit"],
+          max_attempts: 2,
+          agent: "custom",
+          agent_cmd: "/bin/sh -c true",
+        },
+      });
+      expect(blockedCmd.isError).toBe(true);
+      expect((blockedCmd.content as Array<{ text: string }>)[0]?.text).toContain(
+        "--allow-agent-cmd",
+      );
+    } finally {
+      await client2.close();
+      await shutdownPulseMcpServer(scopedServer);
+    }
+  });
+
+  it("exercises all 10 MCP tools, resource, custom agent repair, and clean shutdown lock release", async () => {
+    const server = createPulseMcpServer({ allowedRoots: [cwd], allowAgentCmd: true });
     const client = new Client({ name: "mock-coding-agent", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -198,42 +320,83 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
       expect(skillRes.contents[0]?.text).toContain("pulse mcp");
       expect(skillRes.contents[0]?.text).not.toContain("../../vendor/");
 
-      // Doctor via MCP
+      // 1. pulse_doctor
       const docRes = await client.callTool({
         name: "pulse_doctor",
         arguments: { repo: cwd },
       });
+      expect(docRes.isError).toBe(false);
       const docJson = JSON.parse((docRes.content as Array<{ text: string }>)[0]?.text ?? "{}");
       expect(Array.isArray(docJson.checks)).toBe(true);
       expect(docJson.agents.builtin).toContain("claude");
 
-      // List jobs
+      // 2. pulse_list_agents
+      const agentsRes = await client.callTool({
+        name: "pulse_list_agents",
+        arguments: { repo: cwd },
+      });
+      expect(agentsRes.isError).toBe(false);
+      const agentsJson = JSON.parse(
+        (agentsRes.content as Array<{ text: string }>)[0]?.text ?? "{}",
+      );
+      expect(agentsJson.agents.map((a: { name: string }) => a.name)).toContain("opencode");
+
+      // 3. pulse_list_jobs (preserves unsupported skipped job without throwing)
       const listed = await client.callTool({
         name: "pulse_list_jobs",
         arguments: { repo: cwd },
       });
+      expect(listed.isError).toBe(false);
       const listedJson = JSON.parse((listed.content as Array<{ text: string }>)[0]?.text ?? "{}");
       expect(listedJson.runnable_count).toBe(1);
+      expect(listedJson.skipped_count).toBe(1);
 
-      // Gate decide offline via MCP
+      // 4. pulse_gate_decide (both pass and fail)
       const exampleEvidence = JSON.parse(readFileSync(EXAMPLE_GATE, "utf8"));
       const gateRes = await client.callTool({
         name: "pulse_gate_decide",
         arguments: { evidence: exampleEvidence },
       });
-      const gateJson = JSON.parse((gateRes.content as Array<{ text: string }>)[0]?.text ?? "{}");
+      expect(gateRes.isError).toBe(false);
+      const gateJson = GateVerdictOutputSchema.parse(
+        JSON.parse((gateRes.content as Array<{ text: string }>)[0]?.text ?? "{}"),
+      );
       expect(gateJson.may_land).toBe(true);
-      expect(gateJson.verdict).toBe("0_HUMAN");
 
-      // Policy chain via MCP
+      // 5. pulse_gate_policy_chain
       const chainRes = await client.callTool({
         name: "pulse_gate_policy_chain",
         arguments: { root: cwd, paths: ["target.txt"] },
       });
+      expect(chainRes.isError).toBe(false);
       const chainJson = JSON.parse((chainRes.content as Array<{ text: string }>)[0]?.text ?? "{}");
       expect(chainJson.paths["target.txt"]).toEqual(["POLICY.md"]);
 
-      // Repair failing CI job via MCP using a brand-new mock CLI agent (0 lines of Pulse code changed)
+      // 6. pulse_gate_health & 7. pulse_gate_setup
+      const healthRes = await client.callTool({
+        name: "pulse_gate_health",
+        arguments: { repo: cwd, branch: "main", since: "2020-01-01T00:00:00Z" },
+      });
+      const healthJson = JSON.parse(
+        (healthRes.content as Array<{ text: string }>)[0]?.text ?? "{}",
+      );
+      expect(typeof healthJson.merged).toBe("number");
+
+      const setupRes = await client.callTool({
+        name: "pulse_gate_setup",
+        arguments: { repo: cwd, ref: "main" },
+      });
+      const setupJson = JSON.parse((setupRes.content as Array<{ text: string }>)[0]?.text ?? "{}");
+      expect(setupJson.ready).toBe(false);
+
+      // 8. pulse_pr_status (validates input error cleanly without crashing)
+      const prBadRes = await client.callTool({
+        name: "pulse_pr_status",
+        arguments: { repo: "invalid-repo-format", pr: 1 },
+      });
+      expect(prBadRes.isError).toBe(true);
+
+      // 9. pulse_run repair via brand-new mock CLI agent
       const mockAgent = join(cwd, "brand-new-agent");
       writeFileSync(mockAgent, "#!/bin/sh\necho green > target.txt\n", { mode: 0o700 });
       const runRes = await client.callTool({
@@ -251,9 +414,41 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
       expect(runJson.overall_status).toBe("passed");
       expect(runJson.jobs[0].files_modified).toBe(true);
       expect(readFileSync(join(cwd, "target.txt"), "utf8")).toBe("green\n");
+
+      // 10. pulse_history confirms run was persisted
+      const histRes = await client.callTool({
+        name: "pulse_history",
+        arguments: { repo: cwd, limit: 5 },
+      });
+      expect(histRes.isError).toBe(false);
+      const histJson = HistoryOutputSchema.parse(
+        JSON.parse((histRes.content as Array<{ text: string }>)[0]?.text ?? "{}"),
+      );
+      expect(histJson.ongoing.length + histJson.finalized.length).toBeGreaterThan(0);
+
+      // Shutdown aborts active run and releases .pulse.lock
+      writeFileSync(
+        join(cwd, ".github/workflows/slow.yml"),
+        "jobs:\n  slow:\n    steps:\n      - run: sleep 10\n",
+      );
+      const slowCall = client
+        .callTool({
+          name: "pulse_run",
+          arguments: { repo: cwd, jobs: ["slow"], max_attempts: 1 },
+        })
+        .catch(() => null);
+      // Wait briefly for lock acquisition
+      const deadline = performance.now() + 2000;
+      while (!existsSync(join(cwd, ".pulse.lock")) && performance.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(existsSync(join(cwd, ".pulse.lock"))).toBe(true);
+      await shutdownPulseMcpServer(server);
+      await slowCall;
+      expect(existsSync(join(cwd, ".pulse.lock"))).toBe(false);
     } finally {
-      await client.close();
-      await server.close();
+      await client.close().catch(() => {});
+      await shutdownPulseMcpServer(server);
     }
   });
 });

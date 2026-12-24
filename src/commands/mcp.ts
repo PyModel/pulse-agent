@@ -1,32 +1,53 @@
 // SPDX-License-Identifier: MIT
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { detectPlatform } from "../core/ci-detect.js";
 import { parseCIConfig } from "../core/ci-parser.js";
 import { ConfigError, loadConfig } from "../core/config.js";
-import { applyFilter, requireSelection } from "../core/filter.js";
+import { applyFilter, previewFilter, requireSelection } from "../core/filter.js";
+import { assertContainedRegularFile, isPathInsideRoot } from "../core/fs-guard.js";
 import { currentBranch } from "../core/git.js";
 import { readHistory, recordRun } from "../core/history.js";
-import { PROTOCOL_SCHEMA_VERSION } from "../core/protocol.js";
+import { GateVerdictOutputSchema, PROTOCOL_SCHEMA_VERSION } from "../core/protocol.js";
 import { Runner } from "../core/runner.js";
 import { PulseLock } from "../core/watcher.js";
 import {
   createDriver,
+  isValidAgentName,
   listBuiltinAgents,
   listConfiguredAgents,
   resolveDriverSpec,
 } from "../drivers/registry.js";
-import { decide, health, policyChain, setup } from "../pr/gate-engine.js";
+import { decide, healthAsync, policyChainAsync, setupAsync } from "../pr/gate-engine.js";
 import { checkGate } from "../pr/gate.js";
 import { observe } from "../pr/provider.js";
 import { steward } from "../pr/steward.js";
-import { which } from "../util.js";
+import { redact, which } from "../util.js";
 import { VERSION } from "../version.js";
 import { inspectDoctor } from "./doctor.js";
 import { buildSelfContainedSkill } from "./integrate.js";
+
+export interface PulseMcpServerOptions {
+  /** Allowed repository root prefixes. Defaults to `[process.cwd()]`; pass `null` to disable root restriction. */
+  allowedRoots?: string[] | null;
+  /** Allow callers to pass arbitrary `--agent-cmd` specifications to `pulse_run`. Defaults to `false`. */
+  allowAgentCmd?: boolean;
+  /** Allow executing custom agents declared inside repository `.pulse.yml`. Defaults to `false`. */
+  trustRepoAgents?: boolean;
+}
+
+interface McpRuntimeState {
+  allowedRoots: string[] | null;
+  allowAgentCmd: boolean;
+  trustRepoAgents: boolean;
+  activeControllers: Set<AbortController>;
+  activeRuns: Set<Promise<unknown>>;
+}
+
+const SERVER_STATE = new WeakMap<McpServer, McpRuntimeState>();
 
 function jsonResult(data: unknown, isError = false) {
   return {
@@ -47,10 +68,11 @@ function jsonResult(data: unknown, isError = false) {
 }
 
 function errorResult(err: unknown) {
+  const raw = err instanceof Error ? err.message : String(err);
   return jsonResult(
     {
       status: "error",
-      message: err instanceof Error ? err.message : String(err),
+      message: redact(raw),
     },
     true,
   );
@@ -65,6 +87,44 @@ function loadOptionalConfig(repoRoot: string) {
   }
 }
 
+function resolveAllowedRepoDir(rawRepo: string | undefined, state: McpRuntimeState): string {
+  const candidate = resolve(rawRepo ?? ".");
+  if (!existsSync(candidate) || !statSync(candidate).isDirectory()) {
+    throw new Error(`Repository directory not found: ${candidate}`);
+  }
+  const real = realpathSync(candidate);
+  if (state.allowedRoots !== null) {
+    const allowed = state.allowedRoots.some((root) => isPathInsideRoot(root, real));
+    if (!allowed) {
+      throw new Error(
+        `Repository path outside allowed MCP roots: ${real}. Restart 'pulse mcp' with --root <dir> to authorize it.`,
+      );
+    }
+  }
+  return real;
+}
+
+function resolveAllowedFile(
+  rawFile: string,
+  baseDir: string | null,
+  state: McpRuntimeState,
+): string {
+  const target = baseDir && !isAbsolute(rawFile) ? resolve(baseDir, rawFile) : resolve(rawFile);
+  if (baseDir) {
+    return assertContainedRegularFile(baseDir, target);
+  }
+  if (!existsSync(target)) throw new Error(`File not found: ${target}`);
+  const real = realpathSync(target);
+  if (!statSync(real).isFile()) throw new Error(`Expected regular file: ${target}`);
+  if (state.allowedRoots !== null) {
+    const allowed = state.allowedRoots.some((root) => isPathInsideRoot(root, real));
+    if (!allowed) {
+      throw new Error(`File path outside allowed MCP roots: ${real}`);
+    }
+  }
+  return real;
+}
+
 interface McpRunParams {
   repo?: string;
   jobs: string[];
@@ -74,65 +134,130 @@ interface McpRunParams {
   fail_fast?: boolean;
 }
 
-async function runMcpLocalCi(params: McpRunParams, extraSignal?: AbortSignal) {
-  const repoRoot = resolve(params.repo ?? ".");
-  if (!existsSync(repoRoot)) return errorResult(new Error(`Repo not found: ${repoRoot}`));
+async function runMcpLocalCi(
+  params: McpRunParams,
+  state: McpRuntimeState,
+  extraSignal?: AbortSignal,
+) {
   let lock: PulseLock | null = null;
-  try {
-    const config = loadOptionalConfig(repoRoot);
-    const agentName = params.agent || config?.agent || (params.agent_cmd ? "custom" : "claude");
-    const driver = createDriver(agentName, config, params.agent_cmd);
-    if (!driver) {
-      throw new Error(
-        `Unknown agent '${agentName}'. Valid: ${listConfiguredAgents(config).join(", ")} or pass agent_cmd`,
+  const controller = new AbortController();
+  state.activeControllers.add(controller);
+  const runPromise = (async () => {
+    try {
+      const repoRoot = resolveAllowedRepoDir(params.repo, state);
+      if (params.agent_cmd && !state.allowAgentCmd) {
+        throw new Error(
+          "agent_cmd is disabled in MCP server by default; start 'pulse mcp --allow-agent-cmd' to enable it",
+        );
+      }
+      if (params.agent && !isValidAgentName(params.agent)) {
+        throw new Error(`Invalid agent name: ${params.agent}`);
+      }
+      const config = loadOptionalConfig(repoRoot);
+      const configAgent =
+        config?.agent && (state.trustRepoAgents || listBuiltinAgents().includes(config.agent))
+          ? config.agent
+          : undefined;
+      const agentName = params.agent || (params.agent_cmd ? "custom" : configAgent || "claude");
+      const driver = createDriver(agentName, config, params.agent_cmd, {
+        trustRepoAgents: state.trustRepoAgents,
+      });
+      if (!driver) {
+        const valid = state.trustRepoAgents ? listConfiguredAgents(config) : listBuiltinAgents();
+        throw new Error(`Unknown or untrusted agent '${agentName}'. Valid: ${valid.join(", ")}`);
+      }
+      const platform = detectPlatform(repoRoot);
+      const selected = applyFilter(parseCIConfig(repoRoot, platform), {
+        only: params.jobs,
+        exclude: config?.jobs?.exclude ?? null,
+      });
+      requireSelection(selected, params.jobs);
+      const signal = extraSignal
+        ? AbortSignal.any([extraSignal, controller.signal])
+        : controller.signal;
+      if (signal.aborted) return errorResult(new Error("Run aborted"));
+      lock = new PulseLock(repoRoot, {
+        registerSignals: false,
+        onError: (err) => controller.abort(err),
+      });
+      lock.acquire();
+      const runner = new Runner(repoRoot, driver, {
+        maxAttempts: params.max_attempts ?? 1,
+        failFast: params.fail_fast ?? false,
+      });
+      const report = await runner.run(selected, false, signal);
+      if (signal.aborted) {
+        return errorResult(new Error("Run aborted"));
+      }
+      lock.assertHeld();
+      recordRun(report, {
+        repoRoot,
+        agent: driver.name,
+        snap: { branch: currentBranch(repoRoot) },
+        commitSha: null,
+      });
+      return jsonResult(
+        {
+          ...report.toDict(),
+          delivery: {
+            sha: null,
+            pushed: false,
+            reason: report.overallStatus === "passed" ? "ok" : "run_failed",
+          },
+        },
+        report.overallStatus !== "passed",
       );
+    } catch (err) {
+      return errorResult(err);
+    } finally {
+      lock?.release();
+      state.activeControllers.delete(controller);
     }
-    const platform = detectPlatform(repoRoot);
-    const selected = applyFilter(parseCIConfig(repoRoot, platform), {
-      only: params.jobs,
-      exclude: config?.jobs?.exclude ?? null,
-    });
-    requireSelection(selected, params.jobs);
-    const controller = new AbortController();
-    const signal = extraSignal
-      ? AbortSignal.any([extraSignal, controller.signal])
-      : controller.signal;
-    lock = new PulseLock(repoRoot, {
-      registerSignals: false,
-      onError: (err) => controller.abort(err),
-    });
-    lock.acquire();
-    const runner = new Runner(repoRoot, driver, {
-      maxAttempts: params.max_attempts ?? 1,
-      failFast: params.fail_fast ?? false,
-    });
-    const report = await runner.run(selected, false, signal);
-    lock.assertHeld();
-    recordRun(report, {
-      repoRoot,
-      agent: agentName,
-      snap: { branch: currentBranch(repoRoot) },
-      commitSha: null,
-    });
-    return jsonResult(
-      {
-        ...report.toDict(),
-        delivery: { sha: null, pushed: false, reason: "ok" },
-      },
-      report.overallStatus !== "passed",
-    );
-  } catch (err) {
-    return errorResult(err);
+  })();
+
+  state.activeRuns.add(runPromise);
+  try {
+    return await runPromise;
   } finally {
-    lock?.release();
+    state.activeRuns.delete(runPromise);
   }
 }
 
-export function createPulseMcpServer(): McpServer {
+export async function shutdownPulseMcpServer(server: McpServer): Promise<void> {
+  const state = SERVER_STATE.get(server);
+  if (state) {
+    for (const controller of state.activeControllers) {
+      controller.abort(new Error("MCP server shutting down"));
+    }
+    if (state.activeRuns.size > 0) {
+      await Promise.allSettled([...state.activeRuns]);
+    }
+  }
+  await server.close();
+}
+
+export function createPulseMcpServer(options: PulseMcpServerOptions = {}): McpServer {
+  const resolvedRoots =
+    options.allowedRoots === null
+      ? null
+      : (options.allowedRoots ?? [process.cwd()]).map((r) => {
+          const abs = resolve(r);
+          return existsSync(abs) ? realpathSync(abs) : abs;
+        });
+
+  const state: McpRuntimeState = {
+    allowedRoots: resolvedRoots,
+    allowAgentCmd: options.allowAgentCmd === true,
+    trustRepoAgents: options.trustRepoAgents === true,
+    activeControllers: new Set(),
+    activeRuns: new Set(),
+  };
+
   const server = new McpServer({
     name: "pulse-agent",
     version: VERSION,
   });
+  SERVER_STATE.set(server, state);
 
   server.resource("pulse-skill", "pulse://skill", async (uri) => ({
     contents: [
@@ -152,8 +277,7 @@ export function createPulseMcpServer(): McpServer {
     },
     async ({ repo }) => {
       try {
-        const repoRoot = resolve(repo ?? ".");
-        if (!existsSync(repoRoot)) throw new Error(`Repository path not found: ${repoRoot}`);
+        const repoRoot = resolveAllowedRepoDir(repo, state);
         const report = await inspectDoctor(repoRoot);
         return jsonResult(report, !report.ok);
       } catch (err) {
@@ -164,22 +288,24 @@ export function createPulseMcpServer(): McpServer {
 
   server.tool(
     "pulse_list_agents",
-    "List built-in and configured CLI coding agents and whether each binary is available in PATH",
+    "List built-in and configured CLI coding agent drivers and check which binaries are available on PATH",
     {
       repo: z.string().optional().describe("Repository root path (defaults to cwd)"),
     },
     async ({ repo }) => {
       try {
-        const repoRoot = resolve(repo ?? ".");
-        const config = existsSync(repoRoot) ? loadOptionalConfig(repoRoot) : null;
+        const repoRoot = resolveAllowedRepoDir(repo, state);
+        const config = loadOptionalConfig(repoRoot);
         const builtin = listBuiltinAgents();
-        const configured = listConfiguredAgents(config);
+        const configured = state.trustRepoAgents ? listConfiguredAgents(config) : builtin;
         const agents = configured.map((name) => {
-          const spec = resolveDriverSpec(name, config);
+          const spec = resolveDriverSpec(name, config, undefined, {
+            trustRepoAgents: state.trustRepoAgents,
+          });
           return {
             name,
-            binary: spec?.binary ?? name,
             builtin: builtin.includes(name),
+            binary: spec?.binary ?? null,
             available: spec ? which(spec.binary) : false,
             prompt_mode: spec?.promptMode ?? "arg",
           };
@@ -193,27 +319,25 @@ export function createPulseMcpServer(): McpServer {
 
   server.tool(
     "pulse_list_jobs",
-    "Discover and filter CI jobs for a repository without executing them",
+    "Inspect CI configuration and list runnable vs skipped local CI jobs (read-only)",
     {
       repo: z.string().optional().describe("Repository root path (defaults to cwd)"),
-      jobs: z.array(z.string()).optional().describe("Explicit job allowlist"),
+      jobs: z.array(z.string()).optional().describe("Optional allowlist of job selectors"),
     },
     async ({ repo, jobs: allowlist }) => {
       try {
-        const repoRoot = resolve(repo ?? ".");
-        if (!existsSync(repoRoot)) throw new Error(`Repository path not found: ${repoRoot}`);
+        const repoRoot = resolveAllowedRepoDir(repo, state);
         const config = loadOptionalConfig(repoRoot);
         const platform = detectPlatform(repoRoot);
         const parsed = parseCIConfig(repoRoot, platform);
-        const filtered = applyFilter(parsed, {
+        const filtered = previewFilter(parsed, {
           only: allowlist ?? config?.jobs?.include ?? null,
           exclude: config?.jobs?.exclude ?? null,
         });
-        const runnable = filtered.filter((j) => !j.skipReason);
         return jsonResult({
           platform,
-          runnable_count: runnable.length,
-          skipped_count: filtered.length - runnable.length,
+          runnable_count: filtered.filter((j) => !j.skipReason).length,
+          skipped_count: filtered.filter((j) => j.skipReason).length,
           jobs: filtered.map((j) => ({
             name: j.name,
             stage: j.stage,
@@ -230,7 +354,7 @@ export function createPulseMcpServer(): McpServer {
 
   server.tool(
     "pulse_run",
-    "Run local CI jobs (verification-only by default with max_attempts=1; optional repair loop via built-in preset, .pulse.yml agent, or agent_cmd)",
+    "Run local CI jobs (verification-only by default with max_attempts=1; optional repair loop via built-in preset)",
     {
       repo: z.string().optional().describe("Repository root path (defaults to cwd)"),
       jobs: z.array(z.string()).min(1).describe("Trusted CI job selectors to run"),
@@ -241,11 +365,14 @@ export function createPulseMcpServer(): McpServer {
         .max(10)
         .optional()
         .describe("1 for verify-only (default); >1 enables agent repair loop"),
-      agent: z.string().optional().describe("Agent preset or .pulse.yml agent name"),
-      agent_cmd: z.string().optional().describe("Inline CLI command template or JSON spec"),
+      agent: z.string().optional().describe("Agent preset name"),
+      agent_cmd: z
+        .string()
+        .optional()
+        .describe("Inline CLI command template or JSON spec (requires --allow-agent-cmd)"),
       fail_fast: z.boolean().optional().describe("Cancel remaining jobs on first failure"),
     },
-    async (params, extra) => runMcpLocalCi(params, extra.signal),
+    async (params, extra) => runMcpLocalCi(params, state, extra.signal),
   );
 
   server.tool(
@@ -258,8 +385,7 @@ export function createPulseMcpServer(): McpServer {
     },
     async ({ repo, job, limit }) => {
       try {
-        const repoRoot = resolve(repo ?? ".");
-        if (!existsSync(repoRoot)) throw new Error(`Repo not found: ${repoRoot}`);
+        const repoRoot = resolveAllowedRepoDir(repo, state);
         return jsonResult(readHistory(repoRoot, { job, limit: limit ?? 50 }));
       } catch (err) {
         return errorResult(err);
@@ -285,11 +411,12 @@ export function createPulseMcpServer(): McpServer {
     async ({ repository, pr, wait_seconds, gate_path }, extra) => {
       try {
         const signal = extra.signal ?? new AbortController().signal;
+        const resolvedGatePath = gate_path ? resolveAllowedFile(gate_path, null, state) : undefined;
         const result = await steward(
           {
             observe: (s) => observe(repository, pr, s),
-            gate: gate_path
-              ? (head, s) => checkGate({ repo: repository, pr }, head, gate_path, s)
+            gate: resolvedGatePath
+              ? (head, s) => checkGate({ repo: repository, pr }, head, resolvedGatePath, s)
               : undefined,
           },
           wait_seconds ?? 0,
@@ -311,7 +438,11 @@ export function createPulseMcpServer(): McpServer {
     async ({ evidence }) => {
       try {
         const verdict = decide(evidence);
-        return jsonResult(verdict, !verdict.may_land);
+        const validated = GateVerdictOutputSchema.parse({
+          schema_version: PROTOCOL_SCHEMA_VERSION,
+          ...verdict,
+        });
+        return jsonResult(validated, !verdict.may_land);
       } catch (err) {
         return errorResult(err);
       }
@@ -326,9 +457,10 @@ export function createPulseMcpServer(): McpServer {
       paths: z.array(z.string()).min(1).describe("Repository-relative paths"),
       ref: z.string().optional().describe("Optional git ref (e.g. origin/main)"),
     },
-    async ({ root, paths, ref }) => {
+    async ({ root, paths, ref }, extra) => {
       try {
-        return jsonResult(policyChain(resolve(root ?? "."), paths, ref ?? null));
+        const repoRoot = resolveAllowedRepoDir(root, state);
+        return jsonResult(await policyChainAsync(repoRoot, paths, ref ?? null, extra.signal));
       } catch (err) {
         return errorResult(err);
       }
@@ -353,20 +485,27 @@ export function createPulseMcpServer(): McpServer {
         .optional()
         .describe("Minimum merges before judging rate"),
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        return jsonResult(
-          health({
-            repo: resolve(args.repo ?? "."),
+        const repoRoot = resolveAllowedRepoDir(args.repo, state);
+        let outcomes = args.outcomes;
+        if (outcomes && !args.ref) {
+          outcomes = resolveAllowedFile(outcomes, repoRoot, state);
+        }
+        const report = await healthAsync(
+          {
+            repo: repoRoot,
             branch: args.branch ?? "main",
             since: args.since ?? "30 days ago",
             until: args.until,
-            outcomes: args.outcomes,
+            outcomes,
             maxPer1000: args.max_per_1000,
             minMerges: args.min_merges ?? 1,
             ref: args.ref,
-          }),
+          },
+          extra.signal,
         );
+        return jsonResult(report, report.tripwire);
       } catch (err) {
         return errorResult(err);
       }
@@ -381,9 +520,15 @@ export function createPulseMcpServer(): McpServer {
       ref: z.string().optional().describe("Target ref (default origin/main)"),
       since: z.string().optional().describe("Lookback window (default 30 days ago)"),
     },
-    async ({ repo, ref, since }) => {
+    async ({ repo, ref, since }, extra) => {
       try {
-        const report = setup(resolve(repo ?? "."), ref ?? "origin/main", since ?? "30 days ago");
+        const repoRoot = resolveAllowedRepoDir(repo, state);
+        const report = await setupAsync(
+          repoRoot,
+          ref ?? "origin/main",
+          since ?? "30 days ago",
+          extra.signal,
+        );
         return jsonResult(report, !report.ready);
       } catch (err) {
         return errorResult(err);
@@ -394,16 +539,24 @@ export function createPulseMcpServer(): McpServer {
   return server;
 }
 
-export async function runMcpCommand(): Promise<number> {
-  const server = createPulseMcpServer();
+export async function runMcpCommand(options: PulseMcpServerOptions = {}): Promise<number> {
+  const server = createPulseMcpServer(options);
   const transport = new StdioServerTransport();
   await server.connect(transport);
   await new Promise<void>((resolveDone) => {
+    let closing = false;
     const close = () => {
-      void server.close().finally(resolveDone);
+      if (closing) return;
+      closing = true;
+      process.off("SIGINT", close);
+      process.off("SIGTERM", close);
+      process.off("SIGHUP", close);
+      process.stdin.off("end", close);
+      void shutdownPulseMcpServer(server).finally(resolveDone);
     };
     process.once("SIGINT", close);
     process.once("SIGTERM", close);
+    process.once("SIGHUP", close);
     process.stdin.once("end", close);
   });
   return 0;

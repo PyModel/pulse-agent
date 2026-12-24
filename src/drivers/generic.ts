@@ -12,6 +12,9 @@ export interface RenderVars {
   jobName?: string;
 }
 
+const PLACEHOLDER_RE = /\{(?:prompt|repo|job)\}/g;
+const MAX_PLAIN_TAIL_CHARS = 8192;
+
 export function renderArgs(
   template: string[],
   vars: RenderVars,
@@ -20,10 +23,11 @@ export function renderArgs(
   let embeddedPrompt = false;
   const args = template.map((part) => {
     if (part.includes("{prompt}")) embeddedPrompt = true;
-    return part
-      .replaceAll("{prompt}", vars.prompt)
-      .replaceAll("{repo}", vars.repoRoot)
-      .replaceAll("{job}", vars.jobName ?? "");
+    return part.replace(PLACEHOLDER_RE, (token) => {
+      if (token === "{prompt}") return vars.prompt;
+      if (token === "{repo}") return vars.repoRoot;
+      return vars.jobName ?? "";
+    });
   });
   if (promptMode === "stdin") {
     return { args, stdin: vars.prompt };
@@ -38,11 +42,9 @@ export class GenericCliDriver implements AgentDriver {
   readonly name: string;
   readonly binary: string;
   readonly timeoutSeconds: number;
-  readonly spec: AgentDriverSpec;
   onOutput: ((log: string) => void) | null = null;
 
-  constructor(spec: AgentDriverSpec) {
-    this.spec = spec;
+  constructor(private readonly spec: AgentDriverSpec) {
     this.name = spec.name;
     this.binary = spec.binary;
     this.timeoutSeconds = spec.timeoutSeconds ?? 600;
@@ -52,7 +54,11 @@ export class GenericCliDriver implements AgentDriver {
     const prompt = buildPrompt(context);
     const { args, stdin } = renderArgs(
       this.spec.fixArgs,
-      { prompt, repoRoot: context.repoRoot, jobName: context.jobName },
+      {
+        prompt,
+        repoRoot: context.repoRoot,
+        jobName: context.jobName,
+      },
       this.spec.promptMode ?? "arg",
     );
 
@@ -70,7 +76,7 @@ export class GenericCliDriver implements AgentDriver {
       });
     }
 
-    const chunks: string[] = [];
+    let tail = "";
     return invokeFixer(context, {
       binary: this.binary,
       timeoutSeconds: this.timeoutSeconds,
@@ -78,12 +84,14 @@ export class GenericCliDriver implements AgentDriver {
       stdin,
       extraEnv: this.spec.env,
       signal,
-      onStdout: this.onOutput
-        ? (chunk) => {
-            chunks.push(chunk);
-            this.onOutput?.(redact(chunks.join("")).slice(-2000));
-          }
-        : undefined,
+      onStdout: (chunk) => {
+        if (!this.onOutput) return;
+        tail =
+          tail.length + chunk.length > MAX_PLAIN_TAIL_CHARS
+            ? (tail + chunk).slice(-MAX_PLAIN_TAIL_CHARS)
+            : tail + chunk;
+        this.onOutput(redact(tail).slice(-2000));
+      },
     });
   }
 }

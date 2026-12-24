@@ -27,7 +27,7 @@ const review = z.object({
 const providerError = z.object({
   errorCode: count,
   retryAfterSeconds: z.number().nonnegative().finite().optional(),
-  resetAt: count.optional(),
+  resetAt: z.number().nonnegative().finite().optional(),
 });
 const status = z.object({
   repo: name,
@@ -255,7 +255,11 @@ export async function observe(repo: string, pr: number, signal: AbortSignal): Pr
     throw new Error("Invalid repository or pull request number");
   signal.throwIfAborted();
   const api = pathToFileURL(join(dirname(shepherd), "api.mjs")).href;
-  const raw = await capture("node", [shepherdWorker, api, `${repo}#${pr}`], signal);
+  const raw = await capture("node", [shepherdWorker, api, `${repo}#${pr}`], signal, {
+    ...process.env,
+    GH_HOST: "github.com",
+    GH_PROMPT_DISABLED: "1",
+  });
   signal.throwIfAborted();
   let value: unknown;
   try {

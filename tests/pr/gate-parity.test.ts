@@ -2,7 +2,7 @@
 // 100% behavioral parity verification between native TypeScript gate-engine.ts
 // and vendor/autonomous-pr/scripts/gate.py (all test_gate.py vectors + differential fuzzing).
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -11,8 +11,11 @@ import {
   REQUIRED_FLOORS,
   decide,
   health,
+  healthAsync,
   policyChain,
+  policyChainAsync,
   setup,
+  setupAsync,
   validate,
   verifyPr,
 } from "../../src/pr/gate-engine.js";
@@ -219,6 +222,59 @@ describe("Native TS Gate Engine: Decide parity", () => {
       ],
     });
     expect(overridden.may_land).toBe(false);
+
+    // Session approvals (via: "session") are surfaced in session_approvals for live gate rejection
+    const sessionData = approve(hit(example(), "policy"), "owner", HEAD, { via: "session" });
+    const sessionChecked = verifyPr(sessionData, decide(sessionData), {
+      headRefOid: HEAD,
+      isDraft: false,
+      reviews: [review],
+    });
+    expect(sessionChecked.session_approvals).toEqual(["owner"]);
+
+    // Stale review commit SHA does not verify a head-SHA approval
+    const staleReview = verifyPr(data, decide(data), {
+      headRefOid: HEAD,
+      isDraft: false,
+      reviews: [{ author: { login: "owner" }, state: "APPROVED", commit: { oid: OLD } }],
+    });
+    expect(staleReview.may_land).toBe(false);
+
+    // Malformed state / non-array reviews / ghost "@" author fail closed without throwing TypeError
+    const badState = verifyPr(data, decide(data), null as unknown as Record<string, unknown>);
+    expect(badState.may_land).toBe(false);
+    expect(badState.blocked_by.join(" ")).toContain("invalid GitHub PR payload");
+
+    const badReviews = verifyPr(data, decide(data), {
+      headRefOid: HEAD,
+      isDraft: false,
+      reviews: "bad" as unknown as [],
+    });
+    expect(badReviews.may_land).toBe(false);
+    expect(badReviews.blocked_by.join(" ")).toContain("non-list review payload");
+
+    const ghostData = hit(example(), "policy");
+    ghostData.humans = ["@"];
+    approve(ghostData, "@", HEAD);
+    const ghostChecked = verifyPr(ghostData, decide(ghostData), {
+      headRefOid: HEAD,
+      isDraft: false,
+      reviews: [{ author: null, state: "APPROVED", commit: { oid: HEAD } }],
+    });
+    expect(ghostChecked.may_land).toBe(false);
+
+    // Explicit null list fields, omitted pr -> null, and prototype key in extra_signals
+    for (const field of ["humans", "floors", "policy_files", "approvals", "extra_signals"]) {
+      const bad = example();
+      bad[field] = null;
+      expect(() => decide(bad)).toThrow(InputError);
+    }
+    const noPr = example();
+    Reflect.deleteProperty(noPr, "pr");
+    expect(decide(noPr).pr).toBeNull();
+    const protoSig = example();
+    protoSig.extra_signals = ["toString"];
+    expect(decide(protoSig).blocked_by).toContain("signal toString: not_run");
   });
 });
 
@@ -289,7 +345,7 @@ describe("Native TS Gate Engine: Repo health, setup & policyChain parity", () =>
 
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
-  it("matches health revert depth, ref isolation, outcomes and rate_breach", () => {
+  it("matches health revert depth, ref isolation, outcomes and rate_breach", async () => {
     commitFile("Add tips (#2)");
     const rev1 = commitFile('Revert "Add tips (#2)" (#3)');
     commitFile('Revert "Revert "Add tips (#2)" (#3)" (#5)');
@@ -336,15 +392,65 @@ describe("Native TS Gate Engine: Repo health, setup & policyChain parity", () =>
       outcomes: "policy/outcomes.jsonl",
     });
     expect(onBranch.tripwire).toBe(false);
+
+    // rate_breach, minMerges, open_zero_human_outcomes, and async parity
+    const breach = health({
+      repo,
+      branch: "main",
+      ref: "chore/ledger",
+      since: SINCE,
+      until: UNTIL,
+      outcomes: "policy/outcomes.jsonl",
+      maxPer1000: 10,
+      minMerges: 1,
+    });
+    expect(breach.rate_breach).toBe(true);
+    expect(breach.tripwire).toBe(true);
+
+    // Open 0-human incident trips open_zero_human_outcomes
+    commitFile("Open incident", {
+      "policy/outcomes.jsonl": `${rows}\n${JSON.stringify({
+        id: "O9",
+        kind: "incident",
+        status: "open",
+        class_at_merge: 0,
+      })}\n`,
+    });
+    const openInc = health({
+      repo,
+      branch: "main",
+      ref: "chore/ledger",
+      since: SINCE,
+      until: UNTIL,
+      outcomes: "policy/outcomes.jsonl",
+    });
+    expect(openInc.open_zero_human_outcomes).toEqual(["O9"]);
+    expect(openInc.tripwire).toBe(true);
+
+    const openIncAsync = await healthAsync({
+      repo,
+      branch: "main",
+      ref: "chore/ledger",
+      since: SINCE,
+      until: UNTIL,
+      outcomes: "policy/outcomes.jsonl",
+    });
+    expect(openIncAsync).toEqual(openInc);
   });
 
-  it("matches setup readiness and policyChain with ref isolation", () => {
+  it("matches setup readiness, setup failures, symlink/prototype containment, and async policyChain parity", async () => {
+    // Setup failure cases on repo with no POLICY.md
+    commitFile("Initial without policy", { "README.md": "# demo\n" });
+    expect(setup(repo, "main", SINCE).ready).toBe(false);
+
     commitFile("Add policy", {
       "POLICY.md": POLICY_READY,
       "services/billing/POLICY.md": "# Billing\n",
       "policy/outcomes.jsonl": "",
     });
-    expect(setup(repo, "main", SINCE).ready).toBe(true);
+    const setupSync = setup(repo, "main", SINCE);
+    expect(setupSync.ready).toBe(true);
+    expect(await setupAsync(repo, "main", SINCE)).toEqual(setupSync);
 
     git("switch", "-q", "-c", "feat/drop");
     git("rm", "-q", "services/billing/POLICY.md");
@@ -359,6 +465,22 @@ describe("Native TS Gate Engine: Repo health, setup & policyChain parity", () =>
       "services/billing/POLICY.md",
       "POLICY.md",
     ]);
+    expect(await policyChainAsync(repo, ["services/billing/charge.ts"], "main")).toEqual(atMain);
+
+    // __proto__ path key does not pollute or crash (stored as own property on null-proto map)
+    const protoChain = policyChain(repo, ["__proto__"]);
+    expect(Object.getOwnPropertyDescriptor(protoChain.paths, "__proto__")?.value).toEqual([
+      "POLICY.md",
+    ]);
+
+    // Symlink escaping repo root is rejected
+    const outsideDir = mkdtempSync(join(tmpdir(), "pulse-gate-outside-"));
+    try {
+      symlinkSync(outsideDir, join(repo, "escape-link"));
+      expect(() => policyChain(repo, ["escape-link/file.ts"])).toThrow(InputError);
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
 
     expect(() => policyChain(repo, ["../outside.ts"], "main")).toThrow(InputError);
     expect(() => policyChain(repo, ['"quoted/file.ts"'])).toThrow(InputError);
@@ -420,9 +542,12 @@ describe("Cross-differential parity: TS gate-engine.ts vs Python gate.py (150 fu
           waive: rand(2) === 0 ? ["security"] : ["tests"],
         };
       }
-      // Inject deliberate invalid schemas ~15% of cases
+      // Inject deliberate invalid schemas ~15% of cases, plus explicit null list fields and omitted pr
       if (rand(7) === 0) d.head_sha = "not-a-sha";
       if (rand(8) === 0) d.humans = ["owner", "@OWNER"];
+      if (rand(12) === 0) d.humans = null;
+      if (rand(12) === 0) d.approvals = null;
+      if (rand(10) === 0) Reflect.deleteProperty(d, "pr");
       cases.push(d);
     }
 

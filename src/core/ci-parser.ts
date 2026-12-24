@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { YAMLParseError, parse as parseYaml } from "yaml";
+import { parse as parseYaml } from "yaml";
+import { redact } from "../util.js";
 import type { CIPlatform } from "./ci-detect.js";
+import { assertContainedRegularFile, readBoundedFile } from "./fs-guard.js";
 import type { CIJob } from "./models.js";
 
 export class CIParseError extends Error {
@@ -44,7 +46,7 @@ export function parseCIConfig(repoRoot: string, platform: CIPlatform = "unknown"
 
 function collectGitlab(repoRoot: string, jobs: CIJob[]): void {
   const glPath = join(repoRoot, ".gitlab-ci.yml");
-  if (existsSync(glPath)) jobs.push(...parseGitlabCI(glPath));
+  if (existsSync(glPath)) jobs.push(...parseGitlabCI(glPath, repoRoot));
 }
 
 function collectGithub(repoRoot: string, jobs: CIJob[]): void {
@@ -54,24 +56,28 @@ function collectGithub(repoRoot: string, jobs: CIJob[]): void {
     .filter((f) => f.endsWith(".yml") || f.endsWith(".yaml"))
     .sort();
   for (const file of files) {
-    jobs.push(...parseGithubWorkflow(join(ghDir, file)));
+    jobs.push(...parseGithubWorkflow(join(ghDir, file), repoRoot));
   }
 }
 
 function collectBitbucket(repoRoot: string, jobs: CIJob[]): void {
   const bbPath = join(repoRoot, "bitbucket-pipelines.yml");
-  if (existsSync(bbPath)) jobs.push(...parseBitbucketPipelines(bbPath));
+  if (existsSync(bbPath)) jobs.push(...parseBitbucketPipelines(bbPath, repoRoot));
 }
 
-function loadYaml(path: string): unknown {
+function loadYaml(path: string, repoRoot: string): unknown {
+  let text: string;
   try {
-    const text = readFileSync(path, "utf-8");
-    return parseYaml(text);
+    const real = assertContainedRegularFile(repoRoot, path);
+    text = readBoundedFile(real);
   } catch (err) {
-    if (err instanceof YAMLParseError) {
-      throw new CIParseError(`Invalid YAML in ${path}: ${err.message}`);
-    }
-    throw err;
+    throw new CIParseError(`Failed to read ${path}: ${redact((err as Error).message)}`);
+  }
+  try {
+    return parseYaml(text, { merge: true, prettyErrors: false });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new CIParseError(`Invalid YAML in ${path}: ${redact(detail)}`);
   }
 }
 
@@ -191,8 +197,8 @@ function orderByStage(byStage: Map<string, CIJob[]>, stagesOrder: string[]): CIJ
   return ordered;
 }
 
-function parseGitlabCI(path: string): CIJob[] {
-  const data = loadYaml(path);
+function parseGitlabCI(path: string, repoRoot: string): CIJob[] {
+  const data = loadYaml(path, repoRoot);
   if (typeof data !== "object" || data === null) return [];
   const doc = data as Record<string, unknown>;
 
@@ -286,8 +292,8 @@ function unsupportedStep(step: unknown) {
   return null;
 }
 
-function parseGithubWorkflow(path: string): CIJob[] {
-  const data = loadYaml(path);
+function parseGithubWorkflow(path: string, repoRoot: string): CIJob[] {
+  const data = loadYaml(path, repoRoot);
   if (typeof data !== "object" || data === null) return [];
   const doc = data as Record<string, unknown>;
 
@@ -438,8 +444,8 @@ function walkPipelineList(ctx: BitbucketContext, stageLabel: string, list: unkno
   }
 }
 
-function parseBitbucketPipelines(path: string): CIJob[] {
-  const data = loadYaml(path);
+function parseBitbucketPipelines(path: string, repoRoot: string): CIJob[] {
+  const data = loadYaml(path, repoRoot);
   if (typeof data !== "object" || data === null) return [];
   const doc = data as Record<string, unknown>;
 

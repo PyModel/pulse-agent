@@ -2,8 +2,15 @@
 // Native TypeScript git repository inspection for Autonomous PR gates:
 // health, setup, policyChain, landedChanges, and outcomes ledger parsing.
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
+import { runProcess } from "../core/executor.js";
+import {
+  DEFAULT_MAX_TEXT_BYTES,
+  isPathInsideRoot,
+  readBoundedFile,
+  resolveRealPathLexical,
+} from "../core/fs-guard.js";
 import {
   DEFAULT_LEDGER,
   GIT_TIMEOUT_SECONDS,
@@ -17,6 +24,24 @@ import {
 
 const REVERTS_RE = /This reverts commit [0-9a-f]{7,40}/;
 const PLACEHOLDER_RE = /^(<[^>]*>|none|none yet|n\/a|tbd|todo|-)?$/i;
+
+interface GitLogEntry {
+  sha: string;
+  parents: string[];
+  subject: string;
+  body: string;
+}
+
+/** Round to 1 decimal place using round-half-to-even (matching Python `round(x, 1)`). */
+function roundHalfToEven1(value: number): number {
+  const scaled = value * 10;
+  const floored = Math.floor(scaled);
+  const diff = scaled - floored;
+  if (Math.abs(diff - 0.5) < 1e-9) {
+    return (floored % 2 === 0 ? floored : floored + 1) / 10;
+  }
+  return Math.round(scaled) / 10;
+}
 
 function runGitSync(repo: string, args: string[]) {
   const done = spawnSync("git", ["-C", repo, ...args], {
@@ -37,8 +62,48 @@ function runGitSync(repo: string, args: string[]) {
   return done;
 }
 
+async function runGitAsync(repo: string, args: string[], signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  try {
+    const res = await runProcess("git", ["-C", repo, ...args], {
+      cwd: repo,
+      timeoutMs: GIT_TIMEOUT_SECONDS * 1000,
+      signal,
+    });
+    if (res.cancelled) throw new InputError(["git operation aborted"]);
+    if (res.timedOut) {
+      throw new InputError([
+        `git ${args.slice(0, 2).join(" ")} timed out after ${GIT_TIMEOUT_SECONDS} s`,
+      ]);
+    }
+    return { status: res.exitCode, stdout: res.stdout, stderr: res.stderr };
+  } catch (err) {
+    if (err instanceof InputError) throw err;
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new InputError(["git: not found on PATH"]);
+    }
+    throw new InputError([
+      `git ${args.slice(0, 2).join(" ")} failed: ${err instanceof Error ? err.message : String(err)}`,
+    ]);
+  }
+}
+
 function gitOrThrow(repo: string, ...args: string[]): string {
   const done = runGitSync(repo, args);
+  if (done.status !== 0) {
+    throw new InputError([
+      `git ${args.slice(0, 2).join(" ")} failed: ${done.stderr.trim() || done.status}`,
+    ]);
+  }
+  return done.stdout;
+}
+
+async function gitOrThrowAsync(
+  repo: string,
+  args: string[],
+  signal?: AbortSignal,
+): Promise<string> {
+  const done = await runGitAsync(repo, args, signal);
   if (done.status !== 0) {
     throw new InputError([
       `git ${args.slice(0, 2).join(" ")} failed: ${done.stderr.trim() || done.status}`,
@@ -61,12 +126,8 @@ export function isRevert(subject: string, body: string): boolean {
   return REVERTS_RE.test(body);
 }
 
-function gitLog(
-  repo: string,
-  ...args: string[]
-): Array<{ sha: string; parents: string[]; subject: string; body: string }> {
-  const out = gitOrThrow(repo, "log", "--format=%H%x1f%P%x1f%s%x1f%b%x1e", ...args);
-  const rows: Array<{ sha: string; parents: string[]; subject: string; body: string }> = [];
+function parseGitLog(out: string): GitLogEntry[] {
+  const rows: GitLogEntry[] = [];
   for (const raw of out.split("\x1e")) {
     const record = raw.replace(/^\n+|\n+$/g, "");
     if (!record) continue;
@@ -83,6 +144,20 @@ function gitLog(
     });
   }
   return rows;
+}
+
+function gitLog(repo: string, ...args: string[]): GitLogEntry[] {
+  return parseGitLog(gitOrThrow(repo, "log", "--format=%H%x1f%P%x1f%s%x1f%b%x1e", ...args));
+}
+
+async function gitLogAsync(
+  repo: string,
+  args: string[],
+  signal?: AbortSignal,
+): Promise<GitLogEntry[]> {
+  return parseGitLog(
+    await gitOrThrowAsync(repo, ["log", "--format=%H%x1f%P%x1f%s%x1f%b%x1e", ...args], signal),
+  );
 }
 
 export function landedChanges(
@@ -117,6 +192,78 @@ export function landedChanges(
   return rows;
 }
 
+export async function landedChangesAsync(
+  repo: string,
+  branch: string,
+  since: string,
+  until?: string | null,
+  signal?: AbortSignal,
+): Promise<Array<{ sha: string; subject: string; revert: boolean }>> {
+  if (branch.startsWith("-")) {
+    throw new InputError([`branch: ${JSON.stringify(branch)} is not a branch name`]);
+  }
+  await gitOrThrowAsync(repo, ["rev-parse", "--git-dir"], signal);
+  const verify = await runGitAsync(
+    repo,
+    ["rev-parse", "--verify", "--quiet", `${branch}^{commit}`],
+    signal,
+  );
+  if (verify.status !== 0) {
+    throw new InputError([`branch: ${branch} does not resolve to a commit in ${repo}`]);
+  }
+  const windowArgs = [`--since=${since}`, ...(until ? [`--until=${until}`] : [])];
+  const firstParents = await gitLogAsync(
+    repo,
+    ["--first-parent", ...windowArgs, branch, "--"],
+    signal,
+  );
+  const rows: Array<{ sha: string; subject: string; revert: boolean }> = [];
+  for (const { sha, parents, subject, body } of firstParents) {
+    let revert = isRevert(subject, body);
+    if (!revert && parents.length > 1) {
+      const broughtIn = await gitLogAsync(repo, [`${parents[0]}..${sha}`, "--"], signal);
+      revert = broughtIn.some((c) => isRevert(c.subject, c.body));
+    }
+    rows.push({ sha, subject, revert });
+  }
+  return rows;
+}
+
+function validateOutcomeRow(
+  parsed: unknown,
+  label: string,
+  number: number,
+  problems: string[],
+): OutcomeRow | null {
+  if (!isPlainObject(parsed) || typeof parsed.id !== "string") {
+    problems.push(`${label}:${number}: needs a string id`);
+    return null;
+  }
+  if (
+    typeof parsed.kind !== "string" ||
+    !(OUTCOME_KINDS as readonly string[]).includes(parsed.kind)
+  ) {
+    problems.push(`${label}:${number}: kind must be one of ${OUTCOME_KINDS.join(", ")}`);
+  }
+  if (
+    typeof parsed.status !== "string" ||
+    !(OUTCOME_STATUSES as readonly string[]).includes(parsed.status)
+  ) {
+    problems.push(`${label}:${number}: status must be open or closed`);
+  }
+  if (!Object.hasOwn(parsed, "class_at_merge")) {
+    problems.push(`${label}:${number}: class_at_merge is missing (0, 1, 2 or null)`);
+  } else if (
+    parsed.class_at_merge !== 0 &&
+    parsed.class_at_merge !== 1 &&
+    parsed.class_at_merge !== 2 &&
+    parsed.class_at_merge !== null
+  ) {
+    problems.push(`${label}:${number}: class_at_merge must be 0, 1, 2 or null`);
+  }
+  return parsed as OutcomeRow;
+}
+
 export function parseOutcomes(lines: Iterable<string>, label: string): OutcomeRow[] {
   const rows: OutcomeRow[] = [];
   const problems: string[] = [];
@@ -127,39 +274,13 @@ export function parseOutcomes(lines: Iterable<string>, label: string): OutcomeRo
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
-    } catch (exc) {
-      problems.push(
-        `${label}:${number}: not JSON (${exc instanceof Error ? exc.message : String(exc)})`,
-      );
+    } catch {
+      // Never echo raw file content from V8/JSC SyntaxError.message into errors.
+      problems.push(`${label}:${number}: not JSON`);
       continue;
     }
-    if (!isPlainObject(parsed) || typeof parsed.id !== "string") {
-      problems.push(`${label}:${number}: needs a string id`);
-      continue;
-    }
-    if (
-      typeof parsed.kind !== "string" ||
-      !(OUTCOME_KINDS as readonly string[]).includes(parsed.kind)
-    ) {
-      problems.push(`${label}:${number}: kind must be one of ${OUTCOME_KINDS.join(", ")}`);
-    }
-    if (
-      typeof parsed.status !== "string" ||
-      !(OUTCOME_STATUSES as readonly string[]).includes(parsed.status)
-    ) {
-      problems.push(`${label}:${number}: status must be open or closed`);
-    }
-    if (!Object.hasOwn(parsed, "class_at_merge")) {
-      problems.push(`${label}:${number}: class_at_merge is missing (0, 1, 2 or null)`);
-    } else if (
-      parsed.class_at_merge !== 0 &&
-      parsed.class_at_merge !== 1 &&
-      parsed.class_at_merge !== 2 &&
-      parsed.class_at_merge !== null
-    ) {
-      problems.push(`${label}:${number}: class_at_merge must be 0, 1, 2 or null`);
-    }
-    rows.push(parsed as OutcomeRow);
+    const row = validateOutcomeRow(parsed, label, number, problems);
+    if (row) rows.push(row);
   }
   if (problems.length) throw new InputError(problems);
   return rows;
@@ -167,7 +288,13 @@ export function parseOutcomes(lines: Iterable<string>, label: string): OutcomeRo
 
 export function readOutcomes(path?: string | null): OutcomeRow[] {
   if (!path || !existsSync(path)) return [];
-  return parseOutcomes(readFileSync(path, "utf8").split(/\r?\n/), path);
+  let text: string;
+  try {
+    text = readBoundedFile(path, DEFAULT_MAX_TEXT_BYTES);
+  } catch (err) {
+    throw new InputError([`${path}: ${err instanceof Error ? err.message : String(err)}`]);
+  }
+  return parseOutcomes(text.split(/\r?\n/), path);
 }
 
 function isRecorded(sha: string, rows: OutcomeRow[]): boolean {
@@ -184,6 +311,16 @@ function showAtRef(repo: string, ref: string, path: string): string | null {
   return done.status === 0 ? done.stdout : null;
 }
 
+async function showAtRefAsync(
+  repo: string,
+  ref: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const done = await runGitAsync(repo, ["show", `${ref}:${path}`], signal);
+  return done.status === 0 ? done.stdout : null;
+}
+
 export interface HealthOptions {
   repo: string;
   branch: string;
@@ -195,26 +332,17 @@ export interface HealthOptions {
   ref?: string | null;
 }
 
-export function health(opts: HealthOptions) {
-  const branch = opts.ref || opts.branch;
+function buildHealthReport(
+  opts: HealthOptions,
+  branch: string,
+  changes: Array<{ sha: string; subject: string; revert: boolean }>,
+  rows: OutcomeRow[],
+  ledgerFound: string | null,
+) {
   const minMerges = opts.minMerges ?? 1;
-  const changes = landedChanges(opts.repo, branch, opts.since, opts.until);
   const reverts = changes.filter((c) => c.revert).map((c) => c.sha);
   const merged = changes.length;
-  const per1000 = merged ? Math.round((reverts.length * 10000) / merged) / 10 : null;
-  let rows: OutcomeRow[];
-  let ledgerFound: string | null;
-  if (opts.ref) {
-    const ledgerText = opts.outcomes ? showAtRef(opts.repo, opts.ref, opts.outcomes) : null;
-    rows =
-      ledgerText !== null
-        ? parseOutcomes(ledgerText.split(/\r?\n/), `${opts.ref}:${opts.outcomes}`)
-        : [];
-    ledgerFound = ledgerText !== null ? `${opts.ref}:${opts.outcomes}` : null;
-  } else {
-    rows = readOutcomes(opts.outcomes);
-    ledgerFound = opts.outcomes && existsSync(opts.outcomes) ? opts.outcomes : null;
-  }
+  const per1000 = merged ? roundHalfToEven1((reverts.length * 1000) / merged) : null;
   const reasons: string[] = [];
   if (opts.outcomes && ledgerFound === null) {
     const label = opts.ref ? `${opts.ref}:${opts.outcomes}` : opts.outcomes;
@@ -259,11 +387,47 @@ export function health(opts: HealthOptions) {
   };
 }
 
-function policyFilesAt(root: string, ref: string): Set<string> {
-  if (ref.startsWith("-")) {
-    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
+export function health(opts: HealthOptions) {
+  const branch = opts.ref || opts.branch;
+  const changes = landedChanges(opts.repo, branch, opts.since, opts.until);
+  let rows: OutcomeRow[];
+  let ledgerFound: string | null;
+  if (opts.ref) {
+    const ledgerText = opts.outcomes ? showAtRef(opts.repo, opts.ref, opts.outcomes) : null;
+    rows =
+      ledgerText !== null
+        ? parseOutcomes(ledgerText.split(/\r?\n/), `${opts.ref}:${opts.outcomes}`)
+        : [];
+    ledgerFound = ledgerText !== null ? `${opts.ref}:${opts.outcomes}` : null;
+  } else {
+    rows = readOutcomes(opts.outcomes);
+    ledgerFound = opts.outcomes && existsSync(opts.outcomes) ? opts.outcomes : null;
   }
-  const out = gitOrThrow(root, "ls-tree", "-r", "--name-only", "-z", ref, "--");
+  return buildHealthReport(opts, branch, changes, rows, ledgerFound);
+}
+
+export async function healthAsync(opts: HealthOptions, signal?: AbortSignal) {
+  const branch = opts.ref || opts.branch;
+  const changes = await landedChangesAsync(opts.repo, branch, opts.since, opts.until, signal);
+  let rows: OutcomeRow[];
+  let ledgerFound: string | null;
+  if (opts.ref) {
+    const ledgerText = opts.outcomes
+      ? await showAtRefAsync(opts.repo, opts.ref, opts.outcomes, signal)
+      : null;
+    rows =
+      ledgerText !== null
+        ? parseOutcomes(ledgerText.split(/\r?\n/), `${opts.ref}:${opts.outcomes}`)
+        : [];
+    ledgerFound = ledgerText !== null ? `${opts.ref}:${opts.outcomes}` : null;
+  } else {
+    rows = readOutcomes(opts.outcomes);
+    ledgerFound = opts.outcomes && existsSync(opts.outcomes) ? opts.outcomes : null;
+  }
+  return buildHealthReport(opts, branch, changes, rows, ledgerFound);
+}
+
+function collectPolicyFiles(out: string): Set<string> {
   const files = new Set<string>();
   for (const name of out.split("\0")) {
     if (name && basename(name) === POLICY_FILE) files.add(name);
@@ -271,14 +435,38 @@ function policyFilesAt(root: string, ref: string): Set<string> {
   return files;
 }
 
+function policyFilesAt(root: string, ref: string): Set<string> {
+  if (ref.startsWith("-")) {
+    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
+  }
+  return collectPolicyFiles(gitOrThrow(root, "ls-tree", "-r", "--name-only", "-z", ref, "--"));
+}
+
+async function policyFilesAtAsync(
+  root: string,
+  ref: string,
+  signal?: AbortSignal,
+): Promise<Set<string>> {
+  if (ref.startsWith("-")) {
+    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
+  }
+  return collectPolicyFiles(
+    await gitOrThrowAsync(root, ["ls-tree", "-r", "--name-only", "-z", ref, "--"], signal),
+  );
+}
+
 function resolveStartDir(root: string, raw: string, atRef: Set<string> | null): string {
   if (atRef === null) {
-    const target = resolve(root, raw);
-    const full = existsSync(target) ? realpathSync(target) : target;
-    const rel = relative(root, full);
-    if (isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
+    let full: string;
+    try {
+      full = resolveRealPathLexical(root, raw);
+    } catch (err) {
+      throw new InputError([`${raw}: ${err instanceof Error ? err.message : String(err)}`]);
+    }
+    if (!isPathInsideRoot(root, full)) {
       throw new InputError([`${raw}: outside ${root}`]);
     }
+    const rel = relative(root, full);
     const isDir = existsSync(full) && statSync(full).isDirectory();
     const current = isDir ? rel : dirname(rel);
     return current === "." ? "" : current;
@@ -291,13 +479,13 @@ function resolveStartDir(root: string, raw: string, atRef: Set<string> | null): 
   return current === "." ? "" : current;
 }
 
-export function policyChain(rootDir: string, paths: string[], ref: string | null = null) {
-  if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) {
-    throw new InputError([`root: ${rootDir} is not a directory`]);
-  }
-  const root = realpathSync(rootDir);
-  const atRef = ref ? policyFilesAt(root, ref) : null;
-  const chains: Record<string, string[]> = {};
+function evaluatePolicyChains(
+  root: string,
+  paths: string[],
+  ref: string | null,
+  atRef: Set<string> | null,
+) {
+  const chains: Record<string, string[]> = Object.create(null);
   for (const raw of paths) {
     if (raw.startsWith('"')) {
       throw new InputError([
@@ -327,6 +515,29 @@ export function policyChain(rootDir: string, paths: string[], ref: string | null
   return { root, ref, paths: chains, policy_files: policyFiles, uncovered };
 }
 
+export function policyChain(rootDir: string, paths: string[], ref: string | null = null) {
+  if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) {
+    throw new InputError([`root: ${rootDir} is not a directory`]);
+  }
+  const root = realpathSync(rootDir);
+  const atRef = ref ? policyFilesAt(root, ref) : null;
+  return evaluatePolicyChains(root, paths, ref, atRef);
+}
+
+export async function policyChainAsync(
+  rootDir: string,
+  paths: string[],
+  ref: string | null = null,
+  signal?: AbortSignal,
+) {
+  if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) {
+    throw new InputError([`root: ${rootDir} is not a directory`]);
+  }
+  const root = realpathSync(rootDir);
+  const atRef = ref ? await policyFilesAtAsync(root, ref, signal) : null;
+  return evaluatePolicyChains(root, paths, ref, atRef);
+}
+
 function sectionLines(policy: string, section: string): string[] {
   let inside = false;
   const lines: string[] = [];
@@ -353,7 +564,7 @@ function tableCell(policy: string, section: string, row: string): string | null 
   for (const line of sectionLines(policy, section)) {
     if (!line.startsWith("|")) continue;
     const cells = line
-      .replace(/^\||\|$/g, "")
+      .replace(/^\|+|\|+$/g, "")
       .split("|")
       .map((c) => c.trim());
     if (cells.length >= 2 && (cells[0] ?? "").replace(/^`+|`+$/g, "").toLowerCase() === row) {
@@ -374,12 +585,14 @@ function listValue(policy: string, section: string, key: string): string | null 
   return null;
 }
 
-export function setup(repo: string, ref = "origin/main", since = "30 days ago") {
-  if (ref.startsWith("-")) {
-    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
-  }
-  const changes = landedChanges(repo, ref, since);
-  const policy = showAtRef(repo, ref, POLICY_FILE);
+function buildSetupReport(
+  ref: string,
+  since: string,
+  changes: Array<{ sha: string; subject: string; revert: boolean }>,
+  policy: string | null,
+  ledger: string,
+  ledgerText: string | null,
+) {
   const checks: Array<{ name: string; ok: boolean; detail: string; fix: string }> = [];
   const check = (name: string, ok: boolean, detail: string, fix: string) => {
     checks.push({ name, ok, detail, fix: ok ? "" : fix });
@@ -409,10 +622,6 @@ export function setup(repo: string, ref = "origin/main", since = "30 days ago") 
       `name the command or scanner for ${signal} under ## Signals; until then it reads not_run`,
     );
   }
-  const ledgerRaw = listValue(text, "outcomes", "ledger");
-  const ledger =
-    ledgerRaw && isNamed(ledgerRaw) ? ledgerRaw.replace(/^`+|`+$/g, "") : DEFAULT_LEDGER;
-  const ledgerText = showAtRef(repo, ref, ledger);
   const rows =
     ledgerText !== null ? parseOutcomes(ledgerText.split(/\r?\n/), `${ref}:${ledger}`) : [];
   check(
@@ -434,4 +643,36 @@ export function setup(repo: string, ref = "origin/main", since = "30 days ago") 
   );
   const missing = checks.filter((c) => !c.ok).map((c) => c.name);
   return { ref, since, ready: missing.length === 0, missing, checks };
+}
+
+function resolveLedgerPath(policy: string | null): string {
+  const ledgerRaw = listValue(policy ?? "", "outcomes", "ledger");
+  return ledgerRaw && isNamed(ledgerRaw) ? ledgerRaw.replace(/^`+|`+$/g, "") : DEFAULT_LEDGER;
+}
+
+export function setup(repo: string, ref = "origin/main", since = "30 days ago") {
+  if (ref.startsWith("-")) {
+    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
+  }
+  const changes = landedChanges(repo, ref, since);
+  const policy = showAtRef(repo, ref, POLICY_FILE);
+  const ledger = resolveLedgerPath(policy);
+  const ledgerText = showAtRef(repo, ref, ledger);
+  return buildSetupReport(ref, since, changes, policy, ledger, ledgerText);
+}
+
+export async function setupAsync(
+  repo: string,
+  ref = "origin/main",
+  since = "30 days ago",
+  signal?: AbortSignal,
+) {
+  if (ref.startsWith("-")) {
+    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
+  }
+  const changes = await landedChangesAsync(repo, ref, since, null, signal);
+  const policy = await showAtRefAsync(repo, ref, POLICY_FILE, signal);
+  const ledger = resolveLedgerPath(policy);
+  const ledgerText = await showAtRefAsync(repo, ref, ledger, signal);
+  return buildSetupReport(ref, since, changes, policy, ledger, ledgerText);
 }

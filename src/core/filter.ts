@@ -85,7 +85,9 @@ export function readOnlyArgs(
   agentCmd?: string,
   repoRoot = process.cwd(),
 ): string[] {
-  const invocation = resolveReadOnlyInvocation(agent, prompt, repoRoot, config, agentCmd);
+  const invocation = resolveReadOnlyInvocation(agent, prompt, repoRoot, config, agentCmd, {
+    trustRepoAgents: false,
+  });
   if (!invocation) throw new Error(`Unknown agent: ${agent}`);
   return invocation.args;
 }
@@ -102,7 +104,9 @@ export async function classifyWithLLM(
   const prompt = CLASSIFY_PROMPT.replace("{job_list}", jobList);
 
   const cwd = repoRoot ?? process.cwd();
-  const invocation = resolveReadOnlyInvocation(agent, prompt, cwd, config, agentCmd);
+  const invocation = resolveReadOnlyInvocation(agent, prompt, cwd, config, agentCmd, {
+    trustRepoAgents: false,
+  });
   if (!invocation || !which(invocation.binary)) return null;
   const result = await runProcess(invocation.binary, invocation.args, {
     cwd,
@@ -171,6 +175,17 @@ export function requireSelection(jobs: CIJob[], only: string[] | null) {
   );
   if (missing?.length) throw new Error(`Requested jobs missing or blocked: ${missing.join(", ")}`);
   if (!jobs.some((job) => !job.skipReason)) throw new Error("No runnable CI jobs");
+}
+
+export function previewFilter(
+  jobs: CIJob[],
+  cfg: FilterConfig,
+  classifications: Record<string, string> | null = null,
+): CIJob[] {
+  return jobs.map((job) => {
+    const filtered = computeSkipReason(job.name, cfg, classifications);
+    return { ...job, skipReason: filtered ?? job.skipReason };
+  });
 }
 
 export function applyFilter(

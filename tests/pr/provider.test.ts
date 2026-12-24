@@ -50,7 +50,7 @@ function read(patch: Record<string, unknown> = {}) {
 
 describe("Shepherd snapshots", () => {
   beforeEach(() => vi.resetAllMocks());
-  it("uses only the read-only API and forwards cancellation", async () => {
+  it("uses only the read-only API and forwards cancellation and pinned GH_HOST", async () => {
     expect(await read()).toEqual({
       head,
       state: "green",
@@ -58,12 +58,15 @@ describe("Shepherd snapshots", () => {
       failedChecks: [],
       draft: false,
     });
-    const [binary, args, forwarded] = vi.mocked(capture).mock.calls[0] ?? [];
+    const [binary, args, forwarded, env] = vi.mocked(capture).mock.calls[0] ?? [];
     expect(binary).toBe("node");
     expect(forwarded).toBe(signal);
-    expect(args?.[0]).toContain("shepherd-worker");
+    const workerArg = args?.[0] ?? "";
+    expect(workerArg).toContain("shepherd-worker");
     expect(args?.at(-1)).toBe("Owner/example#5");
-    const workerSource = readFileSync(resolve("src/pr/shepherd-worker.ts"), "utf8");
+    expect(env?.GH_HOST).toBe("github.com");
+    expect(env?.GH_PROMPT_DISABLED).toBe("1");
+    const workerSource = readFileSync(workerArg, "utf8");
     expect(workerSource).toContain(".status(");
     expect(workerSource).not.toContain(".iterate(");
   });
@@ -175,12 +178,12 @@ describe("Shepherd snapshots", () => {
     expect(result.state).toBe("blocked");
     expect(result.failedChecks).toEqual([]);
   });
-  it("observes both quota reset and Retry-After", async () => {
+  it("observes both quota reset (including float timestamps) and Retry-After", async () => {
     vi.mocked(capture).mockResolvedValueOnce(
       JSON.stringify({
         errorCode: 75,
         retryAfterSeconds: 90,
-        resetAt: Math.floor(Date.now() / 1000) + 120,
+        resetAt: Date.now() / 1000 + 120.7,
       }),
     );
     const error = await observe(ref, 5, signal).catch((err) => err);

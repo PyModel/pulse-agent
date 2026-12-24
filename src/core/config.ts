@@ -1,20 +1,32 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
-import { AGENT_NAME_PATTERN, isKnownAgent, listBuiltinAgents } from "../drivers/registry.js";
+import {
+  AGENT_NAME_PATTERN,
+  SafeBinarySchema,
+  SafeEnvMapSchema,
+  SafeTimeoutSecondsSchema,
+  isBuiltinAgent,
+  isKnownAgent,
+  listBuiltinAgents,
+} from "../drivers/registry.js";
+import { redact } from "../util.js";
+import { assertContainedRegularFile, readBoundedFile } from "./fs-guard.js";
+
+const MAX_CONFIG_BYTES = 256 * 1024;
 
 const CustomAgentSchema = z
   .object({
-    binary: z.string().min(1),
+    binary: SafeBinarySchema,
     fix_args: z.array(z.string()).optional(),
     read_only_args: z.array(z.string()).optional(),
     prompt_mode: z.enum(["arg", "stdin"]).optional(),
     output_parser: z.enum(["plain", "claude-stream-json"]).optional(),
-    timeout_seconds: z.number().int().positive().optional(),
-    env: z.record(z.string(), z.string()).optional(),
+    timeout_seconds: SafeTimeoutSecondsSchema.optional(),
+    env: SafeEnvMapSchema.optional(),
   })
   .strict();
 
@@ -35,6 +47,17 @@ const ConfigSchema = z
   })
   .strict()
   .superRefine((data, ctx) => {
+    if (data.agents) {
+      for (const name of Object.keys(data.agents)) {
+        if (isBuiltinAgent(name)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["agents", name],
+            message: `Cannot override built-in agent preset '${name}' in repository config`,
+          });
+        }
+      }
+    }
     if (data.agent && !isKnownAgent(data.agent, data)) {
       ctx.addIssue({
         code: "custom",
@@ -65,16 +88,17 @@ export function loadConfig(repoRoot: string): PulseConfig | null {
 
     let raw: string;
     try {
-      raw = readFileSync(path, "utf-8");
+      const real = assertContainedRegularFile(repoRoot, path);
+      raw = readBoundedFile(real, MAX_CONFIG_BYTES);
     } catch (err) {
-      throw new ConfigError(`Failed to read ${name}: ${(err as Error).message}`);
+      throw new ConfigError(`Failed to read ${name}: ${redact((err as Error).message)}`);
     }
 
     let parsed: unknown;
     try {
-      parsed = parseYaml(raw);
+      parsed = parseYaml(raw, { merge: true, prettyErrors: false });
     } catch (err) {
-      throw new ConfigError(`Invalid YAML in ${name}: ${(err as Error).message}`);
+      throw new ConfigError(`Invalid YAML in ${name}: ${redact((err as Error).message)}`);
     }
 
     if (parsed === null || parsed === undefined) return {};

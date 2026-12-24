@@ -4,7 +4,9 @@ Pulse runs local verification jobs, investigates failed GitHub checks and evalua
 
 ## Build from source
 
-Runtime execution requires **Node 24+ (or Bun)**, Git and Bash on a POSIX host (zero runtime Python dependency). GitHub reads require an authenticated `gh` CLI. Building `vendor/pr-shepherd` from source uses `pnpm`.
+**Runtime prerequisites**: **Node 24+** (or Bun for interactive OpenTUI mode), Git and Bash on a POSIX host. Zero runtime Python dependency. GitHub reads require an authenticated `gh` CLI.
+
+**Build and verification prerequisites**: Bun (workspace scripts and `tsup`), `pnpm` (builds `vendor/pr-shepherd`), and Python 3 (runs the upstream `vendor/autonomous-pr/tests/test_gate.py` parity check inside `bun run verify`).
 
 ```sh
 bun install --frozen-lockfile
@@ -20,9 +22,9 @@ Use the absolute path to the built CLI from the target checkout. The examples be
 
 Pulse supports built-in presets (`claude`, `codex`, `pi`, `opencode`, `omp`, `gemini`) and any custom CLI coding agent with zero code changes:
 
-- **MCP server (stdio)**: Run `pulse mcp` or export ready-to-paste client config with `pulse integrate --format mcp`.
+- **MCP server (stdio)**: Run `pulse mcp` or export ready-to-paste client config with `pulse integrate --format mcp`. By default, `pulse mcp` scopes filesystem access to the current working directory (`--root <path>` to add roots, `--allow-any-root` to disable), disables arbitrary `--agent-cmd` (`--allow-agent-cmd` to opt in), and ignores untrusted repo `.pulse.yml` `agents:` definitions (`--trust-repo-agents` to opt in).
 - **Self-contained skill**: Export with `pulse integrate --format skill` (no relative package paths).
-- **Custom CLI driver via `.pulse.yml`**: Define `agents.<name>` with `binary`, `fix_args`, `read_only_args`, and `prompt_mode` (`arg` or `stdin`). See [.pulse.example.yml](.pulse.example.yml).
+- **Custom CLI driver via `.pulse.yml`**: Define `agents.<name>` with `binary`, `fix_args`, `read_only_args`, and `prompt_mode` (`arg` or `stdin`). Built-in preset names cannot be overridden by `.pulse.yml`. See [.pulse.example.yml](.pulse.example.yml).
 - **Custom CLI driver inline**: Pass `--agent-cmd 'my-agent --fix {prompt}'` (or omit `{prompt}` to deliver prompts via stdin) to `pulse run`, `pulse pr --fix`, or `pulse generate`.
 
 ## Check a PR
@@ -69,6 +71,6 @@ pulse integrate --output json
 pulse mcp
 ```
 
-Every JSON and NDJSON response carries `schema_version: 1` and is validated against strict Zod schemas. One attempt means verification only. More attempts enable editing. Every edit invalidates previous local passes. Watch mode requires `--watch-fix` to edit. The offline gate evaluates supplied input only (`-` reads stdin).
+Structured JSON and NDJSON subcommand responses carry `schema_version: 1` on stdout and are validated against strict Zod schemas (raw single-format exports like `pulse integrate --format mcp` or `--format skill` emit the requested config or markdown directly). When `--output json` or `--output ndjson` fails, Pulse writes a redacted `ErrorOutputSchema` JSON object to stderr. One attempt means verification only. More attempts enable editing. Every edit invalidates previous local passes. Watch mode requires `--watch-fix` to edit. The offline gate evaluates supplied input only (`-` reads stdin).
 
 See [migration and coverage](docs/consolidation.md) for defaults, supported jobs, limitations and rollback. All three components use MIT licenses. Retain [Pulse](LICENSE), [Shepherd](vendor/pr-shepherd/LICENSE) and [Autonomous PR](vendor/autonomous-pr/LICENSE) notices.

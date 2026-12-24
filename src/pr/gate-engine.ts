@@ -221,10 +221,10 @@ function checkBreakGlass(data: Record<string, unknown>, problems: string[]): voi
   if (typeof glass.declared_by !== "string" || !humans.includes(glass.declared_by)) {
     problems.push("break_glass.declared_by: must be a human listed in humans");
   }
-  if (!isStrList(glass.waive ?? [])) {
+  if (!isStrList(glass.waive === undefined ? [] : glass.waive)) {
     problems.push("break_glass.waive: must be a list of signal names");
   }
-  if (!isStrList(data.waivable_signals ?? [])) {
+  if (!isStrList(data.waivable_signals === undefined ? [] : data.waivable_signals)) {
     problems.push("waivable_signals: must be a list of signal names");
   }
 }
@@ -248,15 +248,16 @@ export function validate(data: unknown): string[] {
   if (!isStrList(data.policy_files)) {
     problems.push("policy_files: must be a list of paths (empty when no POLICY.md applies)");
   }
-  if (!isStrList(data.extra_signals ?? [])) {
+  const rawExtra = data.extra_signals === undefined ? [] : data.extra_signals;
+  if (!isStrList(rawExtra)) {
     problems.push("extra_signals: must be a list of signal names");
   }
   if (Object.hasOwn(data, "short_seat_signals")) {
     const shortSignals = data.short_seat_signals;
     if (!isStrList(shortSignals, false)) {
       problems.push("short_seat_signals: must name at least one signal");
-    } else if (isStrList(data.extra_signals ?? [])) {
-      const extras = (data.extra_signals as string[] | undefined) ?? [];
+    } else if (isStrList(rawExtra)) {
+      const extras = rawExtra;
       const always: string[] = [
         ...BASE_SIGNALS,
         ...extras.filter((s) => !(BASE_SIGNALS as readonly string[]).includes(s)),
@@ -321,6 +322,28 @@ function changeClass(data: Record<string, unknown>): { cls: number; reasons: str
   return { cls, reasons };
 }
 
+interface ApprovalRecord {
+  human: string;
+  sha: string;
+  via?: string;
+  class_at_approval?: unknown;
+  carry?: Record<string, unknown>;
+}
+
+function approvalHolds(approval: ApprovalRecord, head: string, cls: number): boolean {
+  if (approval.sha === head) return true;
+  const carry = approval.carry ?? {};
+  const classAt = approval.class_at_approval;
+  return (
+    carry.within_comments === true &&
+    carry.adds_scope === false &&
+    carry.adds_risk === false &&
+    typeof classAt === "number" &&
+    Number.isInteger(classAt) &&
+    classAt >= cls
+  );
+}
+
 function countHumans(
   data: Record<string, unknown>,
   cls: number,
@@ -329,25 +352,11 @@ function countHumans(
   const listed = new Set(data.humans as string[]);
   const counted: string[] = [];
   const stale: string[] = [];
-  const approvals = data.approvals as Array<{
-    human: string;
-    sha: string;
-    class_at_approval?: unknown;
-    carry?: Record<string, unknown>;
-  }>;
+  const approvals = data.approvals as ApprovalRecord[];
   for (const approval of approvals) {
     const who = approval.human;
     if (!listed.has(who) || counted.includes(who)) continue;
-    const carry = approval.carry ?? {};
-    const classAt = approval.class_at_approval;
-    const carried =
-      carry.within_comments === true &&
-      carry.adds_scope === false &&
-      carry.adds_risk === false &&
-      typeof classAt === "number" &&
-      Number.isInteger(classAt) &&
-      classAt >= cls;
-    if (approval.sha === head || carried) {
+    if (approvalHolds(approval, head, cls)) {
       counted.push(who);
       const idx = stale.indexOf(who);
       if (idx !== -1) stale.splice(idx, 1);
@@ -441,7 +450,8 @@ export function decide(data: unknown): GateVerdict {
   const signals = input.signals as Record<string, Record<string, unknown>>;
   for (const name of needed) {
     if (waived.includes(name)) continue;
-    const blocker = signalBlocker(name, signals[name], head);
+    const signal = Object.hasOwn(signals, name) ? signals[name] : undefined;
+    const blocker = signalBlocker(name, signal, head);
     if (blocker) blocked.push(blocker);
   }
   const { counted, stale } = countHumans(input, cls);
@@ -452,7 +462,7 @@ export function decide(data: unknown): GateVerdict {
     blocked.push(`break glass: ${glass.declared_by} has no approval that holds at this head`);
   }
   return {
-    pr: input.pr as number | null | undefined,
+    pr: (input.pr === undefined ? null : input.pr) as number | null,
     head_sha: head,
     verdict: `${cls}_HUMAN` as "0_HUMAN" | "1_HUMAN" | "2_HUMAN",
     class: cls,
@@ -498,11 +508,16 @@ export async function fetchPrState(
         `gh pr view ${number} failed: ${result.stderr.trim() || result.exitCode}`,
       ]);
     }
+    let parsed: unknown;
     try {
-      return JSON.parse(result.stdout) as PrViewState;
+      parsed = JSON.parse(result.stdout);
     } catch {
       throw new InputError([`gh pr view ${number}: output is not JSON`]);
     }
+    if (!isPlainObject(parsed)) {
+      throw new InputError([`gh pr view ${number}: output must be a JSON object`]);
+    }
+    return parsed as PrViewState;
   } catch (err) {
     if (err instanceof InputError) throw err;
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -519,6 +534,16 @@ export function verifyPr(
 ): VerifiedGateVerdict {
   const head = data.head_sha as string;
   const blocked = [...verdict.blocked_by];
+  if (!isPlainObject(state)) {
+    blocked.push("pr state: invalid GitHub PR payload");
+    return {
+      ...verdict,
+      may_land: false,
+      blocked_by: blocked,
+      verified_pr: true,
+      session_approvals: [],
+    };
+  }
   if (state.headRefOid !== head) {
     blocked.push(
       `pr head is ${String(state.headRefOid).slice(0, 12)}, the input judged ${head.slice(0, 12)}`,
@@ -528,27 +553,40 @@ export function verifyPr(
     blocked.push("draft: GitHub shows the PR as a draft");
   }
   const latest = new Map<string, PrReviewState>();
-  for (const review of state.reviews ?? []) {
-    if (
-      review.state === "APPROVED" ||
-      review.state === "CHANGES_REQUESTED" ||
-      review.state === "DISMISSED"
-    ) {
-      const login = (review.author?.login ?? "").toLowerCase();
-      latest.set(login, review);
+  if (state.reviews !== undefined && !Array.isArray(state.reviews)) {
+    blocked.push("reviews: GitHub returned a non-list review payload");
+  } else {
+    for (const review of state.reviews ?? []) {
+      if (!isPlainObject(review)) continue;
+      if (
+        review.state === "APPROVED" ||
+        review.state === "CHANGES_REQUESTED" ||
+        review.state === "DISMISSED"
+      ) {
+        const rawLogin = isPlainObject(review.author) ? review.author.login : undefined;
+        const login = typeof rawLogin === "string" ? rawLogin.trim().toLowerCase() : "";
+        if (login.length > 0) latest.set(login, review);
+      }
     }
   }
-  const approvals = data.approvals as Array<{ human: string; sha: string; via?: string }>;
+  const approvals = data.approvals as ApprovalRecord[];
   const session: string[] = [];
   for (const who of verdict.humans_counted) {
-    const mine = approvals.filter((a) => a.human === who);
-    if (mine.some((a) => a.via === "session")) {
+    const holding = approvals.filter(
+      (a) => a.human === who && approvalHolds(a, head, verdict.class),
+    );
+    if (holding.some((a) => a.via === "session")) {
       session.push(who);
       continue;
     }
-    const review = latest.get(normalizeHandle(who));
-    const shas = new Set(mine.map((a) => a.sha));
-    if (review?.state !== "APPROVED" || !review.commit?.oid || !shas.has(review.commit.oid)) {
+    const handle = normalizeHandle(who);
+    const review = handle ? latest.get(handle) : undefined;
+    const shas = new Set(holding.map((a) => a.sha));
+    const reviewOid =
+      isPlainObject(review?.commit) && typeof review.commit.oid === "string"
+        ? review.commit.oid
+        : "";
+    if (review?.state !== "APPROVED" || !reviewOid || !shas.has(reviewOid)) {
       blocked.push(
         `approval by ${who}: GitHub shows no approving review at the SHA the input names`,
       );
@@ -566,10 +604,14 @@ export function verifyPr(
 export {
   type HealthOptions,
   health,
+  healthAsync,
   isRevert,
   landedChanges,
+  landedChangesAsync,
   parseOutcomes,
   policyChain,
+  policyChainAsync,
   readOutcomes,
   setup,
+  setupAsync,
 } from "./gate-repo.js";

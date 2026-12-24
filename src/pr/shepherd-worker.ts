@@ -16,9 +16,17 @@ interface ShepherdApiModule {
 }
 
 interface ShepherdErrorLike {
-  exitCode?: number;
-  retryAfterSeconds?: number;
-  rateLimit?: { remaining?: number; resetAt?: number };
+  exitCode?: unknown;
+  retryAfterSeconds?: unknown;
+  rateLimit?: { remaining?: unknown; resetAt?: unknown };
+}
+
+function normalizeExitCode(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 70;
+}
+
+function normalizePositiveFinite(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 async function runWorker(): Promise<void> {
@@ -28,22 +36,29 @@ async function runWorker(): Promise<void> {
     process.stderr.write("Usage: shepherd-worker <api-url> <owner/repo#pr>\n");
     process.exit(2);
   }
-  const mod = (await import(apiUrl)) as ShepherdApiModule;
   try {
+    const mod = (await import(apiUrl)) as ShepherdApiModule;
     const result = await mod.createPrShepherd({ transport: "graphql" }).status({ pr: prRef });
     process.stdout.write(
       JSON.stringify(result, (key, value) => (REDACTED_KEYS.has(key) ? undefined : value)),
     );
   } catch (err) {
     const error = err as ShepherdErrorLike | null;
+    const resetRaw =
+      error?.rateLimit?.remaining === 0
+        ? normalizePositiveFinite(error.rateLimit.resetAt)
+        : undefined;
     process.stdout.write(
       JSON.stringify({
-        errorCode: error?.exitCode ?? 70,
-        retryAfterSeconds: error?.retryAfterSeconds,
-        resetAt: error?.rateLimit?.remaining === 0 ? error.rateLimit.resetAt : undefined,
+        errorCode: normalizeExitCode(error?.exitCode),
+        retryAfterSeconds: normalizePositiveFinite(error?.retryAfterSeconds),
+        resetAt: resetRaw !== undefined ? Math.ceil(resetRaw) : undefined,
       }),
     );
   }
 }
 
-void runWorker();
+runWorker().catch((err) => {
+  process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+  process.exit(1);
+});

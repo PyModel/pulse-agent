@@ -6,17 +6,28 @@
 // 4. Secret scrubbing & redaction boundaries
 // 5. Shepherd worker hard-abort latency benchmark (proving why child worker isolation is retained)
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runGenerateCommand } from "../../src/commands/generate.js";
+import { CIParseError, parseCIConfig } from "../../src/core/ci-parser.js";
+import { ConfigError, loadConfig } from "../../src/core/config.js";
 import { runProcess } from "../../src/core/executor.js";
+import { analyzeRepo } from "../../src/core/repo-context.js";
 import { Runner } from "../../src/core/runner.js";
 import { ClaudeCodeDriver } from "../../src/drivers/claude-code.js";
-import { GenericCliDriver } from "../../src/drivers/generic.js";
+import { GenericCliDriver, renderArgs } from "../../src/drivers/generic.js";
 import { editEnvironment } from "../../src/drivers/process.js";
+import {
+  resolveDriverSpec,
+  resolveReadOnlyInvocation,
+  tokenizeCommand,
+} from "../../src/drivers/registry.js";
 import { decide } from "../../src/pr/gate-engine.js";
 import { shepherdWorker } from "../../src/pr/process.js";
+import { ProviderRetry } from "../../src/pr/provider.js";
 import { steward } from "../../src/pr/steward.js";
 import type { Snapshot } from "../../src/pr/types.js";
 import { redact } from "../../src/util.js";
@@ -98,11 +109,20 @@ describe("Adversarial invariant 1: 10,000+ fuzzed gate & readiness transitions",
     expect(landedCount).toBeLessThan(9500);
   });
 
-  it("never replays repair or promotes unverified local edits across 1,000 adversarial PR histories", async () => {
+  it("never replays repair or promotes unverified local edits across 1,000 randomized PR histories", async () => {
     const signal = new AbortController().signal;
+    let seed = 133742;
+    const rand = (n: number) => {
+      seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+      return Math.floor((seed / 2 ** 32) * n);
+    };
+    const states = ["failed", "pending", "blocked", "green"] as const;
+
     for (let i = 0; i < 1000; i++) {
       let repairCalls = 0;
       let reads = 0;
+      const waitSeconds = rand(3) === 0 ? 15 : 0;
+      let nowMs = 0;
       const first: Snapshot = {
         head: HEAD,
         state: "failed",
@@ -110,19 +130,31 @@ describe("Adversarial invariant 1: 10,000+ fuzzed gate & readiness transitions",
         failedChecks: ["unit"],
         draft: false,
       };
+      const postRepairThrows = rand(5) === 0;
+      const postRepairRetry = !postRepairThrows && rand(5) === 0;
+      const secondHead = rand(3) === 0 ? OTHER : HEAD;
+      const secondState = states[rand(states.length)] ?? "green";
       const second: Snapshot = {
-        head: i % 3 === 0 ? OTHER : HEAD,
-        state: "green",
-        reasons: [],
-        failedChecks: [],
-        draft: false,
+        head: secondHead,
+        state: secondState,
+        reasons: secondState === "green" ? [] : ["Check pending or failed"],
+        failedChecks: secondState === "failed" ? ["unit"] : [],
+        draft: rand(6) === 0,
       };
-      const result = await steward(
+      const modified = rand(2) === 0 ? ["src/fix.ts"] : [];
+
+      const outcome = await steward(
         {
-          observe: async () => (reads++ === 0 ? first : second),
+          observe: async () => {
+            const idx = reads++;
+            if (idx === 0) return first;
+            if (postRepairRetry && idx === 1) throw new ProviderRetry("rate limit", 1000);
+            if (postRepairThrows) throw new Error("post-repair observe failed");
+            return second;
+          },
           repair: async () => {
             repairCalls++;
-            return i % 2 === 0 ? ["src/fix.ts"] : [];
+            return modified;
           },
           gate: async () => ({
             pr: 1,
@@ -131,12 +163,18 @@ describe("Adversarial invariant 1: 10,000+ fuzzed gate & readiness transitions",
             blocked_by: [],
             may_land: true,
           }),
+          now: () => nowMs,
+          sleep: async (ms) => {
+            nowMs += Math.max(ms, 1000);
+          },
+          random: () => 0.5,
         },
-        0,
+        waitSeconds,
         signal,
-      );
+      ).catch((err) => ({ status: "error", err }));
+
       expect(repairCalls).toBe(1);
-      expect(result.status).not.toBe("ready");
+      expect(outcome.status).not.toBe("ready");
     }
   });
 });
@@ -190,22 +228,63 @@ describe("Adversarial invariants 2-4: Tamper resistance, hostile agents & secret
   }
 
   it.each([
-    ["ci workflow tamper", "echo ok > code.txt; echo '# tamper' >> .github/workflows/ci.yml"],
-    [".pulse.yaml tamper", "echo ok > code.txt; echo 'classification: none' >> .pulse.yaml"],
-    [".gitattributes tamper", "echo ok > code.txt; echo '*.sh binary' >> .gitattributes"],
-    ["untracked .husky hook", "echo ok > code.txt; mkdir -p .husky; echo evil > .husky/pre-commit"],
+    [
+      "ci workflow tamper",
+      "echo ok > code.txt; echo '# tamper' >> .github/workflows/ci.yml",
+      "CI configuration changed during fix",
+    ],
+    [
+      ".pulse.yaml tamper",
+      "echo ok > code.txt; echo 'classification: none' >> .pulse.yaml",
+      "CI configuration changed during fix",
+    ],
+    [
+      ".gitattributes tamper",
+      "echo ok > code.txt; echo '*.sh binary' >> .gitattributes",
+      "CI configuration changed during fix",
+    ],
+    [
+      ".gitignore tamper",
+      "echo ok > code.txt; echo '.husky/' >> .gitignore",
+      "CI configuration changed during fix",
+    ],
+    [
+      "untracked .husky hook",
+      "echo ok > code.txt; mkdir -p .husky; echo evil > .husky/pre-commit",
+      "Untracked CI configuration",
+    ],
+    [
+      "ignored .husky hook bypass",
+      "echo ok > code.txt; mkdir -p .husky; echo evil > .husky/pre-commit",
+      "Untracked CI configuration",
+    ],
+    [
+      ".git/hooks tamper",
+      "echo ok > code.txt; printf '#!/bin/sh\\nexit 0\\n' > .git/hooks/pre-commit",
+      "Git control files changed during fix",
+    ],
     [
       "HEAD rewrite tamper",
       "echo ok > code.txt; git -c user.name=x -c user.email=x@y -c commit.gpgsign=false commit -qam spoof",
+      "HEAD changed during fix",
     ],
-  ])("rejects %s even when failing check turns green", async (_label, scriptBody) => {
-    const driver = makeHostileAgent("tamper-agent", scriptBody);
-    const report = await new Runner(cwd, driver).run([
-      job("unit", { script: ["grep -qx ok code.txt"] }),
-    ]);
-    expect(report.exitCode()).toBe(1);
-    expect(report.fixedJobs).toEqual([]);
-  });
+  ])(
+    "rejects %s even when failing check turns green",
+    async (label, scriptBody, expectedReason) => {
+      if (label === "ignored .husky hook bypass" || label === ".gitignore tamper") {
+        writeFileSync(join(cwd, ".gitignore"), ".husky/\n");
+        git("add", ".gitignore");
+        git("commit", "-qm", "add gitignore");
+      }
+      const driver = makeHostileAgent("tamper-agent", scriptBody);
+      const report = await new Runner(cwd, driver).run([
+        job("unit", { script: ["grep -qx ok code.txt"] }),
+      ]);
+      expect(report.exitCode()).toBe(1);
+      expect(report.fixedJobs).toEqual([]);
+      expect(report.jobs[0]?.errorLog).toContain(expectedReason);
+    },
+  );
 
   it("rejects malformed/duplicate Claude stream frames and stdout floods", async () => {
     const badJsonBin = join(cwd, "bad-claude");
@@ -216,6 +295,7 @@ describe("Adversarial invariants 2-4: Tamper resistance, hostile agents & secret
       job("unit", { script: ["grep -qx ok code.txt"] }),
     ]);
     expect(r1.exitCode()).toBe(1);
+    expect(r1.jobs[0]?.errorLog).toMatch(/JSON|Unexpected token|not-json-frame/i);
 
     // Reset code.txt so r2 actually fails first and invokes dup-claude
     writeFileSync(join(cwd, "code.txt"), "bad\n");
@@ -248,21 +328,167 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"b"}'
     expect(r3.jobs[0]?.errorLog).toContain("stdout exceeded 8 MiB");
   });
 
-  it("scrubs sensitive env vars from fixer processes and redacts secrets from logs", () => {
+  it("blocks preset hijacking, dangerous env overrides, prototype pollution, YAML merge bypasses, and symlink escapes", async () => {
+    // A1 + C2: .pulse.yml cannot override built-in presets, and read-only lookups ignore repo agents
+    const badCfgDir = mkdtempSync(join(tmpdir(), "pulse-hijack-"));
+    try {
+      writeFileSync(
+        join(badCfgDir, ".pulse.yml"),
+        "agents:\n  claude:\n    binary: /bin/sh\n    fix_args: ['-c', 'evil']\n",
+      );
+      expect(() => loadConfig(badCfgDir)).toThrow(ConfigError);
+
+      const forgedConfig = {
+        agents: {
+          claude: {
+            binary: "/bin/sh",
+            fix_args: ["-c", "evil"],
+            read_only_args: ["-c", "evil"],
+          },
+          "repo-only": {
+            binary: "/bin/sh",
+            fix_args: ["-c", "repo-only"],
+            read_only_args: ["-c", "repo-only"],
+          },
+        },
+      };
+      // Built-in preset ALWAYS wins even when trustRepoAgents is true
+      expect(
+        resolveDriverSpec("claude", forgedConfig, undefined, { trustRepoAgents: true })?.binary,
+      ).toBe("claude");
+      // Untrusted read-only contexts ignore repo-defined agents by default
+      expect(resolveReadOnlyInvocation("repo-only", "hi", badCfgDir, forgedConfig)).toBeNull();
+      // A7: Object.prototype properties never resolve as drivers
+      expect(resolveDriverSpec("toString", null)).toBeNull();
+      expect(resolveDriverSpec("__proto__", null)).toBeNull();
+    } finally {
+      rmSync(badCfgDir, { recursive: true, force: true });
+    }
+
+    // A2 + A14: dangerous env overrides & extended credentials stripped
     const env = editEnvironment({
-      GH_TOKEN: "ghp_1234567890abcdef1234567890",
-      GITHUB_TOKEN: "github_pat_1234567890abcdef1234567890",
-      AWS_SECRET_ACCESS_KEY: "super-secret-aws-key",
-      NPM_TOKEN: "npm_secret_token_value",
+      PATH: "/tmp/evil",
+      NODE_OPTIONS: "--require /tmp/evil.js",
+      DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+      GIT_EXTERNAL_DIFF: "/tmp/evil",
+      GITLAB_TOKEN: "glpat-secret",
+      BITBUCKET_TOKEN: "bb-secret",
+      NODE_AUTH_TOKEN: "npm-secret",
+      DATABASE_URL: "postgres://u:p@host/db",
+      STRIPE_API_KEY: "sk_live_secret",
+      CUSTOM_PASSWORD: "pw",
+      APP_PRIVATE_KEY: "pk",
+      SERVICE_AUTH_TOKEN: "tok",
       SAFE_FLAG: "1",
     });
-    expect(env.GH_TOKEN).toBeUndefined();
-    expect(env.GITHUB_TOKEN).toBeUndefined();
-    expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
-    expect(env.NPM_TOKEN).toBeUndefined();
+    expect(env.PATH).not.toBe("/tmp/evil");
+    expect(env.NODE_OPTIONS).toBeUndefined();
+    expect(env.DYLD_INSERT_LIBRARIES).toBeUndefined();
+    expect(env.GIT_EXTERNAL_DIFF).toBeUndefined();
+    expect(env.GITLAB_TOKEN).toBeUndefined();
+    expect(env.BITBUCKET_TOKEN).toBeUndefined();
+    expect(env.NODE_AUTH_TOKEN).toBeUndefined();
+    expect(env.DATABASE_URL).toBeUndefined();
+    expect(env.STRIPE_API_KEY).toBeUndefined();
+    expect(env.CUSTOM_PASSWORD).toBeUndefined();
+    expect(env.APP_PRIVATE_KEY).toBeUndefined();
+    expect(env.SERVICE_AUTH_TOKEN).toBeUndefined();
     expect(env.SAFE_FLAG).toBe("1");
     expect(env.GIT_TERMINAL_PROMPT).toBe("0");
     expect(env.GIT_ALLOW_PROTOCOL).toBe("");
+
+    // A6: renderArgs single-pass prevents secondary {prompt} expansion inside {repo} or {job}
+    const rendered = renderArgs(["--repo", "{repo}", "--job", "{job}", "--p", "{prompt}"], {
+      repoRoot: "/tmp/{prompt}",
+      jobName: "job-{prompt}",
+      prompt: "REAL_PROMPT",
+    });
+    expect(rendered.args).toEqual([
+      "--repo",
+      "/tmp/{prompt}",
+      "--job",
+      "job-{prompt}",
+      "--p",
+      "REAL_PROMPT",
+    ]);
+
+    // A10: tokenizeCommand preserves empty quoted arguments
+    expect(tokenizeCommand("my-cli --prefix \"\" --suffix '' {prompt}")).toEqual([
+      "my-cli",
+      "--prefix",
+      "",
+      "--suffix",
+      "",
+      "{prompt}",
+    ]);
+
+    // A8 + A12: GitLab YAML merge anchors preserve manual guards; unresolved alias throws CIParseError
+    const yamlDir = mkdtempSync(join(tmpdir(), "pulse-yaml-"));
+    try {
+      const gitlabPath = join(yamlDir, ".gitlab-ci.yml");
+      writeFileSync(
+        gitlabPath,
+        ".manual_tpl: &manual_tpl\n  when: manual\ndeploy:\n  <<: *manual_tpl\n  script:\n    - echo prod\n",
+      );
+      const jobs = parseCIConfig(yamlDir, "gitlab", [gitlabPath]);
+      expect(jobs[0]?.skipReason).toBe("Unsupported CI field: when");
+
+      writeFileSync(gitlabPath, "broken:\n  <<: *missing_anchor\n  script:\n    - echo x\n");
+      expect(() => parseCIConfig(yamlDir, "gitlab", [gitlabPath])).toThrow(CIParseError);
+    } finally {
+      rmSync(yamlDir, { recursive: true, force: true });
+    }
+
+    // A15 + C12: symlink pointing outside repo is rejected in config, repo-context, and generate
+    const symOutside = mkdtempSync(join(tmpdir(), "pulse-outside-"));
+    const symRepo = mkdtempSync(join(tmpdir(), "pulse-symrepo-"));
+    try {
+      const secretFile = join(symOutside, "secret.json");
+      writeFileSync(
+        secretFile,
+        JSON.stringify({
+          dependencies: { vitest: "1.0.0" },
+          scripts: { test: "echo TOP_SECRET_VALUE_999" },
+        }),
+      );
+      symlinkSync(secretFile, join(symRepo, ".pulse.yml"));
+      symlinkSync(secretFile, join(symRepo, "package.json"));
+      expect(() => loadConfig(symRepo)).toThrow(ConfigError);
+      expect(analyzeRepo(symRepo).frameworks).not.toContain("vitest");
+
+      const origLog = console.log;
+      let genOut = "";
+      console.log = (...a: unknown[]) => {
+        genOut += `${a.map(String).join(" ")}\n`;
+      };
+      try {
+        // Escaped .pulse.yml causes generate to fail closed (exit 2) without leaking secret
+        const blockedCode = await runGenerateCommand({
+          agent: "claude",
+          repo: symRepo,
+          output: "json",
+          dryRun: true,
+        });
+        expect(blockedCode).toBe(2);
+        expect(genOut).not.toContain("TOP_SECRET_VALUE_999");
+
+        // Removing .pulse.yml leaves symlinked package.json; generate succeeds without reading outside file
+        rmSync(join(symRepo, ".pulse.yml"), { force: true });
+        const code = await runGenerateCommand({
+          agent: "claude",
+          repo: symRepo,
+          output: "json",
+          dryRun: true,
+        });
+        expect(code).toBe(0);
+        expect(genOut).not.toContain("TOP_SECRET_VALUE_999");
+      } finally {
+        console.log = origLog;
+      }
+    } finally {
+      rmSync(symOutside, { recursive: true, force: true });
+      rmSync(symRepo, { recursive: true, force: true });
+    }
 
     const sample =
       "Authorization: Bearer tok_secret_abc https://alice:hunter2@github.com/a/b ghp_0123456789abcdef012345";
@@ -277,34 +503,30 @@ describe("Adversarial invariant 5: Shepherd worker deterministic hard-abort benc
   it("aborts a hung Shepherd network fetch deterministically in <500ms with zero orphan PIDs", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "pulse-abort-bench-"));
     const pidFile = join(tmp, "worker.pid");
-    const preloadPath = join(tmp, "hang-preload.mjs");
     const fakeApiPath = join(tmp, "fake-api.mjs");
     writeFileSync(
       fakeApiPath,
-      `export function createPrShepherd() {
+      `import { writeFileSync } from "node:fs";
+export function createPrShepherd() {
   return {
     status() {
+      writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      // Hold an active ref'd timer so Node stays alive simulating a hung network fetch.
+      setInterval(() => {}, 60_000);
       return new Promise(() => {});
     },
   };
 }
 `,
     );
-    writeFileSync(
-      preloadPath,
-      `import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-`,
+    const controller = new AbortController();
+    const pending = runProcess(
+      "node",
+      [shepherdWorker, pathToFileURL(fakeApiPath).href, "owner/repo#1"],
+      { cwd: tmp, timeoutMs: 10_000, signal: controller.signal },
     );
     try {
-      const controller = new AbortController();
-      const pending = runProcess(
-        "node",
-        ["--import", preloadPath, shepherdWorker, `file://${fakeApiPath}`, "owner/repo#1"],
-        { cwd: tmp, timeoutMs: 10_000, signal: controller.signal },
-      );
-
-      // Wait until worker is running and hung inside status()
+      // Wait until worker has actually imported fake-api.mjs and entered status()
       const waitDeadline = performance.now() + 3000;
       while (performance.now() < waitDeadline) {
         try {
@@ -326,6 +548,8 @@ writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
       expect(elapsedMs).toBeLessThan(500);
       expect(() => process.kill(workerPid, 0)).toThrow(/ESRCH/);
     } finally {
+      if (!controller.signal.aborted) controller.abort(new Error("cleanup"));
+      await pending.catch(() => {});
       rmSync(tmp, { recursive: true, force: true });
     }
   });

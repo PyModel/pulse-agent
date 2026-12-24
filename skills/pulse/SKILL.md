@@ -43,6 +43,6 @@ Use the local path for changes without a PR. Check nontrivial code changes befor
 
 ## MCP and cleanup
 
-Start the stdio MCP server with `pulse mcp` to expose `pulse_list_agents`, `pulse_list_jobs`, `pulse_run`, `pulse_history`, `pulse_pr_status`, `pulse_gate_decide`, `pulse_gate_policy_chain`, `pulse_gate_health`, `pulse_gate_setup`, and the `pulse://skill` resource.
+Start the stdio MCP server with `pulse mcp` to expose `pulse_doctor`, `pulse_list_agents`, `pulse_list_jobs`, `pulse_run`, `pulse_history`, `pulse_pr_status`, `pulse_gate_decide`, `pulse_gate_policy_chain`, `pulse_gate_health`, `pulse_gate_setup`, and the `pulse://skill` resource.
 
 Preserve owned evidence across interruption. Check lock identity and live ownership. Never kill a process or delete a lock because of age alone. Clean only proven task resources. Report cleanup errors, uncertain ownership and partial operations. An interrupted run needs fresh evidence.

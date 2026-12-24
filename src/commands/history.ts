@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { type HistoryEntry, type HistoryStatus, readHistory } from "../core/history.js";
 import {
   HistoryOutputSchema,
   PROTOCOL_SCHEMA_VERSION,
+  emitCommandError,
   formatValidatedJson,
 } from "../core/protocol.js";
 
@@ -110,9 +111,17 @@ function renderRow(e: HistoryEntry, ongoing: boolean, refMs: number): string {
 }
 
 export async function runHistoryCommand(opts: HistoryOptions): Promise<number> {
+  if (!["text", "json"].includes(opts.output)) {
+    emitCommandError("text", "Expected --output text|json");
+    return 2;
+  }
+  if (!Number.isSafeInteger(opts.limit) || opts.limit <= 0) {
+    emitCommandError(opts.output, "Expected --limit to be a positive integer");
+    return 2;
+  }
   const repoRoot = resolve(opts.repo);
-  if (!existsSync(repoRoot)) {
-    console.error(`Error: repo path not found: ${repoRoot}`);
+  if (!existsSync(repoRoot) || !statSync(repoRoot).isDirectory()) {
+    emitCommandError(opts.output, `Error: invalid repo path: ${repoRoot}`);
     return 2;
   }
 

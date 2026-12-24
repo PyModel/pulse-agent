@@ -2,8 +2,8 @@
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import type { FixContext, FixOutcome } from "../core/models.js";
 import { redact } from "../util.js";
-import { invokeFixer } from "./process.js";
-import { buildPrompt } from "./prompt.js";
+import { GenericCliDriver } from "./generic.js";
+import { BUILTIN_PRESETS } from "./registry.js";
 import type { AgentDriver } from "./types.js";
 
 export interface StreamHandler {
@@ -50,38 +50,33 @@ export function createClaudeStreamHandler(emit: ((log: string) => void) | null):
 }
 
 export class ClaudeCodeDriver implements AgentDriver {
-  name = "claude";
-  timeoutSeconds: number;
-  binary: string;
-  onOutput: ((log: string) => void) | null = null;
+  readonly name = "claude";
+  readonly timeoutSeconds: number;
+  readonly binary: string;
+  private readonly inner: GenericCliDriver;
 
   constructor(binary = "claude", timeoutSeconds = 600) {
     this.binary = binary;
     this.timeoutSeconds = timeoutSeconds;
+    const base = BUILTIN_PRESETS.claude;
+    if (!base) throw new Error("Missing built-in claude preset");
+    this.inner = new GenericCliDriver({
+      ...base,
+      binary,
+      timeoutSeconds,
+    });
+  }
+
+  get onOutput(): ((log: string) => void) | null {
+    return this.inner.onOutput;
+  }
+
+  set onOutput(cb: ((log: string) => void) | null) {
+    this.inner.onOutput = cb;
   }
 
   async fix(context: FixContext, signal?: AbortSignal): Promise<FixOutcome> {
-    const stream = createClaudeStreamHandler((log) => this.onOutput?.(log));
-    return invokeFixer(context, {
-      binary: this.binary,
-      timeoutSeconds: this.timeoutSeconds,
-      signal,
-      args: [
-        "-p",
-        buildPrompt(context),
-        "--restricted",
-        "--strict-mcp-config",
-        "--tools",
-        "Read,Edit,Write,Glob,Grep",
-        "--permission-mode",
-        "acceptEdits",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-      ],
-      onStdout: stream.onStdout,
-      finish: stream.finish,
-    });
+    return this.inner.fix(context, signal);
   }
 }
 

@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: MIT
 import { existsSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { PROTOCOL_SCHEMA_VERSION, formatValidatedJson } from "../core/protocol.js";
+import {
+  PROTOCOL_SCHEMA_VERSION,
+  emitCommandError,
+  formatValidatedJson,
+} from "../core/protocol.js";
 import { listBuiltinAgents } from "../drivers/registry.js";
 import { VERSION } from "../version.js";
+
+const SAFE_COMMAND_RE = /^[a-zA-Z0-9._/@:+-]+$/;
 
 export const IntegrateOutputSchema = z.object({
   schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
@@ -24,13 +30,28 @@ export const IntegrateOutputSchema = z.object({
 });
 
 export function resolvePulseCliPath(): string {
-  const here = fileURLToPath(import.meta.url);
-  const candidate = resolve(here, "../../dist/cli.js");
-  if (existsSync(candidate)) return realpathSync(candidate);
-  return resolve(here, "../cli.js");
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "cli.js"), // bundled dist/chunk-*.js -> dist/cli.js
+    resolve(here, "../../dist/cli.js"), // source src/commands/integrate.ts -> dist/cli.js
+    resolve(here, "../cli.ts"), // source fallback before build
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return realpathSync(candidate);
+  }
+  return candidates[1] as string;
+}
+
+function validateCliCommand(command: string): void {
+  if (!SAFE_COMMAND_RE.test(command) || command.startsWith("-")) {
+    throw new Error(
+      "Invalid --command: must be a single safe executable name or path without whitespace or shell metacharacters",
+    );
+  }
 }
 
 export function buildSelfContainedSkill(cliCommand = "pulse"): string {
+  validateCliCommand(cliCommand);
   const agents = listBuiltinAgents().join(", ");
   return `---
 name: pulse
@@ -83,7 +104,8 @@ Start the stdio MCP server with \`${cliCommand} mcp\`. Available tools:
 }
 
 export function buildMcpConfig(cliCommand?: string) {
-  if (cliCommand) {
+  if (cliCommand !== undefined) {
+    validateCliCommand(cliCommand);
     return {
       mcpServers: {
         pulse: {
@@ -111,14 +133,27 @@ export interface IntegrateOptions {
 }
 
 export async function runIntegrateCommand(opts: IntegrateOptions): Promise<number> {
-  if (!["all", "skill", "mcp", "agents"].includes(opts.format)) {
-    console.error("Expected --format all|skill|mcp|agents");
-    return 2;
-  }
   if (!["text", "json"].includes(opts.output)) {
-    console.error("Expected --output text|json");
+    emitCommandError("text", "Expected --output text|json");
     return 2;
   }
+  if (!["all", "skill", "mcp", "agents"].includes(opts.format)) {
+    emitCommandError(opts.output, "Expected --format all|skill|mcp|agents");
+    return 2;
+  }
+  if (opts.command !== undefined) {
+    try {
+      validateCliCommand(opts.command);
+    } catch (err) {
+      emitCommandError(opts.output, err instanceof Error ? err.message : String(err));
+      return 2;
+    }
+  }
+  if (opts.output === "json" && opts.format !== "all") {
+    emitCommandError(opts.output, "--output json only supports --format all");
+    return 2;
+  }
+
   const cliPath = resolvePulseCliPath();
   const mcp = buildMcpConfig(opts.command);
   const skill = buildSelfContainedSkill(opts.command ?? "pulse");
@@ -154,6 +189,7 @@ export async function runIntegrateCommand(opts: IntegrateOptions): Promise<numbe
     console.log(
       JSON.stringify(
         {
+          schema_version: PROTOCOL_SCHEMA_VERSION,
           builtin_agents: builtin,
           custom_agent_config_example: {
             agent: "my-cli",

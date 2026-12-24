@@ -9,6 +9,7 @@ import { runProcess } from "../core/executor.js";
 import {
   DoctorOutputSchema,
   PROTOCOL_SCHEMA_VERSION,
+  emitCommandError,
   formatValidatedJson,
 } from "../core/protocol.js";
 import { listBuiltinAgents, listConfiguredAgents, resolveDriverSpec } from "../drivers/registry.js";
@@ -66,13 +67,13 @@ function checkRuntime(): CheckResult {
   }
   const nodeMatch = process.version.match(/^v(\d+)/);
   const nodeMajor = nodeMatch ? Number.parseInt(nodeMatch[1] ?? "0", 10) : 0;
-  if (nodeMajor >= 20) {
+  if (nodeMajor >= 24) {
     return { name: "Runtime", status: "pass", message: `node ${process.version}` };
   }
   return {
     name: "Runtime",
     status: "fail",
-    message: `node ${process.version} too old. Upgrade to node 20+ or bun 1.x`,
+    message: `node ${process.version} too old. Upgrade to node 24+ or bun 1.x`,
   };
 }
 
@@ -190,11 +191,23 @@ function checkWritePermissions(repoRoot: string): CheckResult {
   }
 }
 
-function loadConfigOptional(repoRoot: string): PulseConfig | null {
+function inspectPulseConfig(repoRoot: string): {
+  config: PulseConfig | null;
+  check: CheckResult | null;
+} {
   try {
-    return loadConfig(repoRoot);
+    return { config: loadConfig(repoRoot), check: null };
   } catch (err) {
-    if (err instanceof ConfigError) return null;
+    if (err instanceof ConfigError) {
+      return {
+        config: null,
+        check: {
+          name: "Pulse config",
+          status: "fail",
+          message: redact(err.message.split("\n")[0] ?? "Invalid .pulse.yml"),
+        },
+      };
+    }
     throw err;
   }
 }
@@ -202,14 +215,17 @@ function loadConfigOptional(repoRoot: string): PulseConfig | null {
 async function runChecks(
   repoRoot: string,
 ): Promise<{ results: CheckResult[]; agents: AgentInventory }> {
-  const config = loadConfigOptional(repoRoot);
+  const { config, check: configCheck } = inspectPulseConfig(repoRoot);
   const runtime = checkRuntime();
   const git = await checkGitRepo(repoRoot);
   const ci = checkCIConfig(repoRoot);
   const { check: agentCheck, inventory: agents } = inspectAgents(config);
   const jobs = checkJobsParseable(repoRoot, ci.status);
   const perms = checkWritePermissions(repoRoot);
-  return { results: [runtime, git, ci, agentCheck, jobs, perms], agents };
+  const results = configCheck
+    ? [runtime, git, configCheck, ci, agentCheck, jobs, perms]
+    : [runtime, git, ci, agentCheck, jobs, perms];
+  return { results, agents };
 }
 
 function statusIcon(s: CheckStatus): string {
@@ -270,9 +286,13 @@ export async function inspectDoctor(
 }
 
 export async function runDoctorCommand(opts: DoctorOptions): Promise<number> {
+  if (!["text", "json"].includes(opts.output)) {
+    emitCommandError("text", "Expected --output text|json");
+    return 2;
+  }
   const repoRoot = resolve(opts.repo);
-  if (!existsSync(repoRoot)) {
-    console.error(`Error: repo path not found: ${repoRoot}`);
+  if (!existsSync(repoRoot) || !statSync(repoRoot).isDirectory()) {
+    emitCommandError(opts.output, `Error: invalid repo path: ${repoRoot}`);
     return 2;
   }
 

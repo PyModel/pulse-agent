@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 import { YAMLParseError, parse as parseYaml } from "yaml";
 import { ConfigError, type PulseConfig, loadConfig } from "../core/config.js";
 import { runProcess } from "../core/executor.js";
+import { assertContainedRegularFile, readBoundedFile } from "../core/fs-guard.js";
 import {
   GenerateDryRunOutputSchema,
   GenerateOutputSchema,
   PROTOCOL_SCHEMA_VERSION,
+  emitCommandError,
   formatValidatedJson,
 } from "../core/protocol.js";
 import { analyzeRepo, repoContextSummary } from "../core/repo-context.js";
 import { editEnvironment } from "../drivers/process.js";
-import { listConfiguredAgents, resolveReadOnlyInvocation } from "../drivers/registry.js";
+import { listBuiltinAgents, resolveReadOnlyInvocation } from "../drivers/registry.js";
 import { redact, which } from "../util.js";
 
 interface GenerateOptions {
@@ -28,11 +30,10 @@ interface GenerateOptions {
 const MAX_CONTEXT_CHARS = 8_000;
 
 function snippet(repoRoot: string, file: string, max: number): string {
-  const path = realpathSync(resolve(repoRoot, file));
-  const name = relative(repoRoot, path);
-  if (isAbsolute(name) || name === ".." || name.startsWith(`..${sep}`) || !statSync(path).isFile())
-    throw new Error("Expected a regular file inside the repository");
-  return redact(readFileSync(path, "utf8")).slice(0, max);
+  const real = assertContainedRegularFile(repoRoot, resolve(repoRoot, file));
+  // Bound bytes read from disk before redaction so large files cannot exhaust memory.
+  const raw = readBoundedFile(real, max * 4, { truncate: true });
+  return redact(raw).slice(0, max);
 }
 
 function loadConfigSnippets(repoRoot: string, entryFiles: string[]): string[] {
@@ -134,7 +135,16 @@ async function generate(
     return 0;
   }
   const prompt = buildPrompt(repoRoot, ctx, summary);
-  const invocation = resolveReadOnlyInvocation(opts.agent, prompt, repoRoot, config, opts.agentCmd);
+  const invocation = resolveReadOnlyInvocation(
+    opts.agent,
+    prompt,
+    repoRoot,
+    config,
+    opts.agentCmd,
+    {
+      trustRepoAgents: false,
+    },
+  );
   if (!invocation) throw new Error(`Unknown agent: ${opts.agent}`);
   if (!which(invocation.binary)) throw new Error(`${invocation.binary} CLI not found in PATH`);
   if (!json) console.log(`Generating CI jobs with ${opts.agent}...`);
@@ -168,9 +178,13 @@ async function generate(
 }
 
 export async function runGenerateCommand(opts: GenerateOptions): Promise<number> {
+  if (!["json", "text"].includes(opts.output)) {
+    emitCommandError("text", "Expected output text or json");
+    return 2;
+  }
   const repoRoot = resolve(opts.repo);
   if (!existsSync(repoRoot) || !statSync(repoRoot).isDirectory()) {
-    console.error(`Error: invalid repo path: ${repoRoot}`);
+    emitCommandError(opts.output, `Error: invalid repo path: ${repoRoot}`);
     return 2;
   }
   let config: PulseConfig | null;
@@ -178,24 +192,25 @@ export async function runGenerateCommand(opts: GenerateOptions): Promise<number>
     config = loadConfig(repoRoot);
   } catch (err) {
     if (err instanceof ConfigError) {
-      console.error(err.message);
+      emitCommandError(opts.output, err.message);
       return 2;
     }
     throw err;
   }
-  if (!["json", "text"].includes(opts.output)) {
-    console.error("Expected output text or json");
-    return 2;
-  }
   try {
-    if (!resolveReadOnlyInvocation(opts.agent, "", repoRoot, config, opts.agentCmd)) {
-      console.error(
-        `Unknown agent: ${opts.agent}. Valid: ${listConfiguredAgents(config).join(", ")} or pass --agent-cmd`,
+    if (
+      !resolveReadOnlyInvocation(opts.agent, "", repoRoot, config, opts.agentCmd, {
+        trustRepoAgents: false,
+      })
+    ) {
+      emitCommandError(
+        opts.output,
+        `Unknown agent: ${opts.agent}. Valid built-in presets: ${listBuiltinAgents().join(", ")} or pass --agent-cmd`,
       );
       return 2;
     }
   } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
+    emitCommandError(opts.output, err instanceof Error ? err.message : String(err));
     return 2;
   }
   if (opts.signal?.aborted) return 130;
@@ -218,7 +233,7 @@ export async function runGenerateCommand(opts: GenerateOptions): Promise<number>
     if (interrupted !== undefined && error === controller.signal.reason) return interrupted;
     const detail =
       error instanceof YAMLParseError ? "Invalid CI YAML from generator" : redact(String(error));
-    console.error(`Generation failed: ${detail}`);
+    emitCommandError(opts.output, `Generation failed: ${detail}`);
     return 1;
   } finally {
     process.off("SIGINT", onAbort);

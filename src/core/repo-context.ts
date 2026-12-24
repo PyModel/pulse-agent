@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
+import { tryReadContainedRepoFile } from "./fs-guard.js";
 
 interface RepoContext {
   languages: string[];
@@ -92,13 +93,13 @@ function detectFrameworks(repoRoot: string, ctx: RepoContext): void {
   // Detect from pyproject.toml
   const pyproject = join(repoRoot, "pyproject.toml");
   if (existsSync(pyproject)) {
-    detectFromPyproject(pyproject, ctx);
+    detectFromPyproject(repoRoot, pyproject, ctx);
   }
 
   // Detect from package.json
   const pkgJson = join(repoRoot, "package.json");
   if (existsSync(pkgJson)) {
-    detectFromPackageJson(pkgJson, ctx);
+    detectFromPackageJson(repoRoot, pkgJson, ctx);
   }
 }
 
@@ -183,13 +184,9 @@ export function repoContextSummary(ctx: RepoContext): string {
   return parts.join("\n");
 }
 
-function detectFromPyproject(path: string, ctx: RepoContext): void {
-  let text: string;
-  try {
-    text = readFileSync(path, "utf-8");
-  } catch {
-    return;
-  }
+function detectFromPyproject(repoRoot: string, path: string, ctx: RepoContext): void {
+  const text = tryReadContainedRepoFile(repoRoot, path);
+  if (text === null) return;
   if (text.includes("pytest") && !ctx.frameworks.includes("pytest")) ctx.frameworks.push("pytest");
   if (text.includes("ruff") && !ctx.frameworks.includes("ruff")) ctx.frameworks.push("ruff");
   if (text.includes("mypy") && !ctx.frameworks.includes("mypy")) ctx.frameworks.push("mypy");
@@ -198,10 +195,12 @@ function detectFromPyproject(path: string, ctx: RepoContext): void {
   }
 }
 
-function detectFromPackageJson(path: string, ctx: RepoContext): void {
+function detectFromPackageJson(repoRoot: string, path: string, ctx: RepoContext): void {
+  const raw = tryReadContainedRepoFile(repoRoot, path);
+  if (raw === null) return;
   let data: Record<string, unknown>;
   try {
-    data = JSON.parse(readFileSync(path, "utf-8"));
+    data = JSON.parse(raw);
   } catch {
     return;
   }
@@ -244,10 +243,10 @@ function detectFromPackageJson(path: string, ctx: RepoContext): void {
 }
 
 function hasTestJobsGitlab(repoRoot: string): boolean {
-  const ciFile = join(repoRoot, ".gitlab-ci.yml");
-  if (!existsSync(ciFile)) return false;
+  const raw = tryReadContainedRepoFile(repoRoot, ".gitlab-ci.yml");
+  if (raw === null) return false;
   try {
-    const data = parseYaml(readFileSync(ciFile, "utf-8"));
+    const data = parseYaml(raw, { merge: true, prettyErrors: false });
     if (typeof data !== "object" || data === null) return false;
     for (const key of Object.keys(data as Record<string, unknown>)) {
       if (
@@ -272,8 +271,12 @@ function hasTestJobsGithub(repoRoot: string): boolean {
   const wfDir = join(repoRoot, ".github", "workflows");
   if (!existsSync(wfDir)) return false;
   try {
-    for (const file of readdirSync(wfDir).filter((f) => f.endsWith(".yml"))) {
-      const data = parseYaml(readFileSync(join(wfDir, file), "utf-8"));
+    for (const file of readdirSync(wfDir).filter(
+      (f) => f.endsWith(".yml") || f.endsWith(".yaml"),
+    )) {
+      const raw = tryReadContainedRepoFile(repoRoot, join(wfDir, file));
+      if (raw === null) continue;
+      const data = parseYaml(raw, { merge: true, prettyErrors: false });
       if (typeof data !== "object" || data === null) continue;
       const jobs = (data as Record<string, unknown>).jobs;
       if (typeof jobs !== "object" || jobs === null) continue;

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
-import { readFileSync } from "node:fs";
 import type { Command } from "commander";
-import { ConfigError, loadConfig } from "../core/config.js";
+import { DEFAULT_MAX_TEXT_BYTES, readBoundedFile } from "../core/fs-guard.js";
 import {
   ErrorOutputSchema,
   GateVerdictOutputSchema,
@@ -9,13 +8,14 @@ import {
   PrOutputSchema,
   formatValidatedJson,
 } from "../core/protocol.js";
-import { createDriver, listConfiguredAgents } from "../drivers/registry.js";
+import { createDriver, isValidAgentName, listBuiltinAgents } from "../drivers/registry.js";
 import { InputError } from "../pr/gate-engine.js";
 import { checkGate, evaluateOfflineGate } from "../pr/gate.js";
 import { waitForEvent } from "../pr/process.js";
 import { observe } from "../pr/provider.js";
 import { repair } from "../pr/repair.js";
 import { steward } from "../pr/steward.js";
+import { redact } from "../util.js";
 
 async function supervised(work: (signal: AbortSignal) => Promise<number>) {
   const controller = new AbortController();
@@ -41,21 +41,12 @@ async function supervised(work: (signal: AbortSignal) => Promise<number>) {
       formatValidatedJson(ErrorOutputSchema, {
         schema_version: PROTOCOL_SCHEMA_VERSION,
         status: "error",
-        message: error instanceof Error ? error.message : "Unexpected error",
+        message: redact(error instanceof Error ? error.message : "Unexpected error"),
       }),
     );
     if (!controller.signal.aborted) process.exitCode = 2;
   } finally {
     for (const remove of handlers) remove();
-  }
-}
-
-function loadConfigOptional() {
-  try {
-    return loadConfig(process.cwd());
-  } catch (err) {
-    if (err instanceof ConfigError) throw err;
-    return null;
   }
 }
 
@@ -70,12 +61,17 @@ function repairDriver(opts: {
     opts.fix || opts.agentCmd || opts.check || opts.job || opts.files?.length,
   );
   if (!hasRepairFlag) return null;
-  const config = loadConfigOptional();
   const agentName = opts.fix || (opts.agentCmd ? "custom" : "");
-  const driver = agentName ? createDriver(agentName, config, opts.agentCmd) : null;
+  if (agentName && !isValidAgentName(agentName)) {
+    throw new Error(`Invalid agent name: ${agentName}`);
+  }
+  // PR repair never executes untrusted repository-defined .pulse.yml agents.
+  const driver = agentName
+    ? createDriver(agentName, null, opts.agentCmd, { trustRepoAgents: false })
+    : null;
   if (!driver || !opts.check || !opts.job || !opts.files?.length) {
     throw new Error(
-      `Repair requires --fix <agent> (${listConfiguredAgents(config).join("|")} or --agent-cmd) --check NAME --job FILE:ID --files PATH...`,
+      `Repair requires --fix <agent> (${listBuiltinAgents().join("|")} or --agent-cmd) --check NAME --job FILE:ID --files PATH...`,
     );
   }
   return driver;
@@ -101,9 +97,51 @@ function validateSubscription(opts: { subscription?: string; wait: number }) {
     throw new Error("An existing subscription ID and --wait are required");
 }
 
-function readGateInput(input: string): string {
+function readBoundedStdin(maxBytes: number, signal: AbortSignal): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(new Error("aborted"));
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      process.stdin.off("data", onData);
+      process.stdin.off("end", onEnd);
+      process.stdin.off("error", onError);
+      fn();
+    };
+    const onAbort = () =>
+      done(() => {
+        process.stdin.pause();
+        reject(new Error("aborted"));
+      });
+    const onError = (err: Error) => done(() => reject(new InputError([`input: ${err.message}`])));
+    const onData = (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      total += buf.length;
+      if (total > maxBytes) {
+        process.stdin.pause();
+        return done(() => reject(new InputError([`input: stdin exceeds ${maxBytes} byte limit`])));
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => done(() => resolve(Buffer.concat(chunks, total).toString("utf8")));
+    signal.addEventListener("abort", onAbort, { once: true });
+    process.stdin.on("data", onData);
+    process.stdin.once("end", onEnd);
+    process.stdin.once("error", onError);
+    process.stdin.resume();
+  });
+}
+
+async function readGateInput(input: string, signal: AbortSignal): Promise<string> {
+  if (input === "-") {
+    return readBoundedStdin(DEFAULT_MAX_TEXT_BYTES, signal);
+  }
   try {
-    return input === "-" ? readFileSync(0, "utf8") : readFileSync(input, "utf8");
+    return readBoundedFile(input, DEFAULT_MAX_TEXT_BYTES);
   } catch (err) {
     throw new InputError([`input: ${err instanceof Error ? err.message : String(err)}`]);
   }
@@ -114,8 +152,9 @@ export function registerPr(program: Command) {
     .command("gate <input>")
     .description("Evaluate local Autonomous PR evidence (offline only; pass - for stdin)")
     .action((input: string) =>
-      supervised(async () => {
-        const result = evaluateOfflineGate(readGateInput(input));
+      supervised(async (signal) => {
+        const raw = await readGateInput(input, signal);
+        const result = evaluateOfflineGate(raw);
         console.log(
           formatValidatedJson(
             GateVerdictOutputSchema,
@@ -136,7 +175,7 @@ export function registerPr(program: Command) {
     .option("--gate <path>", "Trusted policy evidence JSON for this repository and head")
     .option(
       "--fix <agent>",
-      "Repair a reproduced failure in a trusted clean checkout (preset, .pulse.yml agent, or custom with --agent-cmd)",
+      "Repair a reproduced failure in a trusted clean checkout (built-in preset, or custom with --agent-cmd)",
     )
     .option(
       "--agent-cmd <spec>",

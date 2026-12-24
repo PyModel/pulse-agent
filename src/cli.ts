@@ -8,14 +8,34 @@ import { runIntegrateCommand } from "./commands/integrate.js";
 import { runMcpCommand } from "./commands/mcp.js";
 import { registerPr } from "./commands/pr.js";
 import { runRunCommand } from "./commands/run.js";
+import { emitCommandError } from "./core/protocol.js";
 import { isValidAgentName, listBuiltinAgents } from "./drivers/registry.js";
+import { redact } from "./util.js";
 import { VERSION } from "./version.js";
+
+class CliUsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CliUsageError";
+  }
+}
 
 function parseAgentArg(val: string): string {
   if (!isValidAgentName(val)) {
-    throw new Error(`Invalid agent name: ${val}`);
+    throw new CliUsageError(`Invalid agent name: ${val}`);
   }
   return val;
+}
+
+function parsePositiveInt(val: string, flag: string): number {
+  if (!/^\d+$/.test(val.trim())) {
+    throw new CliUsageError(`Expected ${flag} to be a positive integer`);
+  }
+  const n = Number(val);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new CliUsageError(`Expected ${flag} to be a positive integer`);
+  }
+  return n;
 }
 
 const program = new Command();
@@ -91,11 +111,7 @@ program
 program
   .command("generate")
   .description("Generate CI test/lint jobs using any CLI coding agent")
-  .argument(
-    "<agent>",
-    "Agent preset, .pulse.yml agent, or 'custom' with --agent-cmd",
-    parseAgentArg,
-  )
+  .argument("<agent>", "Built-in agent preset, or 'custom' with --agent-cmd", parseAgentArg)
   .option(
     "--agent-cmd <spec>",
     "Inline CLI agent command template or JSON spec (e.g. 'my-agent --ask {prompt}')",
@@ -129,7 +145,7 @@ program
   .description("Show recent run history (compacted by streak)")
   .option("--repo <path>", "Repository root path", ".")
   .option("--job <name>", "Filter to a single job name")
-  .option("--limit <n>", "Max finalized entries to show", (v) => Number.parseInt(v, 10), 50)
+  .option("--limit <n>", "Max finalized entries to show", (v) => parsePositiveInt(v, "--limit"), 50)
   .option("--output <format>", "Output format (text|json)", "text")
   .action(async (opts) => {
     const code = await runHistoryCommand({
@@ -144,8 +160,20 @@ program
 program
   .command("mcp")
   .description("Start the stdio MCP server so any MCP-capable coding agent can drive Pulse")
-  .action(async () => {
-    const code = await runMcpCommand();
+  .option("--root <dirs...>", "Allowed repository root directories (defaults to current directory)")
+  .option("--allow-any-root", "Disable repository root containment checks", false)
+  .option("--allow-agent-cmd", "Allow callers to pass custom agent_cmd to pulse_run", false)
+  .option(
+    "--trust-repo-agents",
+    "Allow executing custom agents defined in repository .pulse.yml",
+    false,
+  )
+  .action(async (opts) => {
+    const code = await runMcpCommand({
+      allowedRoots: opts.allowAnyRoot ? null : opts.root,
+      allowAgentCmd: opts.allowAgentCmd,
+      trustRepoAgents: opts.trustRepoAgents,
+    });
     process.exit(code);
   });
 
@@ -165,17 +193,27 @@ program
   });
 
 function formatError(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message;
-  if (typeof err === "string") return err;
+  if (err instanceof Error && err.message) return redact(err.message);
+  if (typeof err === "string") return redact(err);
   return "unexpected error";
 }
 
-function fail(err: unknown): never {
-  console.error(`pulse: ${formatError(err)}`);
-  if (process.env.PULSE_DEBUG && err instanceof Error && err.stack) {
-    console.error(err.stack);
+function requestedOutputFormat(argv: string[]): string {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--output" && i + 1 < argv.length) return argv[i + 1] ?? "text";
+    if (arg?.startsWith("--output=")) return arg.slice("--output=".length);
   }
-  process.exit(1);
+  return "text";
+}
+
+function fail(err: unknown): never {
+  const output = requestedOutputFormat(process.argv);
+  emitCommandError(output, `pulse: ${formatError(err)}`);
+  if (process.env.PULSE_DEBUG && err instanceof Error && err.stack && output === "text") {
+    console.error(redact(err.stack));
+  }
+  process.exit(err instanceof CliUsageError ? 2 : 1);
 }
 
 process.on("unhandledRejection", fail);

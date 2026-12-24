@@ -22,7 +22,11 @@ export type {
 export { GenericCliDriver } from "./drivers/generic.js";
 export {
   BUILTIN_PRESETS,
+  type ResolveDriverOptions,
   createDriver,
+  isBuiltinAgent,
+  isKnownAgent,
+  isValidAgentName,
   listBuiltinAgents,
   listConfiguredAgents,
   parseAgentCmd,
@@ -30,15 +34,51 @@ export {
 } from "./drivers/registry.js";
 export type { PulseConfig } from "./core/config.js";
 export { ConfigError, loadConfig } from "./core/config.js";
-export { PROTOCOL_SCHEMA_VERSION } from "./core/protocol.js";
 export {
+  DoctorCheckSchema,
+  DoctorOutputSchema,
+  DryRunJobSchema,
+  ErrorOutputSchema,
+  GateVerdictOutputSchema,
+  GenerateDryRunOutputSchema,
+  GenerateOutputSchema,
+  HistoryEntryOutputSchema,
+  HistoryOutputSchema,
+  PROTOCOL_SCHEMA_VERSION,
+  PrOutputSchema,
+  RunDeliverySchema,
+  RunDryRunOutputSchema,
+  type RunEvent,
+  RunEventSchema,
+  RunJobResultSchema,
+  RunNoJobsOutputSchema,
+  RunOutputSchema,
+  formatValidatedJson,
+} from "./core/protocol.js";
+export {
+  type GateVerdict,
+  type HealthOptions,
   InputError as GateInputError,
+  type PrViewState,
+  type VerifiedGateVerdict,
   decide as decideGate,
   health as gateHealth,
+  healthAsync as gateHealthAsync,
   policyChain as gatePolicyChain,
+  policyChainAsync as gatePolicyChainAsync,
   setup as gateSetup,
+  setupAsync as gateSetupAsync,
   validate as validateGate,
   verifyPr as verifyGatePr,
 } from "./pr/gate-engine.js";
-export { createPulseMcpServer } from "./commands/mcp.js";
-export { buildMcpConfig, buildSelfContainedSkill } from "./commands/integrate.js";
+export {
+  type PulseMcpServerOptions,
+  createPulseMcpServer,
+  shutdownPulseMcpServer,
+} from "./commands/mcp.js";
+export {
+  IntegrateOutputSchema,
+  buildMcpConfig,
+  buildSelfContainedSkill,
+  resolvePulseCliPath,
+} from "./commands/integrate.js";

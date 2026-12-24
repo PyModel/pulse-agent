@@ -22,6 +22,13 @@ interface ProcessResult {
 }
 
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const IGNORED_STDIN_ERRORS = new Set([
+  "EPIPE",
+  "ECONNRESET",
+  "ECANCELED",
+  "EOF",
+  "ERR_STREAM_DESTROYED",
+]);
 
 function validateTimeout(ms: number) {
   if (!Number.isFinite(ms) || ms <= 0 || ms > 2_147_483_647) {
@@ -68,17 +75,13 @@ export async function runProcess(
       stdio,
       detached: true,
     });
+    const childStdin = child.stdin;
     const childStdout = child.stdout;
     const childStderr = child.stderr;
     if (!childStdout || !childStderr) {
       return reject(new Error("Missing child stdio pipes"));
     }
-    if (options.stdin !== undefined && child.stdin) {
-      child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-        if (error.code !== "EPIPE" && error.code !== "ERR_STREAM_DESTROYED") fail(error);
-      });
-      child.stdin.end(options.stdin);
-    }
+
     let stdout = "";
     let stderr = "";
     let outBytes = 0;
@@ -88,7 +91,9 @@ export async function runProcess(
     let timedOut = false;
     let exited = false;
     let stopped = false;
+
     function closePipes() {
+      childStdin?.destroy();
       childStdout?.destroy();
       childStderr?.destroy();
     }
@@ -115,7 +120,32 @@ export async function runProcess(
     function fail(error: unknown) {
       failure ??= error instanceof Error ? error : new Error(String(error));
       if (!exited && !stopped) kill();
+      closePipes();
     }
+
+    if (options.stdin !== undefined && childStdin) {
+      const payload = options.stdin;
+      childStdin.on("error", (error: NodeJS.ErrnoException) => {
+        if (
+          cancelled ||
+          timedOut ||
+          exited ||
+          stopped ||
+          (error.code && IGNORED_STDIN_ERRORS.has(error.code))
+        ) {
+          return;
+        }
+        fail(error);
+      });
+      child.once("spawn", () => {
+        if (cancelled || timedOut || exited || stopped || failure) {
+          childStdin.destroy();
+          return;
+        }
+        childStdin.end(payload);
+      });
+    }
+
     const timer = setTimeout(
       () => {
         if (!cancelled) timedOut = true;
@@ -156,6 +186,7 @@ export async function runProcess(
       .on("error", fail);
     child.once("error", (error) => {
       failure ??= error;
+      closePipes();
     });
     child.once("exit", () => {
       exited = true;
