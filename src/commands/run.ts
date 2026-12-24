@@ -17,7 +17,16 @@ import { type VerifiedFiles, captureFiles, pulseStateIgnored } from "../core/git
 import { recordRun } from "../core/history.js";
 import type { CIJob, CommitPushReason } from "../core/models.js";
 import { type RunReport, isCommittable } from "../core/models.js";
-import { Runner, type RunnerConfig } from "../core/runner.js";
+import {
+  PROTOCOL_SCHEMA_VERSION,
+  RunDryRunOutputSchema,
+  type RunEvent,
+  RunEventSchema,
+  RunNoJobsOutputSchema,
+  RunOutputSchema,
+  formatValidatedJson,
+} from "../core/protocol.js";
+import { Runner, type RunnerCallback, type RunnerConfig } from "../core/runner.js";
 import {
   AbortedError,
   LockAcquireError,
@@ -25,12 +34,12 @@ import {
   fileSnapshot,
   waitForChangeThenIdle,
 } from "../core/watcher.js";
-import { ClaudeCodeDriver } from "../drivers/claude-code.js";
-import { CodexDriver } from "../drivers/codex.js";
+import { createDriver, listConfiguredAgents } from "../drivers/registry.js";
 import type { AgentDriver } from "../drivers/types.js";
 
-interface RunOptions {
+export interface RunOptions {
   agent: string;
+  agentCmd?: string;
   repo: string;
   maxAttempts?: number;
   output: string;
@@ -47,6 +56,7 @@ interface RunOptions {
 
 interface ResolvedOptions {
   agent: string;
+  agentCmd?: string;
   repo: string;
   maxAttempts: number;
   output: string;
@@ -60,12 +70,14 @@ interface ResolvedOptions {
   debounce: number;
   excludeJobs: string[] | null;
   classification: "llm" | "none";
+  config: PulseConfig | null;
 }
 
 function resolveOptions(opts: RunOptions, cfg: PulseConfig | null): ResolvedOptions {
   const include = opts.jobs ?? cfg?.jobs?.include?.join(",");
   return {
     agent: opts.agent,
+    agentCmd: opts.agentCmd,
     repo: opts.repo,
     maxAttempts: opts.watch && !opts.watchFix ? 1 : (opts.maxAttempts ?? cfg?.max_attempts ?? 3),
     output: opts.output,
@@ -79,13 +91,8 @@ function resolveOptions(opts: RunOptions, cfg: PulseConfig | null): ResolvedOpti
     debounce: opts.debounce,
     excludeJobs: cfg?.jobs?.exclude ?? null,
     classification: cfg?.classification ?? "llm",
+    config: cfg,
   };
-}
-
-function buildDriver(agent: string): AgentDriver | null {
-  if (agent === "claude") return new ClaudeCodeDriver();
-  if (agent === "codex") return new CodexDriver();
-  return null;
 }
 
 interface CommitPushResult {
@@ -173,7 +180,14 @@ async function classifyJobs(
   let classifications = loadCache(repoRoot, jobNames);
   if (!classifications) {
     console.error(`PULSE: classifying jobs with ${opts.agent}...`);
-    classifications = await classifyWithLLM(jobNames, opts.agent, repoRoot, signal);
+    classifications = await classifyWithLLM(
+      jobNames,
+      opts.agent,
+      repoRoot,
+      signal,
+      opts.config,
+      opts.agentCmd,
+    );
     if (!classifications)
       throw new Error("Job classification unavailable. Specify trusted local jobs with --jobs.");
     saveCache(repoRoot, jobNames, classifications);
@@ -218,6 +232,78 @@ async function selectJobs(
   return jobs;
 }
 
+function buildReportPayload(report: RunReport, result: CommitPushResult) {
+  return {
+    schema_version: PROTOCOL_SCHEMA_VERSION,
+    agent: report.agent,
+    overall_status: report.overallStatus,
+    jobs: report.jobs.map((j) => ({
+      name: j.name,
+      status: j.status,
+      attempts: j.attempts,
+      driver: j.driver,
+      skip_reason: j.skipReason,
+      error_log: j.errorLog,
+      files_modified: j.filesModified,
+    })),
+    delivery: result,
+  };
+}
+
+function emitNdjsonEvent(event: RunEvent) {
+  console.log(formatValidatedJson(RunEventSchema, event));
+}
+
+function createNdjsonCallback(): RunnerCallback {
+  return {
+    jobStarted(jobName, attempt, maxAttempts) {
+      emitNdjsonEvent({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        type: "job_start",
+        timestamp: new Date().toISOString(),
+        job: jobName,
+        attempt,
+        max_attempts: maxAttempts,
+      });
+    },
+    jobLogUpdate() {},
+    jobFinished(_jobName, result) {
+      emitNdjsonEvent({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        type: "job_finish",
+        timestamp: new Date().toISOString(),
+        job: {
+          name: result.name,
+          status: result.status,
+          attempts: result.attempts,
+          driver: result.driver,
+          skip_reason: result.skipReason,
+          error_log: result.errorLog,
+          files_modified: result.filesModified,
+        },
+      });
+    },
+    driverStarted(jobName, driverName) {
+      emitNdjsonEvent({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        type: "driver_start",
+        timestamp: new Date().toISOString(),
+        job: jobName,
+        driver: driverName,
+      });
+    },
+    driverLogUpdate(jobName, log) {
+      emitNdjsonEvent({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        type: "driver_output",
+        timestamp: new Date().toISOString(),
+        job: jobName,
+        log,
+      });
+    },
+  };
+}
+
 async function runHeadless(
   opts: ResolvedOptions,
   repoRoot: string,
@@ -229,22 +315,48 @@ async function runHeadless(
   const jobs = await selectJobs(allJobs, opts, repoRoot, signal);
   if (signal.aborted) return 130;
   if (opts.dryRun) {
-    printDryRun(jobs);
+    printDryRun(jobs, opts);
     return 0;
   }
   const snap = opts.commit ? snapshot(repoRoot) : null;
   const historySnap = snap ?? { branch: currentBranch(repoRoot) };
   const evidence = verifyFixes(repoRoot, opts, driver);
-  const runner = new Runner(repoRoot, evidence.driver, {
-    maxAttempts: opts.maxAttempts,
-    failFast: opts.failFast,
-  });
+  const ndjson = opts.output === "ndjson";
+  if (ndjson) {
+    emitNdjsonEvent({
+      schema_version: PROTOCOL_SCHEMA_VERSION,
+      type: "run_start",
+      timestamp: new Date().toISOString(),
+      agent: opts.agent,
+      jobs: jobs.map((j) => j.name),
+    });
+  }
+  const runner = new Runner(
+    repoRoot,
+    evidence.driver,
+    {
+      maxAttempts: opts.maxAttempts,
+      failFast: opts.failFast,
+    },
+    undefined,
+    ndjson ? createNdjsonCallback() : undefined,
+  );
   const report = await runner.run(jobs, false, signal);
   if (signal.aborted) return 130;
   lock?.assertHeld();
   const result = autoCommitPush(repoRoot, snap, report, opts, evidence.verified);
   recordRun(report, { repoRoot, agent: opts.agent, snap: historySnap, commitSha: result.sha });
-  console.log(JSON.stringify({ ...report.toDict(), delivery: result }, null, 2));
+  const payload = buildReportPayload(report, result);
+  if (ndjson) {
+    emitNdjsonEvent({
+      schema_version: PROTOCOL_SCHEMA_VERSION,
+      type: "run_finish",
+      timestamp: new Date().toISOString(),
+      report: payload,
+    });
+  } else {
+    console.log(formatValidatedJson(RunOutputSchema, payload, true));
+  }
   return deliveryCode(report, result);
 }
 
@@ -254,9 +366,32 @@ function printUncommittedNotice(): void {
   );
 }
 
-function printDryRun(jobs: CIJob[]): void {
+function printDryRun(jobs: CIJob[], opts: ResolvedOptions): void {
   const runnable = jobs.filter((j) => !j.skipReason);
   const skipped = jobs.filter((j) => j.skipReason);
+  if (opts.output === "json" || opts.output === "ndjson") {
+    console.log(
+      formatValidatedJson(
+        RunDryRunOutputSchema,
+        {
+          schema_version: PROTOCOL_SCHEMA_VERSION,
+          mode: "dry_run",
+          agent: opts.agent,
+          runnable_count: runnable.length,
+          skipped_count: skipped.length,
+          jobs: jobs.map((j) => ({
+            name: j.name,
+            stage: j.stage,
+            script: j.script,
+            source_file: j.sourceFile,
+            skip_reason: j.skipReason,
+          })),
+        },
+        opts.output === "json",
+      ),
+    );
+    return;
+  }
   console.log(`pulse run: dry-run ${runnable.length} runnable, ${skipped.length} skipped`);
   for (const j of runnable) {
     const cmd = j.script.join(" && ").slice(0, 80);
@@ -379,7 +514,7 @@ export async function runRunCommand(rawOpts: RunOptions): Promise<number> {
   }
 
   let uncommitted = false;
-  if (!rawOpts.dryRun && rawOpts.output !== "json") {
+  if (!rawOpts.dryRun && rawOpts.output === "text") {
     const preSnap = snapshot(repoRoot);
     uncommitted = preSnap.branch !== null && !preSnap.clean;
   }
@@ -388,17 +523,26 @@ export async function runRunCommand(rawOpts: RunOptions): Promise<number> {
   if (fileConfigOrCode === 2) return 2;
   const fileConfig = fileConfigOrCode;
 
-  const agent = rawOpts.agent || fileConfig?.agent || "claude";
+  const agent = rawOpts.agent || fileConfig?.agent || (rawOpts.agentCmd ? "custom" : "claude");
   const opts = resolveOptions({ ...rawOpts, agent }, fileConfig);
 
-  const driver = buildDriver(opts.agent);
+  let driver: AgentDriver | null;
+  try {
+    driver = createDriver(opts.agent, fileConfig, opts.agentCmd);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 2;
+  }
   if (!driver) {
-    console.error("Unknown agent:", opts.agent);
+    console.error(
+      `Unknown agent: ${opts.agent}. Valid: ${listConfiguredAgents(fileConfig).join(", ")} or pass --agent-cmd`,
+    );
     return 2;
   }
   if (!validOptions(opts)) return 2;
   return runParsedJobs(opts, repoRoot, driver, uncommitted);
 }
+
 async function runParsedJobs(
   opts: ResolvedOptions,
   repoRoot: string,
@@ -416,9 +560,17 @@ async function runParsedJobs(
   if (uncommitted) printUncommittedNotice();
   if (!allJobs.length) {
     const reason = "No CI configuration or jobs found";
-    if (opts.output === "json")
-      console.log(JSON.stringify({ agent: opts.agent, jobs: [], reason }));
-    else console.log(reason);
+    if (opts.output === "json" || opts.output === "ndjson") {
+      console.log(
+        formatValidatedJson(RunNoJobsOutputSchema, {
+          schema_version: PROTOCOL_SCHEMA_VERSION,
+          agent: opts.agent,
+          overall_status: "failed",
+          jobs: [],
+          reason,
+        }),
+      );
+    } else console.log(reason);
     return opts.dryRun ? 0 : 2;
   }
 
@@ -451,10 +603,10 @@ async function runWithSignals(
   process.on("exit", release);
   for (const [name, fn] of Object.entries(handlers)) process.on(name, fn);
   try {
-    const code =
-      opts.dryRun || opts.output === "json"
-        ? await runHeadless(opts, repoRoot, driver, allJobs, controller.signal, lock)
-        : await runTuiMode(opts, repoRoot, driver, allJobs, uncommitted, controller, lock);
+    const headless = opts.dryRun || opts.output === "json" || opts.output === "ndjson";
+    const code = headless
+      ? await runHeadless(opts, repoRoot, driver, allJobs, controller.signal, lock)
+      : await runTuiMode(opts, repoRoot, driver, allJobs, uncommitted, controller, lock);
     const reason = controller.signal.reason;
     if (reason instanceof Error && reason.name !== "AbortError") throw reason;
     return signalCode ?? code;
@@ -475,7 +627,7 @@ function validOptions(opts: ResolvedOptions): boolean {
     opts.maxAttempts <= 0 ||
     !Number.isFinite(opts.debounce) ||
     opts.debounce < 0 ||
-    !["text", "json"].includes(opts.output)
+    !["text", "json", "ndjson"].includes(opts.output)
   ) {
     console.error("Invalid maximum attempts, debounce interval or output format");
     return false;
@@ -484,7 +636,7 @@ function validOptions(opts: ResolvedOptions): boolean {
     console.error("Automatic commit and push require --fix-path with exact authorized paths");
     return false;
   }
-  if (opts.watch && !opts.dryRun && opts.output === "json") {
+  if (opts.watch && !opts.dryRun && opts.output !== "text") {
     console.error("Interactive watch requires text output");
     return false;
   }

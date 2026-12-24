@@ -10,6 +10,7 @@ export default defineConfig({
   entry: {
     cli: "src/cli.ts",
     index: "src/index.ts",
+    "shepherd-worker": "src/pr/shepherd-worker.ts",
   },
   format: ["esm"],
   target: "node20",
@@ -21,7 +22,7 @@ export default defineConfig({
   },
   banner: ({ format }) => {
     if (format === "esm") {
-      return { js: "#!/usr/bin/env bun" };
+      return { js: "#!/usr/bin/env node" };
     }
     return {};
   },

@@ -1,27 +1,10 @@
+// SPDX-License-Identifier: MIT
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { z } from "zod/v3";
-import { capture, gateScript } from "./process.js";
+import { z } from "zod";
+import { InputError, decide, fetchPrState, verifyPr } from "./gate-engine.js";
 import type { Gate, Target } from "./types.js";
 
-// Validate and decide on the same bytes. Never let a file replacement change
-// the repository, approval set or SHA between inspection and evaluation.
-const evaluate = `
-import json,runpy,sys
-gate=runpy.run_path(sys.argv[1])
-with open(sys.argv[2],encoding="utf8") as f:
-    data=json.load(f)
-verdict=gate["decide"](data)
-if data.get("repo")!=sys.argv[3] or data["pr"]!=int(sys.argv[4]) or data["head_sha"]!=sys.argv[5]:
-    sys.exit("gate target mismatch")
-if any(a.get("via")=="session" or a["sha"]!=data["head_sha"] for a in data["approvals"]):
-    sys.exit("unverified or stale approval")
-if verdict["waived"]:
-    sys.exit("waived signal")
-state=gate["_pr_state"](".",data["pr"])
-if state.get("isDraft") is not False:
-    sys.exit("draft or missing draft evidence")
-print(json.dumps(gate["verify_pr"](data,verdict,state)))
-`;
 const schema = z
   .object({
     pr: z.number().int(),
@@ -36,29 +19,56 @@ const schema = z
   })
   .passthrough();
 
+export function evaluateOfflineGate(raw: string) {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch (err) {
+    throw new InputError([`input: not JSON (${err instanceof Error ? err.message : String(err)})`]);
+  }
+  return decide(data);
+}
+
+// Validate and decide on the same in-memory bytes. Never let a file replacement change
+// the repository, approval set or SHA between inspection and evaluation.
 export async function checkGate(
   target: Target,
   head: string,
   path: string,
   signal: AbortSignal,
 ): Promise<Gate> {
-  const output = await capture(
-    "python3",
-    ["-I", "-B", "-c", evaluate, gateScript, resolve(path), target.repo, String(target.pr), head],
-    signal,
-    {
-      ...process.env,
-      GH_REPO: `github.com/${target.repo}`,
-      GH_HOST: "github.com",
-      GH_PROMPT_DISABLED: "1",
-    },
-  );
-  const verdict = schema.parse(JSON.parse(output));
+  signal.throwIfAborted();
+  const raw = readFileSync(resolve(path), "utf8");
+  const data = JSON.parse(raw) as Record<string, unknown>;
+  const decision = decide(data);
+  if (data.repo !== target.repo || data.pr !== target.pr || data.head_sha !== head) {
+    throw new Error("gate target mismatch");
+  }
+  const approvals = data.approvals as Array<{ via?: string; sha: string }>;
+  if (approvals.some((a) => a.via === "session" || a.sha !== data.head_sha)) {
+    throw new Error("unverified or stale approval");
+  }
+  if (decision.waived.length > 0) {
+    throw new Error("waived signal");
+  }
+  const state = await fetchPrState(".", target.pr, signal, {
+    ...process.env,
+    GH_REPO: `github.com/${target.repo}`,
+    GH_HOST: "github.com",
+    GH_PROMPT_DISABLED: "1",
+  });
+  signal.throwIfAborted();
+  if (state.isDraft !== false) {
+    throw new Error("draft or missing draft evidence");
+  }
+  const verified = verifyPr(data, decision, state);
+  const verdict = schema.parse(verified);
   if (
     verdict.head_sha !== head ||
     verdict.pr !== target.pr ||
     verdict.may_land !== (verdict.blocked_by.length === 0)
-  )
+  ) {
     throw new Error("Inconsistent policy verdict");
+  }
   return verdict;
 }

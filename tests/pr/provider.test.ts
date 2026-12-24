@@ -1,5 +1,8 @@
 import { execFile } from "node:child_process";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { capture } from "../../src/pr/process.js";
@@ -8,6 +11,7 @@ import { ProviderRetry, observe } from "../../src/pr/provider.js";
 vi.mock("../../src/pr/process.js", () => ({
   capture: vi.fn(),
   shepherd: "vendor/pr-shepherd/bin/index.mjs",
+  shepherdWorker: resolve("src/pr/shepherd-worker.ts"),
 }));
 
 const signal = new AbortController().signal;
@@ -57,9 +61,11 @@ describe("Shepherd snapshots", () => {
     const [binary, args, forwarded] = vi.mocked(capture).mock.calls[0] ?? [];
     expect(binary).toBe("node");
     expect(forwarded).toBe(signal);
+    expect(args?.[0]).toContain("shepherd-worker");
     expect(args?.at(-1)).toBe("Owner/example#5");
-    expect(args?.join(" ")).toContain(".status(");
-    expect(args?.join(" ")).not.toContain(".iterate(");
+    const workerSource = readFileSync(resolve("src/pr/shepherd-worker.ts"), "utf8");
+    expect(workerSource).toContain(".status(");
+    expect(workerSource).not.toContain(".iterate(");
   });
   it.each([
     { repo: "x/y" },
@@ -192,9 +198,12 @@ describe("Shepherd snapshots", () => {
 it.each(["clean", "stale", "skipped", "neutral", "filtered", "review", "duplicate"])(
   "reads %s evidence from the real Shepherd API offline",
   async (scenario) => {
+    const fixturesUrl = pathToFileURL(
+      resolve("vendor/pr-shepherd/test-helpers/github/batch-fixtures.mts"),
+    ).href;
     const stub = String.raw`
     const scenario = "${scenario}";
-    const {makeResponse, makeRawPr} = await import("./vendor/pr-shepherd/test-helpers/github/batch-fixtures.mts");
+    const {makeResponse, makeRawPr} = await import(${JSON.stringify(fixturesUrl)});
     const oid = "a".repeat(40);
     const finished = {status:"COMPLETED",conclusion:"SUCCESS"};
     const check = {__typename:"CheckRun",id:"CR_1",name:"unit",...finished};
@@ -233,18 +242,23 @@ it.each(["clean", "stale", "skipped", "neutral", "filtered", "review", "duplicat
     };
   `;
     vi.mocked(capture).mockImplementationOnce(async (binary, args) => {
-      const argv = [...args];
-      argv[2] = stub + argv[2];
-      const result = await promisify(execFile)(binary, argv, {
-        timeout: 4000,
-        env: {
-          PATH: process.env.PATH,
-          HOME: resolve("tests/pr"),
-          GH_TOKEN: "offline-fixture",
-          PR_SHEPHERD_LOG_DISABLED: "1",
-        },
-      });
-      return result.stdout;
+      const preloadDir = mkdtempSync(join(tmpdir(), "pulse-shepherd-preload-"));
+      const preloadPath = join(preloadDir, "preload.mjs");
+      writeFileSync(preloadPath, stub, "utf8");
+      try {
+        const result = await promisify(execFile)(binary, ["--import", preloadPath, ...args], {
+          timeout: 4000,
+          env: {
+            PATH: process.env.PATH,
+            HOME: resolve("tests/pr"),
+            GH_TOKEN: "offline-fixture",
+            PR_SHEPHERD_LOG_DISABLED: "1",
+          },
+        });
+        return result.stdout;
+      } finally {
+        rmSync(preloadDir, { recursive: true, force: true });
+      }
     });
     const observed = observe("owner/repo", 42, signal);
     if (scenario === "stale") await expect(observed).rejects.toThrow();

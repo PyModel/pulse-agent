@@ -2,7 +2,7 @@
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import yaml from "js-yaml";
+import { YAMLParseError, parse as parseYaml } from "yaml";
 import type { CIPlatform } from "./ci-detect.js";
 import type { CIJob } from "./models.js";
 
@@ -66,9 +66,9 @@ function collectBitbucket(repoRoot: string, jobs: CIJob[]): void {
 function loadYaml(path: string): unknown {
   try {
     const text = readFileSync(path, "utf-8");
-    return yaml.load(text);
+    return parseYaml(text);
   } catch (err) {
-    if (err instanceof yaml.YAMLException) {
+    if (err instanceof YAMLParseError) {
       throw new CIParseError(`Invalid YAML in ${path}: ${err.message}`);
     }
     throw err;

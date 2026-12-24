@@ -3,9 +3,51 @@
 import type { FixContext, FixOutcome } from "../core/models.js";
 import { redact } from "../util.js";
 import { invokeFixer } from "./process.js";
-
 import { buildPrompt } from "./prompt.js";
 import type { AgentDriver } from "./types.js";
+
+export interface StreamHandler {
+  onStdout(chunk: string): void;
+  finish(): string;
+}
+
+export function createClaudeStreamHandler(emit: ((log: string) => void) | null): StreamHandler {
+  const activity: string[] = [];
+  let pending = "";
+  let resultText = "";
+  let completed = false;
+
+  const consume = (line: string) => {
+    if (!line.trim()) return;
+    const data: unknown = JSON.parse(line);
+    if (!data || typeof data !== "object") throw new Error("Invalid Claude event");
+    if ("type" in data && data.type === "result") {
+      if (
+        completed ||
+        !("subtype" in data) ||
+        data.subtype !== "success" ||
+        ("is_error" in data && data.is_error !== false)
+      ) {
+        throw new Error("Claude did not return a successful result");
+      }
+      completed = true;
+    }
+    resultText = handleStdoutLine(line, activity, resultText, (a) => emit?.(redact(a.join("\n"))));
+  };
+
+  return {
+    onStdout(chunk: string) {
+      const lines = (pending + chunk).split("\n");
+      pending = lines.pop() ?? "";
+      for (const line of lines) consume(line);
+    },
+    finish() {
+      consume(pending);
+      if (!completed) throw new Error("Missing Claude result");
+      return resultText.slice(0, 200);
+    },
+  };
+}
 
 export class ClaudeCodeDriver implements AgentDriver {
   name = "claude";
@@ -19,28 +61,7 @@ export class ClaudeCodeDriver implements AgentDriver {
   }
 
   async fix(context: FixContext, signal?: AbortSignal): Promise<FixOutcome> {
-    const activity: string[] = [];
-    let pending = "";
-    let resultText = "";
-    let completed = false;
-    const consume = (line: string) => {
-      if (!line.trim()) return;
-      const data: unknown = JSON.parse(line);
-      if (!data || typeof data !== "object") throw new Error("Invalid Claude event");
-      if ("type" in data && data.type === "result") {
-        if (
-          completed ||
-          !("subtype" in data) ||
-          data.subtype !== "success" ||
-          ("is_error" in data && data.is_error !== false)
-        )
-          throw new Error("Claude did not return a successful result");
-        completed = true;
-      }
-      resultText = handleStdoutLine(line, activity, resultText, (a) =>
-        this.onOutput?.(redact(a.join("\n"))),
-      );
-    };
+    const stream = createClaudeStreamHandler((log) => this.onOutput?.(log));
     return invokeFixer(context, {
       binary: this.binary,
       timeoutSeconds: this.timeoutSeconds,
@@ -58,16 +79,8 @@ export class ClaudeCodeDriver implements AgentDriver {
         "stream-json",
         "--verbose",
       ],
-      onStdout(chunk) {
-        const lines = (pending + chunk).split("\n");
-        pending = lines.pop() ?? "";
-        for (const line of lines) consume(line);
-      },
-      finish() {
-        consume(pending);
-        if (!completed) throw new Error("Missing Claude result");
-        return resultText.slice(0, 200);
-      },
+      onStdout: stream.onStdout,
+      finish: stream.finish,
     });
   }
 }

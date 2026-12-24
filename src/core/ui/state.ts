@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2024 Elkaix — Org PyModel LLC
+import type { CIJob, CommitPushReason, JobResult, RunReport } from "../models.js";
+
+const SPINNER_FRAMES = [
+  "\u280B",
+  "\u2819",
+  "\u2839",
+  "\u2838",
+  "\u283C",
+  "\u2834",
+  "\u2826",
+  "\u2827",
+  "\u2807",
+  "\u280F",
+];
+
+export class Spinner {
+  private idx = 0;
+  private timer: ReturnType<typeof setInterval> | null = null;
+
+  get frame(): string {
+    return SPINNER_FRAMES[this.idx % SPINNER_FRAMES.length] ?? "";
+  }
+
+  start(onTick: () => void): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      this.idx = (this.idx + 1) % SPINNER_FRAMES.length;
+      onTick();
+    }, 80);
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+}
+
+export interface JobState {
+  name: string;
+  stage: string;
+  status: string;
+  skipReason: string | null;
+  startTime: number | null;
+  duration: number | null;
+  attempts: number;
+  maxAttempts: number;
+  errorLog: string;
+}
+
+export interface FixingState {
+  label: string;
+  driver: string;
+  log: string;
+}
+
+export type Phase = "welcome" | "running" | "done";
+
+export interface AppState {
+  jobs: JobState[];
+  fixing: FixingState | null;
+  startTime: number;
+  phase: Phase;
+  runCount: number;
+  lastReport: {
+    passed: number;
+    failed: number;
+    fixed: string[];
+    elapsed: number;
+    commitSha: string | null;
+    pushed: boolean;
+    reason?: CommitPushReason;
+  } | null;
+}
+
+export class TuiState {
+  state: AppState;
+  loadingMsg = "Detecting CI configuration...";
+  notice = "";
+  pipelineStep = 0;
+  onRerun: (() => void) | null = null;
+  onQuit: (() => void) | null = null;
+  onAbort: (() => void) | null = null;
+
+  constructor() {
+    this.state = {
+      jobs: [],
+      fixing: null,
+      startTime: Date.now(),
+      phase: "welcome",
+      runCount: 0,
+      lastReport: null,
+    };
+  }
+
+  initJobs(jobs: CIJob[]) {
+    this.state = {
+      ...this.state,
+      jobs: jobs.map((j) => ({
+        name: j.name,
+        stage: j.stage,
+        status: j.skipReason ? "skipped" : "pending",
+        skipReason: j.skipReason,
+        startTime: null,
+        duration: null,
+        attempts: 0,
+        maxAttempts: 1,
+        errorLog: "",
+      })),
+      fixing: null,
+      startTime: Date.now(),
+      phase: "running",
+    };
+    this.pipelineStep = 3;
+  }
+
+  jobStarted(name: string, attempt: number, maxAttempts: number) {
+    this.state = {
+      ...this.state,
+      jobs: this.state.jobs.map((j) =>
+        j.name === name
+          ? { ...j, status: "running", startTime: Date.now(), attempts: attempt, maxAttempts }
+          : j,
+      ),
+    };
+  }
+
+  jobFinished(name: string, result: JobResult) {
+    this.state = {
+      ...this.state,
+      jobs: this.state.jobs.map((j) =>
+        j.name === name
+          ? {
+              ...j,
+              status: result.status,
+              attempts: result.attempts,
+              duration: j.startTime ? (Date.now() - j.startTime) / 1000 : null,
+              errorLog: result.errorLog,
+            }
+          : j,
+      ),
+    };
+  }
+
+  driverStarted(name: string, driverName: string) {
+    this.pipelineStep = 4;
+    const names = new Set(name.split(",").map((n) => n.trim()));
+    this.state = {
+      ...this.state,
+      fixing: { label: name, driver: driverName, log: "" },
+      jobs: this.state.jobs.map((j) => (names.has(j.name) ? { ...j, status: "fixing" } : j)),
+    };
+  }
+
+  driverLogUpdate(name: string, log: string) {
+    if (this.state.fixing?.label === name) {
+      this.state = { ...this.state, fixing: { ...this.state.fixing, log } };
+    }
+  }
+
+  markDone(
+    report: RunReport,
+    commitSha: string | null,
+    pushed: boolean,
+    reason?: CommitPushReason,
+  ) {
+    if (commitSha) this.pipelineStep = 5;
+    const passed = report.jobs.filter((j) => j.status === "passed").length;
+    const failed = report.jobs.filter(
+      (j) => j.status === "escalated" || j.status === "failed",
+    ).length;
+    const elapsed = (Date.now() - this.state.startTime) / 1000;
+    this.pipelineStep = 6;
+    this.state = {
+      ...this.state,
+      phase: "done",
+      fixing: null,
+      runCount: this.state.runCount + 1,
+      lastReport: { passed, failed, fixed: report.fixedJobs, elapsed, commitSha, pushed, reason },
+    };
+  }
+}

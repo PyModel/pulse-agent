@@ -4,9 +4,19 @@ import { Command } from "commander";
 import { runDoctorCommand } from "./commands/doctor.js";
 import { runGenerateCommand } from "./commands/generate.js";
 import { runHistoryCommand } from "./commands/history.js";
+import { runIntegrateCommand } from "./commands/integrate.js";
+import { runMcpCommand } from "./commands/mcp.js";
 import { registerPr } from "./commands/pr.js";
 import { runRunCommand } from "./commands/run.js";
+import { isValidAgentName, listBuiltinAgents } from "./drivers/registry.js";
 import { VERSION } from "./version.js";
+
+function parseAgentArg(val: string): string {
+  if (!isValidAgentName(val)) {
+    throw new Error(`Invalid agent name: ${val}`);
+  }
+  return val;
+}
 
 const program = new Command();
 
@@ -22,17 +32,16 @@ program
   .description("Run CI jobs locally with an AI fix loop")
   .argument(
     "[agent]",
-    "Which agent to delegate fixes to (claude|codex; falls back to .pulse.yml, then 'claude')",
-    (val) => {
-      if (!["claude", "codex"].includes(val)) {
-        throw new Error(`Invalid agent: ${val}. Valid: claude, codex`);
-      }
-      return val;
-    },
+    `Agent preset (${listBuiltinAgents().join("|")}), custom .pulse.yml agent, or 'custom' with --agent-cmd`,
+    parseAgentArg,
+  )
+  .option(
+    "--agent-cmd <spec>",
+    "Inline CLI agent command template or JSON spec (e.g. 'my-agent --fix {prompt}')",
   )
   .option("--repo <path>", "Repository root path", ".")
   .option("--max-attempts <n>", "Maximum runs per job including verification", (v) => Number(v), 3)
-  .option("--output <format>", "Output format", "text")
+  .option("--output <format>", "Output format (text|json|ndjson)", "text")
   .option("--dry-run", "List runnable jobs without executing them", false)
   .option(
     "--fail-fast",
@@ -62,6 +71,7 @@ program
     };
     const code = await runRunCommand({
       agent: agent ?? "",
+      agentCmd: opts.agentCmd,
       repo: opts.repo,
       maxAttempts: fromCli("maxAttempts", opts.maxAttempts),
       output: opts.output,
@@ -80,18 +90,27 @@ program
 
 program
   .command("generate")
-  .description("Generate CI test/lint jobs using an AI agent")
-  .argument("<agent>", "Which agent to use for generation", (val) => {
-    if (!["claude", "codex"].includes(val)) {
-      throw new Error(`Invalid agent: ${val}. Valid: claude, codex`);
-    }
-    return val;
-  })
+  .description("Generate CI test/lint jobs using any CLI coding agent")
+  .argument(
+    "<agent>",
+    "Agent preset, .pulse.yml agent, or 'custom' with --agent-cmd",
+    parseAgentArg,
+  )
+  .option(
+    "--agent-cmd <spec>",
+    "Inline CLI agent command template or JSON spec (e.g. 'my-agent --ask {prompt}')",
+  )
   .option("--repo <path>", "Repository root path", ".")
-  .option("--output <format>", "Output format", "text")
+  .option("--output <format>", "Output format (text|json)", "text")
   .option("--dry-run", "Analyze repo without calling the LLM", false)
   .action(async (agent, opts) => {
-    const code = await runGenerateCommand({ agent, ...opts });
+    const code = await runGenerateCommand({
+      agent,
+      agentCmd: opts.agentCmd,
+      repo: opts.repo,
+      output: opts.output,
+      dryRun: opts.dryRun,
+    });
     process.exit(code);
   });
 
@@ -118,6 +137,29 @@ program
       job: opts.job,
       limit: opts.limit,
       output: opts.output,
+    });
+    process.exit(code);
+  });
+
+program
+  .command("mcp")
+  .description("Start the stdio MCP server so any MCP-capable coding agent can drive Pulse")
+  .action(async () => {
+    const code = await runMcpCommand();
+    process.exit(code);
+  });
+
+program
+  .command("integrate")
+  .description("Export self-contained skill instructions, MCP config, and agent driver schema")
+  .option("--format <kind>", "Export format (all|skill|mcp|agents)", "all")
+  .option("--output <format>", "Output format (text|json)", "text")
+  .option("--command <bin>", "Override pulse binary command name in generated config")
+  .action(async (opts) => {
+    const code = await runIntegrateCommand({
+      format: opts.format,
+      output: opts.output,
+      command: opts.command,
     });
     process.exit(code);
   });

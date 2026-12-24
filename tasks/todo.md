@@ -60,3 +60,29 @@ On an 18-core host, two consecutive runs of `/usr/bin/time -p bun run verify` on
 - Build Shepherd once during setup on every verification run. Build the Pulse bundle after the tests. Standalone `bun run build` still rebuilds both engines.
 - Allocate half of available CPU parallelism to Shepherd workers, with a minimum of one and a maximum of eight. Retain subprocess headroom, worker isolation and all original deadlines.
 - PASS for both runs. Compared all 994 Vitest file names and per-file counts, the Python suite, process stress totals and package counts. Each run had 11,863 passes and the same two upstream skips. Standalone build and package checks passed again. No cached test result replaces a check.
+
+## Universal agent engine & robustness redesign (`feat/universal-agent-engine`)
+
+Baseline: `main` at `0812d07`.
+
+### Acceptance checklist
+
+- [x] Replace all 7 hardcoded `["claude", "codex"]` checks with one declarative Driver Registry + Generic CLI Driver Protocol (built-in presets for `claude`, `codex`, `pi`, `opencode`, `omp`, `gemini` + arbitrary custom CLI agents via `.pulse.yml` `agents:` or `--agent-cmd`, supporting both `arg` and `stdin` prompt modes).
+- [x] Eliminate 100% of inline `node --eval` and `python3 -I -B -c` strings in `src/`.
+- [x] Port Autonomous PR `gate.py` to native TypeScript (`src/pr/gate-engine.ts`, `src/pr/gate-repo.ts`) with 100% parity across all `vendor/autonomous-pr/tests/test_gate.py` test vectors plus 150 cross-differential vectors; zero runtime Python 3 dependency.
+- [x] Replace inline Shepherd eval with a typed bundled worker (`src/pr/shepherd-worker.ts` -> `dist/shepherd-worker.js`, 975 B) and prove the `<500ms` abort-latency floor with a real subprocess test.
+- [x] Remove duplicate YAML parser (`js-yaml`, `@types/js-yaml`) and `zod/v3` shim; use `yaml` and native `zod` v4 consistently.
+- [x] Decompose `src/core/ui/run-ui.ts` (948 LOC -> 172 LOC) into `state.ts`, `format.ts`, `view.ts`, and `run-ui.ts`; largest file in `src/` is `src/commands/run.ts` (684 LOC).
+- [x] Standardize 100% of CLI subcommands (`doctor`, `run`, `run --dry-run`, `pr`, `gate`, `history`, `generate`, `integrate`) on a versioned (`schema_version: 1`), Zod-validated JSON/NDJSON contract with deterministic exit codes and zero human-text stdout leaks.
+- [x] Add `pulse mcp` stdio MCP server (reusing `@modelcontextprotocol/sdk`, exposing 10 tools + `pulse://skill` resource) and `pulse integrate` self-contained skill/config exporter (zero broken `../../vendor/...` relative links).
+- [x] Add adversarial safety & invariant verification suite (`tests/core/adversarial-invariants.test.ts`, `tests/drivers/universal-agent.test.ts`, `tests/commands/protocol-mcp-integrate.test.ts`, `tests/pr/gate-parity.test.ts`) covering 10,000 fuzzed gate transitions, 1,000 PR histories, 5 tamper attacks, secret scrubbing, malformed/9 MiB stdout flood, `<500ms` Shepherd worker abort, and zero-code mock CLI agent end-to-end conformance over both generic driver and `pulse mcp`.
+- [x] Pass full `bun run verify` and pure-Node CLI/MCP smoke checks.
+- [ ] Live GitHub PR execution and real model repair require a trusted target PR and explicit authorization.
+
+### Verification record (`feat/universal-agent-engine`)
+
+| Gate | Result |
+| --- | --- |
+| `bun run verify` (`setup:pr`, `size.mjs`, `biome check .`, `tsc --noEmit`, Pulse Vitest, process stress, `tsup`, `check-package.mjs`, `test:pr`) | PASS (1m 2s): 29/29 Pulse test files (432/432 tests), 1,000 cancelled trees / 2,000 terminated PIDs, `dist/shepherd-worker.js` 975 B, 1,252 packaged files, 73/73 Python gate tests, 11,363/11,389 Shepherd tests (26 expected case-insensitive skips). |
+| Pure Node 24 compiled CLI & MCP stdio smoke (`node dist/cli.js --help`, `gate`, `integrate --format mcp`, JSON-RPC `initialize` + `tools/list` on `node dist/cli.js mcp`) | PASS: all 10 MCP tools (`pulse_doctor`, `pulse_gate_decide`, `pulse_gate_health`, `pulse_gate_policy_chain`, `pulse_gate_setup`, `pulse_history`, `pulse_list_agents`, `pulse_list_jobs`, `pulse_pr_status`, `pulse_run`) listed cleanly. |
+| Live GitHub PR / remote mutations / real model edits | NOT_RUN (requires a trusted target PR and explicit authorization). |

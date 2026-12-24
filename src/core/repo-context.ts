@@ -2,6 +2,7 @@
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { parse as parseYaml } from "yaml";
 
 interface RepoContext {
   languages: string[];
@@ -246,8 +247,7 @@ function hasTestJobsGitlab(repoRoot: string): boolean {
   const ciFile = join(repoRoot, ".gitlab-ci.yml");
   if (!existsSync(ciFile)) return false;
   try {
-    const yaml = require("js-yaml");
-    const data = yaml.load(readFileSync(ciFile, "utf-8"));
+    const data = parseYaml(readFileSync(ciFile, "utf-8"));
     if (typeof data !== "object" || data === null) return false;
     for (const key of Object.keys(data as Record<string, unknown>)) {
       if (
@@ -272,9 +272,8 @@ function hasTestJobsGithub(repoRoot: string): boolean {
   const wfDir = join(repoRoot, ".github", "workflows");
   if (!existsSync(wfDir)) return false;
   try {
-    const yaml = require("js-yaml");
     for (const file of readdirSync(wfDir).filter((f) => f.endsWith(".yml"))) {
-      const data = yaml.load(readFileSync(join(wfDir, file), "utf-8"));
+      const data = parseYaml(readFileSync(join(wfDir, file), "utf-8"));
       if (typeof data !== "object" || data === null) continue;
       const jobs = (data as Record<string, unknown>).jobs;
       if (typeof jobs !== "object" || jobs === null) continue;

@@ -2,6 +2,8 @@
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { editEnvironment } from "../drivers/process.js";
+import { type AgentRegistryConfig, resolveReadOnlyInvocation } from "../drivers/registry.js";
 import { which } from "../util.js";
 import { runProcess } from "./executor.js";
 import type { CIJob } from "./models.js";
@@ -76,31 +78,16 @@ Jobs:
 Reply with ONLY a JSON object mapping each job name to "verify" or "infra". No markdown fences, no explanation. Example:
 {{"lint": "verify", "test:unit": "verify", "deploy:prod": "infra"}}`;
 
-export function readOnlyArgs(agent: string, prompt: string) {
-  return agent === "claude"
-    ? [
-        "-p",
-        prompt,
-        "--restricted",
-        "--strict-mcp-config",
-        "--tools",
-        "",
-        "--output-format",
-        "text",
-      ]
-    : [
-        "exec",
-        "--ephemeral",
-        "--ignore-user-config",
-        "--sandbox",
-        "read-only",
-        "--web-search",
-        "disabled",
-        "-c",
-        'approval_policy="never"',
-        "--",
-        prompt,
-      ];
+export function readOnlyArgs(
+  agent: string,
+  prompt: string,
+  config?: AgentRegistryConfig | null,
+  agentCmd?: string,
+  repoRoot = process.cwd(),
+): string[] {
+  const invocation = resolveReadOnlyInvocation(agent, prompt, repoRoot, config, agentCmd);
+  if (!invocation) throw new Error(`Unknown agent: ${agent}`);
+  return invocation.args;
 }
 
 export async function classifyWithLLM(
@@ -108,14 +95,19 @@ export async function classifyWithLLM(
   agent = "claude",
   repoRoot?: string,
   signal?: AbortSignal,
+  config?: AgentRegistryConfig | null,
+  agentCmd?: string,
 ): Promise<Record<string, string> | null> {
   const jobList = jobNames.map((n) => `- ${n}`).join("\n");
   const prompt = CLASSIFY_PROMPT.replace("{job_list}", jobList);
 
-  if (!["claude", "codex"].includes(agent) || !which(agent)) return null;
-  const args = readOnlyArgs(agent, prompt);
-  const result = await runProcess(agent, args, {
-    cwd: repoRoot ?? process.cwd(),
+  const cwd = repoRoot ?? process.cwd();
+  const invocation = resolveReadOnlyInvocation(agent, prompt, cwd, config, agentCmd);
+  if (!invocation || !which(invocation.binary)) return null;
+  const result = await runProcess(invocation.binary, invocation.args, {
+    cwd,
+    env: editEnvironment(invocation.env),
+    stdin: invocation.stdin,
     signal,
     timeoutMs: 30_000,
   });

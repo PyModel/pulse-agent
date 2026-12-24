@@ -1,10 +1,21 @@
-# .pulse.yml -- optional config for `pulse run`.
+# .pulse.yml -- optional config for `pulse`.
 # All fields are optional. CLI flags override these values.
 # Drop this file at the repo root as `.pulse.yml` (or `.pulse.yaml`) to use it.
 
 # Default agent when `pulse run` is invoked.
-# One of: claude, codex
+# Built-in presets: claude, codex, pi, opencode, omp, gemini
+# Or name any custom CLI agent defined under `agents:` below.
 agent: claude
+
+# Optional custom CLI coding agent definitions (zero Pulse code changes required).
+# Use `{prompt}`, `{repo}`, and `{job}` placeholders, or set `prompt_mode: stdin`.
+# agents:
+#   my-cli:
+#     binary: my-cli
+#     fix_args: ["fix", "--prompt", "{prompt}"]
+#     read_only_args: ["ask", "--no-tools", "{prompt}"]
+#     prompt_mode: arg
+#     timeout_seconds: 600
 
 # Maximum runs per job including verification. --max-attempts takes precedence.
 max_attempts: 3

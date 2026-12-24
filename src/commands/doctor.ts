@@ -4,7 +4,14 @@ import { constants, accessSync, existsSync, lstatSync, realpathSync, statSync } 
 import { join, resolve } from "node:path";
 import { detectPlatform } from "../core/ci-detect.js";
 import { parseCIConfig } from "../core/ci-parser.js";
+import { ConfigError, type PulseConfig, loadConfig } from "../core/config.js";
 import { runProcess } from "../core/executor.js";
+import {
+  DoctorOutputSchema,
+  PROTOCOL_SCHEMA_VERSION,
+  formatValidatedJson,
+} from "../core/protocol.js";
+import { listBuiltinAgents, listConfiguredAgents, resolveDriverSpec } from "../drivers/registry.js";
 import { redact, which } from "../util.js";
 
 interface DoctorOptions {
@@ -20,7 +27,11 @@ interface CheckResult {
   message: string;
 }
 
-const SUPPORTED_AGENTS = ["claude", "codex"] as const;
+interface AgentInventory {
+  available: string[];
+  configured: string[];
+  builtin: string[];
+}
 
 // Same palette as src/core/ui/run-ui.ts
 const cGreen = "52;211;153";
@@ -114,17 +125,25 @@ function checkCIConfig(repoRoot: string): CheckResult {
   return { name: "CI config", status: "pass", message: `${found[0]} detected` };
 }
 
-function checkAgents(): CheckResult {
-  const found = SUPPORTED_AGENTS.filter((a) => which(a));
-  if (found.length > 0) {
-    return { name: "Agent CLI", status: "pass", message: `${found.join(", ")} available` };
-  }
-  return {
-    name: "Agent CLI",
-    status: "fail",
-    message:
-      "No agent CLI in PATH. Install Claude Code (`npm i -g @anthropic-ai/claude-code`) or Codex",
-  };
+function inspectAgents(config: PulseConfig | null): {
+  check: CheckResult;
+  inventory: AgentInventory;
+} {
+  const builtin = listBuiltinAgents();
+  const configured = listConfiguredAgents(config);
+  const available = configured.filter((name) => {
+    const spec = resolveDriverSpec(name, config);
+    return spec ? which(spec.binary) : false;
+  });
+  const check: CheckResult =
+    available.length > 0
+      ? { name: "Agent CLI", status: "pass", message: `${available.join(", ")} available` }
+      : {
+          name: "Agent CLI",
+          status: "fail",
+          message: `No agent CLI in PATH. Install a supported preset (${builtin.join(", ")}) or configure agents in .pulse.yml`,
+        };
+  return { check, inventory: { available, configured, builtin } };
 }
 
 function checkJobsParseable(repoRoot: string, ciStatus: CheckStatus): CheckResult {
@@ -171,14 +190,26 @@ function checkWritePermissions(repoRoot: string): CheckResult {
   }
 }
 
-async function runChecks(repoRoot: string): Promise<CheckResult[]> {
+function loadConfigOptional(repoRoot: string): PulseConfig | null {
+  try {
+    return loadConfig(repoRoot);
+  } catch (err) {
+    if (err instanceof ConfigError) return null;
+    throw err;
+  }
+}
+
+async function runChecks(
+  repoRoot: string,
+): Promise<{ results: CheckResult[]; agents: AgentInventory }> {
+  const config = loadConfigOptional(repoRoot);
   const runtime = checkRuntime();
   const git = await checkGitRepo(repoRoot);
   const ci = checkCIConfig(repoRoot);
-  const agents = checkAgents();
+  const { check: agentCheck, inventory: agents } = inspectAgents(config);
   const jobs = checkJobsParseable(repoRoot, ci.status);
   const perms = checkWritePermissions(repoRoot);
-  return [runtime, git, ci, agents, jobs, perms];
+  return { results: [runtime, git, ci, agentCheck, jobs, perms], agents };
 }
 
 function statusIcon(s: CheckStatus): string {
@@ -231,6 +262,13 @@ function printHuman(results: CheckResult[]): void {
   process.stdout.write(`  ${summary}${skipStr}\n\n`);
 }
 
+export async function inspectDoctor(
+  repoRoot: string,
+): Promise<{ ok: boolean; checks: CheckResult[]; agents: AgentInventory }> {
+  const { results, agents } = await runChecks(repoRoot);
+  return { ok: !results.some((r) => r.status === "fail"), checks: results, agents };
+}
+
 export async function runDoctorCommand(opts: DoctorOptions): Promise<number> {
   const repoRoot = resolve(opts.repo);
   if (!existsSync(repoRoot)) {
@@ -238,13 +276,24 @@ export async function runDoctorCommand(opts: DoctorOptions): Promise<number> {
     return 2;
   }
 
-  const results = await runChecks(repoRoot);
+  const { ok, checks: results, agents } = await inspectDoctor(repoRoot);
 
   if (opts.output === "json") {
-    process.stdout.write(`${JSON.stringify({ checks: results }, null, 2)}\n`);
+    process.stdout.write(
+      `${formatValidatedJson(
+        DoctorOutputSchema,
+        {
+          schema_version: PROTOCOL_SCHEMA_VERSION,
+          ok,
+          checks: results,
+          agents,
+        },
+        true,
+      )}\n`,
+    );
   } else {
     printHuman(results);
   }
 
-  return results.some((r) => r.status === "fail") ? 1 : 0;
+  return ok ? 0 : 1;
 }

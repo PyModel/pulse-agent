@@ -4,24 +4,35 @@ import { runProcess } from "../core/executor.js";
 import type { FixContext, FixOutcome } from "../core/models.js";
 import { redact, which } from "../util.js";
 
-interface DriverInvocation {
+export interface DriverInvocation {
   binary: string;
   timeoutSeconds: number;
   args: string[];
+  stdin?: string;
+  extraEnv?: Record<string, string>;
   signal?: AbortSignal;
   onStdout?: (chunk: string) => void;
   finish?: () => string;
 }
 
-function editEnvironment() {
-  const env = { ...process.env };
+const SENSITIVE_ENV_PREFIX =
+  /^(?:GH_|GITHUB_|GIT_|SSH_|AWS_|GOOGLE_|AZURE_|NPM_TOKEN|CLOUDFLARE_|RAILWAY_|DOCKER_)/i;
+
+const PROTECTED_CONTROL_PATHS = [
+  ".github/workflows",
+  ".gitlab-ci.yml",
+  "bitbucket-pipelines.yml",
+  ".pulse.yml",
+  ".pulse.yaml",
+  ".gitattributes",
+  ".githooks",
+  ".husky",
+];
+
+export function editEnvironment(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...(extraEnv ?? {}) };
   for (const key of Object.keys(env)) {
-    if (
-      /^(?:GH_|GITHUB_|GIT_|SSH_|AWS_|GOOGLE_|AZURE_|NPM_TOKEN|CLOUDFLARE_|RAILWAY_|DOCKER_)/i.test(
-        key,
-      )
-    )
-      delete env[key];
+    if (SENSITIVE_ENV_PREFIX.test(key)) delete env[key];
   }
   return { ...env, GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "" };
 }
@@ -35,7 +46,7 @@ export async function invokeFixer(
   if (signal?.aborted) return refused(`${binary} aborted before start`);
   if (!which(binary)) return refused(`${binary} CLI not found in PATH`);
   const deadline = performance.now() + timeoutSeconds * 1000;
-  const env = editEnvironment();
+  const env = editEnvironment(options.extraEnv);
   const cwd = context.repoRoot;
   function remaining() {
     const ms = deadline - performance.now();
@@ -54,12 +65,6 @@ export async function invokeFixer(
     const files = await git("ls-files", "--others", "--exclude-standard", "-z");
     // Only names of new files count. Existing untracked file edits alone are insufficient proof.
     const hash = createHash("sha256").update(diff).update("\0").update(files).digest("hex");
-    const controls = [
-      ".github/workflows",
-      ".gitlab-ci.yml",
-      "bitbucket-pipelines.yml",
-      ".pulse.yml",
-    ];
     const config = await git(
       "diff",
       "--binary",
@@ -67,9 +72,16 @@ export async function invokeFixer(
       "--no-textconv",
       "HEAD",
       "--",
-      ...controls,
+      ...PROTECTED_CONTROL_PATHS,
     );
-    const extra = await git("ls-files", "--others", "--exclude-standard", "-z", "--", ...controls);
+    const extra = await git(
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+      "--",
+      ...PROTECTED_CONTROL_PATHS,
+    );
     if (extra) throw new Error("Untracked CI configuration requires manual review");
     return { head, hash, controlState: config };
   }
@@ -78,6 +90,7 @@ export async function invokeFixer(
     const result = await runProcess(binary, options.args, {
       cwd,
       env,
+      stdin: options.stdin,
       signal,
       timeoutMs: remaining(),
       onStdout: options.onStdout,

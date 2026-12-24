@@ -1,8 +1,18 @@
+// SPDX-License-Identifier: MIT
+import { readFileSync } from "node:fs";
 import type { Command } from "commander";
-import { ClaudeCodeDriver } from "../drivers/claude-code.js";
-import { CodexDriver } from "../drivers/codex.js";
-import { checkGate } from "../pr/gate.js";
-import { capture, gateScript, waitForEvent } from "../pr/process.js";
+import { ConfigError, loadConfig } from "../core/config.js";
+import {
+  ErrorOutputSchema,
+  GateVerdictOutputSchema,
+  PROTOCOL_SCHEMA_VERSION,
+  PrOutputSchema,
+  formatValidatedJson,
+} from "../core/protocol.js";
+import { createDriver, listConfiguredAgents } from "../drivers/registry.js";
+import { InputError } from "../pr/gate-engine.js";
+import { checkGate, evaluateOfflineGate } from "../pr/gate.js";
+import { waitForEvent } from "../pr/process.js";
 import { observe } from "../pr/provider.js";
 import { repair } from "../pr/repair.js";
 import { steward } from "../pr/steward.js";
@@ -28,7 +38,8 @@ async function supervised(work: (signal: AbortSignal) => Promise<number>) {
     if (!controller.signal.aborted) process.exitCode = code;
   } catch (error) {
     console.error(
-      JSON.stringify({
+      formatValidatedJson(ErrorOutputSchema, {
+        schema_version: PROTOCOL_SCHEMA_VERSION,
         status: "error",
         message: error instanceof Error ? error.message : "Unexpected error",
       }),
@@ -39,18 +50,33 @@ async function supervised(work: (signal: AbortSignal) => Promise<number>) {
   }
 }
 
-function repairDriver(opts: { fix?: string; check?: string; files?: string[]; job?: string }) {
-  const driver =
-    opts.fix === "codex"
-      ? new CodexDriver()
-      : opts.fix === "claude"
-        ? new ClaudeCodeDriver()
-        : null;
-  if (opts.fix || opts.check || opts.job || opts.files) {
-    if (!driver || !opts.check || !opts.job || !opts.files?.length)
-      throw new Error(
-        "Repair requires --fix codex|claude --check NAME --job FILE:ID --files PATH...",
-      );
+function loadConfigOptional() {
+  try {
+    return loadConfig(process.cwd());
+  } catch (err) {
+    if (err instanceof ConfigError) throw err;
+    return null;
+  }
+}
+
+function repairDriver(opts: {
+  fix?: string;
+  agentCmd?: string;
+  check?: string;
+  files?: string[];
+  job?: string;
+}) {
+  const hasRepairFlag = Boolean(
+    opts.fix || opts.agentCmd || opts.check || opts.job || opts.files?.length,
+  );
+  if (!hasRepairFlag) return null;
+  const config = loadConfigOptional();
+  const agentName = opts.fix || (opts.agentCmd ? "custom" : "");
+  const driver = agentName ? createDriver(agentName, config, opts.agentCmd) : null;
+  if (!driver || !opts.check || !opts.job || !opts.files?.length) {
+    throw new Error(
+      `Repair requires --fix <agent> (${listConfiguredAgents(config).join("|")} or --agent-cmd) --check NAME --job FILE:ID --files PATH...`,
+    );
   }
   return driver;
 }
@@ -74,16 +100,29 @@ function validateSubscription(opts: { subscription?: string; wait: number }) {
   )
     throw new Error("An existing subscription ID and --wait are required");
 }
+
+function readGateInput(input: string): string {
+  try {
+    return input === "-" ? readFileSync(0, "utf8") : readFileSync(input, "utf8");
+  } catch (err) {
+    throw new InputError([`input: ${err instanceof Error ? err.message : String(err)}`]);
+  }
+}
+
 export function registerPr(program: Command) {
   program
     .command("gate <input>")
-    .description("Evaluate local Autonomous PR evidence (offline only)")
+    .description("Evaluate local Autonomous PR evidence (offline only; pass - for stdin)")
     .action((input: string) =>
-      supervised(async (signal) => {
-        const result = JSON.parse(
-          await capture("python3", ["-I", "-B", gateScript, "decide", "--input", input], signal),
+      supervised(async () => {
+        const result = evaluateOfflineGate(readGateInput(input));
+        console.log(
+          formatValidatedJson(
+            GateVerdictOutputSchema,
+            { schema_version: PROTOCOL_SCHEMA_VERSION, ...result },
+            false,
+          ),
         );
-        console.log(JSON.stringify(result));
         return result.may_land === true ? 0 : 1;
       }),
     );
@@ -97,7 +136,11 @@ export function registerPr(program: Command) {
     .option("--gate <path>", "Trusted policy evidence JSON for this repository and head")
     .option(
       "--fix <agent>",
-      "Repair a reproduced failure in a trusted clean checkout (claude or codex)",
+      "Repair a reproduced failure in a trusted clean checkout (preset, .pulse.yml agent, or custom with --agent-cmd)",
+    )
+    .option(
+      "--agent-cmd <spec>",
+      "Inline CLI agent command template or JSON spec (e.g. 'my-agent --fix {prompt}')",
     )
     .option("--check <name>", "Exact remote check name")
     .option("--job <workflow:job>", "Trusted workflow filename and exact job id")
@@ -126,7 +169,14 @@ export function registerPr(program: Command) {
           opts.wait,
           signal,
         );
-        console.log(JSON.stringify({ repo, pr, ...result }));
+        console.log(
+          formatValidatedJson(PrOutputSchema, {
+            schema_version: PROTOCOL_SCHEMA_VERSION,
+            repo,
+            pr,
+            ...result,
+          }),
+        );
         return result.status === "ready" ? 0 : 1;
       }),
     );

@@ -2,14 +2,23 @@
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import yaml from "js-yaml";
+import { YAMLParseError, parse as parseYaml } from "yaml";
+import { ConfigError, type PulseConfig, loadConfig } from "../core/config.js";
 import { runProcess } from "../core/executor.js";
-import { readOnlyArgs } from "../core/filter.js";
+import {
+  GenerateDryRunOutputSchema,
+  GenerateOutputSchema,
+  PROTOCOL_SCHEMA_VERSION,
+  formatValidatedJson,
+} from "../core/protocol.js";
 import { analyzeRepo, repoContextSummary } from "../core/repo-context.js";
+import { editEnvironment } from "../drivers/process.js";
+import { listConfiguredAgents, resolveReadOnlyInvocation } from "../drivers/registry.js";
 import { redact, which } from "../util.js";
 
 interface GenerateOptions {
   agent: string;
+  agentCmd?: string;
   repo: string;
   output: string;
   dryRun: boolean;
@@ -87,7 +96,7 @@ function buildPrompt(
 }
 
 function validateYaml(output: string) {
-  const data: unknown = yaml.load(output);
+  const data: unknown = parseYaml(output);
   if (!data || typeof data !== "object" || Array.isArray(data) || !Object.keys(data).length)
     throw new Error("Expected a nonempty CI YAML mapping");
 }
@@ -95,6 +104,7 @@ function validateYaml(output: string) {
 async function generate(
   opts: GenerateOptions,
   repoRoot: string,
+  config: PulseConfig | null,
   signal: AbortSignal,
 ): Promise<number> {
   const ctx = analyzeRepo(repoRoot);
@@ -109,7 +119,9 @@ async function generate(
       const { languages, packageManager, frameworks, ciPlatform, hasTestJobs, existingCIFile } =
         ctx;
       console.log(
-        JSON.stringify({
+        formatValidatedJson(GenerateDryRunOutputSchema, {
+          schema_version: PROTOCOL_SCHEMA_VERSION,
+          mode: "dry_run",
           languages,
           packageManager,
           frameworks,
@@ -121,20 +133,34 @@ async function generate(
     } else console.log("Dry run: skipping LLM call");
     return 0;
   }
-  const agent = opts.agent;
-  if (!which(agent)) throw new Error(`${agent} CLI not found in PATH`);
-  const args = readOnlyArgs(agent, buildPrompt(repoRoot, ctx, summary));
-  if (!json) console.log(`Generating CI jobs with ${agent}...`);
-  const result = await runProcess(agent, args, { cwd: repoRoot, timeoutMs: 120_000, signal });
+  const prompt = buildPrompt(repoRoot, ctx, summary);
+  const invocation = resolveReadOnlyInvocation(opts.agent, prompt, repoRoot, config, opts.agentCmd);
+  if (!invocation) throw new Error(`Unknown agent: ${opts.agent}`);
+  if (!which(invocation.binary)) throw new Error(`${invocation.binary} CLI not found in PATH`);
+  if (!json) console.log(`Generating CI jobs with ${opts.agent}...`);
+  const result = await runProcess(invocation.binary, invocation.args, {
+    cwd: repoRoot,
+    env: editEnvironment(invocation.env),
+    stdin: invocation.stdin,
+    timeoutMs: 120_000,
+    signal,
+  });
   signal.throwIfAborted();
-  if (result.timedOut) throw new Error(`${agent} timed out after 120s`);
-  if (result.exitCode !== 0) throw new Error(`${agent} exited with code ${result.exitCode}`);
+  if (result.timedOut) throw new Error(`${opts.agent} timed out after 120s`);
+  if (result.exitCode !== 0) throw new Error(`${opts.agent} exited with code ${result.exitCode}`);
   const generated = redact(result.stdout);
   if (generated !== result.stdout)
     throw new Error("Generated YAML requires credential review and cannot be displayed safely");
   validateYaml(generated);
-  if (json) console.log(JSON.stringify({ agent, generated }));
-  else {
+  if (json) {
+    console.log(
+      formatValidatedJson(GenerateOutputSchema, {
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        agent: opts.agent,
+        generated,
+      }),
+    );
+  } else {
     console.log("--- Generated CI configuration ---");
     console.log(generated.trim());
   }
@@ -147,8 +173,29 @@ export async function runGenerateCommand(opts: GenerateOptions): Promise<number>
     console.error(`Error: invalid repo path: ${repoRoot}`);
     return 2;
   }
-  if (!["codex", "claude"].includes(opts.agent) || !["json", "text"].includes(opts.output)) {
-    console.error("Expected agent claude or codex and output text or json");
+  let config: PulseConfig | null;
+  try {
+    config = loadConfig(repoRoot);
+  } catch (err) {
+    if (err instanceof ConfigError) {
+      console.error(err.message);
+      return 2;
+    }
+    throw err;
+  }
+  if (!["json", "text"].includes(opts.output)) {
+    console.error("Expected output text or json");
+    return 2;
+  }
+  try {
+    if (!resolveReadOnlyInvocation(opts.agent, "", repoRoot, config, opts.agentCmd)) {
+      console.error(
+        `Unknown agent: ${opts.agent}. Valid: ${listConfiguredAgents(config).join(", ")} or pass --agent-cmd`,
+      );
+      return 2;
+    }
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
     return 2;
   }
   if (opts.signal?.aborted) return 130;
@@ -166,13 +213,11 @@ export async function runGenerateCommand(opts: GenerateOptions): Promise<number>
   process.on("SIGTERM", onTerm);
   process.on("SIGHUP", onHangup);
   try {
-    return await generate(opts, realpathSync(repoRoot), controller.signal);
+    return await generate(opts, realpathSync(repoRoot), config, controller.signal);
   } catch (error) {
     if (interrupted !== undefined && error === controller.signal.reason) return interrupted;
     const detail =
-      error instanceof yaml.YAMLException
-        ? "Invalid CI YAML from generator"
-        : redact(String(error));
+      error instanceof YAMLParseError ? "Invalid CI YAML from generator" : redact(String(error));
     console.error(`Generation failed: ${detail}`);
     return 1;
   } finally {

@@ -1,12 +1,18 @@
+// SPDX-License-Identifier: MIT
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runProcess } from "../core/executor.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const root = resolve(here, existsSync(resolve(here, "../package.json")) ? ".." : "../..");
+const inDist = existsSync(resolve(here, "../package.json"));
+const root = resolve(here, inDist ? ".." : "../..");
 export const shepherd = resolve(root, "vendor/pr-shepherd/bin/index.mjs");
-export const gateScript = resolve(root, "vendor/autonomous-pr/scripts/gate.py");
+export const shepherdWorker = inDist
+  ? resolve(here, "shepherd-worker.js")
+  : existsSync(resolve(here, "shepherd-worker.ts"))
+    ? resolve(here, "shepherd-worker.ts")
+    : resolve(root, "dist/shepherd-worker.js");
 
 export async function capture(
   binary: string,

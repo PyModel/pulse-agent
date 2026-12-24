@@ -1,26 +1,9 @@
 // SPDX-License-Identifier: MIT
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { z } from "zod/v3";
-import { capture, shepherd } from "./process.js";
+import { z } from "zod";
+import { capture, shepherd, shepherdWorker } from "./process.js";
 import type { Snapshot } from "./types.js";
-
-// The CLI's iterate command can perform review mutations. Use only the read-only
-// library API, in a child so an abort can interrupt its network waits.
-const statusProgram = `
-  const {createPrShepherd} = await import(process.argv[1]);
-  try {
-    const result = await createPrShepherd({transport:"graphql"}).status({pr:process.argv[2]});
-    process.stdout.write(JSON.stringify(result, (key, value) =>
-      ["body","logExcerpt","instructions","summaryText","humanMessage"].includes(key) ? undefined : value));
-  } catch (error) {
-    process.stdout.write(JSON.stringify({
-      errorCode: error?.exitCode ?? 70,
-      retryAfterSeconds: error?.retryAfterSeconds,
-      resetAt: error?.rateLimit?.remaining === 0 ? error.rateLimit.resetAt : undefined,
-    }));
-  }
-`;
 
 const count = z.number().int().nonnegative().safe();
 const oid = z.string().regex(/^[0-9a-f]{40}$/);
@@ -272,11 +255,7 @@ export async function observe(repo: string, pr: number, signal: AbortSignal): Pr
     throw new Error("Invalid repository or pull request number");
   signal.throwIfAborted();
   const api = pathToFileURL(join(dirname(shepherd), "api.mjs")).href;
-  const raw = await capture(
-    "node",
-    ["--input-type=module", "--eval", statusProgram, api, `${repo}#${pr}`],
-    signal,
-  );
+  const raw = await capture("node", [shepherdWorker, api, `${repo}#${pr}`], signal);
   signal.throwIfAborted();
   let value: unknown;
   try {

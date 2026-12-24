@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MIT
+import { z } from "zod";
+
+export const PROTOCOL_SCHEMA_VERSION = 1 as const;
+
+export const DoctorCheckSchema = z.object({
+  name: z.string(),
+  status: z.enum(["pass", "fail", "warn", "skip"]),
+  message: z.string(),
+});
+
+export const DoctorOutputSchema = z.object({
+  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+  ok: z.boolean(),
+  checks: z.array(DoctorCheckSchema),
+  agents: z.object({
+    available: z.array(z.string()),
+    configured: z.array(z.string()),
+    builtin: z.array(z.string()),
+  }),
+});
+
+export const DryRunJobSchema = z.object({
+  name: z.string(),
+  stage: z.string(),
+  script: z.array(z.string()),
+  source_file: z.string(),
+  skip_reason: z.string().nullable(),
+});
+
+export const RunDryRunOutputSchema = z.object({
+  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+  mode: z.literal("dry_run"),
+  agent: z.string(),
+  runnable_count: z.number().int().nonnegative(),
+  skipped_count: z.number().int().nonnegative(),
+  jobs: z.array(DryRunJobSchema),
+});
+
+export const RunJobResultSchema = z.object({
+  name: z.string(),
+  status: z.enum(["passed", "escalated", "skipped", "not_run", "failed"]),
+  attempts: z.number().int().nonnegative(),
+  driver: z.string().nullable(),
+  skip_reason: z.string().nullable(),
+  error_log: z.string(),
+  files_modified: z.boolean(),
+});
+
+export const RunDeliverySchema = z.object({
+  sha: z.string().nullable(),
+  pushed: z.boolean(),
+  reason: z.enum([
+    "ok",
+    "dirty_pre_run",
+    "run_failed",
+    "no_fixed_jobs",
+    "nothing_staged",
+    "commit_failed",
+    "push_failed",
+  ]),
+});
+
+export const RunOutputSchema = z.object({
+  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+  agent: z.string(),
+  overall_status: z.enum(["passed", "failed"]),
+  jobs: z.array(RunJobResultSchema),
+  delivery: RunDeliverySchema,
+});
+
+export const RunNoJobsOutputSchema = z.object({
+  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+  agent: z.string(),
+  overall_status: z.literal("failed"),
+  jobs: z.array(z.never()),
+  reason: z.string(),
+});
+
+export const RunEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    type: z.literal("run_start"),
+    timestamp: z.string(),
+    agent: z.string(),
+    jobs: z.array(z.string()),
+  }),
+  z.object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    type: z.literal("job_start"),
+    timestamp: z.string(),
+    job: z.string(),
+    attempt: z.number().int().positive(),
+    max_attempts: z.number().int().positive(),
+  }),
+  z.object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    type: z.literal("job_finish"),
+    timestamp: z.string(),
+    job: RunJobResultSchema,
+  }),
+  z.object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    type: z.literal("driver_start"),
+    timestamp: z.string(),
+    job: z.string(),
+    driver: z.string(),
+  }),
+  z.object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    type: z.literal("driver_output"),
+    timestamp: z.string(),
+    job: z.string(),
+    log: z.string(),
+  }),
+  z.object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    type: z.literal("run_finish"),
+    timestamp: z.string(),
+    report: RunOutputSchema,
+  }),
+]);
+
+export const GenerateDryRunOutputSchema = z.object({
+  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+  mode: z.literal("dry_run"),
+  languages: z.array(z.string()),
+  packageManager: z.string().nullable(),
+  frameworks: z.array(z.string()),
+  ciPlatform: z.string().nullable(),
+  hasTestJobs: z.boolean(),
+  existingCIFile: z.string().nullable(),
+});
+
+export const GenerateOutputSchema = z.object({
+  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+  agent: z.string(),
+  generated: z.string(),
+});
+
+export const HistoryEntryOutputSchema = z.object({
+  v: z.number().int().positive(),
+  job: z.string(),
+  status: z.enum(["passed", "fixed", "escalated"]),
+  agent: z.string().nullable(),
+  attempts: z.number().int().nonnegative(),
+  errorFirstLine: z.string().nullable(),
+  branch: z.string().nullable(),
+  commitSha: z.string().nullable(),
+  runs: z.number().int().positive(),
+  firstAt: z.string(),
+  lastAt: z.string(),
+});
+
+export const HistoryOutputSchema = z.object({
+  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+  finalized: z.array(HistoryEntryOutputSchema),
+  ongoing: z.array(HistoryEntryOutputSchema),
+});
+
+export const GateVerdictOutputSchema = z
+  .object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    pr: z.number().int().nullable().optional(),
+    head_sha: z.string().regex(/^[0-9a-f]{40}$/),
+    verdict: z.enum(["0_HUMAN", "1_HUMAN", "2_HUMAN"]),
+    class: z.number().int().min(0).max(2),
+    humans_required: z.number().int().nonnegative(),
+    humans_available: z.number().int().positive(),
+    seats_short: z.number().int().nonnegative(),
+    humans_counted: z.array(z.string()),
+    reapproval_needed: z.array(z.string()),
+    signals_required: z.array(z.string()),
+    waived: z.array(z.string()),
+    follow_up: z.array(z.string()),
+    may_land: z.boolean(),
+    blocked_by: z.array(z.string()),
+    reasons: z.array(z.string()),
+    policy_files: z.array(z.string()),
+    inline_reads: z.array(z.string()),
+  })
+  .passthrough();
+
+export const PrOutputSchema = z
+  .object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    repo: z.string(),
+    pr: z.number().int().positive(),
+    status: z.enum([
+      "ready",
+      "pending",
+      "blocked",
+      "failed",
+      "stale",
+      "changed",
+      "gate_required",
+      "local_candidate",
+      "not_reproduced",
+    ]),
+  })
+  .passthrough();
+
+export const ErrorOutputSchema = z.object({
+  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+  status: z.literal("error"),
+  message: z.string(),
+});
+
+export type RunEvent = z.infer<typeof RunEventSchema>;
+
+export function formatValidatedJson<T extends z.ZodType>(
+  schema: T,
+  value: unknown,
+  pretty = false,
+): string {
+  const parsed = schema.parse(value);
+  return pretty ? JSON.stringify(parsed, null, 2) : JSON.stringify(parsed);
+}

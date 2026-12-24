@@ -9,6 +9,7 @@ interface ProcessOptions {
   timeoutMs: number;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
+  stdin?: string;
   onStdout?: (chunk: string) => void;
 }
 
@@ -56,12 +57,28 @@ export async function runProcess(
   if (process.platform === "win32") throw new Error("Process group supervision requires POSIX");
   const deadline = performance.now() + timeoutMs;
   return new Promise((resolve, reject) => {
+    const stdio: ["pipe" | "ignore", "pipe", "pipe"] = [
+      options.stdin !== undefined ? "pipe" : "ignore",
+      "pipe",
+      "pipe",
+    ];
     const child = spawn(binary, args, {
       cwd,
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio,
       detached: true,
     });
+    const childStdout = child.stdout;
+    const childStderr = child.stderr;
+    if (!childStdout || !childStderr) {
+      return reject(new Error("Missing child stdio pipes"));
+    }
+    if (options.stdin !== undefined && child.stdin) {
+      child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+        if (error.code !== "EPIPE" && error.code !== "ERR_STREAM_DESTROYED") fail(error);
+      });
+      child.stdin.end(options.stdin);
+    }
     let stdout = "";
     let stderr = "";
     let outBytes = 0;
@@ -72,8 +89,8 @@ export async function runProcess(
     let exited = false;
     let stopped = false;
     function closePipes() {
-      child.stdout.destroy();
-      child.stderr.destroy();
+      childStdout?.destroy();
+      childStderr?.destroy();
     }
     function cleanupError(error: unknown) {
       const cause = failure ? new AggregateError([failure, error]) : error;
@@ -114,7 +131,7 @@ export async function runProcess(
       closePipes();
     }
     signal?.addEventListener("abort", abort, { once: true });
-    child.stdout
+    childStdout
       .setEncoding("utf8")
       .on("data", (chunk: string) => {
         if (failure) return;
@@ -128,7 +145,7 @@ export async function runProcess(
         }
       })
       .on("error", fail);
-    child.stderr
+    childStderr
       .setEncoding("utf8")
       .on("data", (chunk: string) => {
         if (failure) return;

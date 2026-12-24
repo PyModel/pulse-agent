@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { z } from "zod/v3";
+import { z } from "zod";
 import type { GitSnapshot, JobResult, RunReport } from "./models.js";
 import { checkStateDirectory, readState, replaceState } from "./state.js";
 import { LockAcquireError, PulseLock } from "./watcher.js";

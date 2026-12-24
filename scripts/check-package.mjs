@@ -9,6 +9,7 @@ const manifest = Array.isArray(result) ? result[0] : result["pulse-agent"];
 const paths = new Set(manifest.files.map((f) => f.path));
 for (const path of [
   "dist/cli.js",
+  "dist/shepherd-worker.js",
   "docs/consolidation.md",
   "vendor/pr-shepherd/bin/index.mjs",
   "vendor/pr-shepherd/bin/api.mjs",

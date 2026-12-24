@@ -39,7 +39,10 @@ beforeEach(() => {
   write(
     "node",
     `#!/bin/sh
-if [ "$1" != "--input-type=module" ]; then exit 99; fi
+case "$1" in
+  *shepherd-worker*) ;;
+  *) exit 99 ;;
+esac
 cat "$HOME/snapshot"
 `,
   );

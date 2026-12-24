@@ -3,6 +3,11 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { type HistoryEntry, type HistoryStatus, readHistory } from "../core/history.js";
+import {
+  HistoryOutputSchema,
+  PROTOCOL_SCHEMA_VERSION,
+  formatValidatedJson,
+} from "../core/protocol.js";
 
 interface HistoryOptions {
   repo: string;
@@ -114,7 +119,17 @@ export async function runHistoryCommand(opts: HistoryOptions): Promise<number> {
   const view = readHistory(repoRoot, { job: opts.job, limit: opts.limit });
 
   if (opts.output === "json") {
-    process.stdout.write(`${JSON.stringify(view, null, 2)}\n`);
+    process.stdout.write(
+      `${formatValidatedJson(
+        HistoryOutputSchema,
+        {
+          schema_version: PROTOCOL_SCHEMA_VERSION,
+          finalized: view.finalized,
+          ongoing: view.ongoing,
+        },
+        true,
+      )}\n`,
+    );
     return 0;
   }
 

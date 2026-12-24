@@ -2,12 +2,26 @@
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import yaml from "js-yaml";
-import { z } from "zod/v3";
+import { parse as parseYaml } from "yaml";
+import { z } from "zod";
+import { AGENT_NAME_PATTERN, isKnownAgent, listBuiltinAgents } from "../drivers/registry.js";
+
+const CustomAgentSchema = z
+  .object({
+    binary: z.string().min(1),
+    fix_args: z.array(z.string()).optional(),
+    read_only_args: z.array(z.string()).optional(),
+    prompt_mode: z.enum(["arg", "stdin"]).optional(),
+    output_parser: z.enum(["plain", "claude-stream-json"]).optional(),
+    timeout_seconds: z.number().int().positive().optional(),
+    env: z.record(z.string(), z.string()).optional(),
+  })
+  .strict();
 
 const ConfigSchema = z
   .object({
-    agent: z.enum(["claude", "codex"]).optional(),
+    agent: z.string().regex(AGENT_NAME_PATTERN).optional(),
+    agents: z.record(z.string().regex(AGENT_NAME_PATTERN), CustomAgentSchema).optional(),
     max_attempts: z.number().int().positive().optional(),
     push: z.boolean().optional(),
     jobs: z
@@ -19,7 +33,16 @@ const ConfigSchema = z
       .optional(),
     classification: z.enum(["llm", "none"]).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.agent && !isKnownAgent(data.agent, data)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["agent"],
+        message: `Unknown agent '${data.agent}'. Use a built-in preset (${listBuiltinAgents().join(", ")}) or define it under 'agents'`,
+      });
+    }
+  });
 
 /** User-facing configuration loaded from `.pulse.yml`. All fields optional. */
 export type PulseConfig = z.infer<typeof ConfigSchema>;
@@ -49,7 +72,7 @@ export function loadConfig(repoRoot: string): PulseConfig | null {
 
     let parsed: unknown;
     try {
-      parsed = yaml.load(raw);
+      parsed = parseYaml(raw);
     } catch (err) {
       throw new ConfigError(`Invalid YAML in ${name}: ${(err as Error).message}`);
     }
