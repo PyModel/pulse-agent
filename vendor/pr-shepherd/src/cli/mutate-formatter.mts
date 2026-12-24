@@ -1,0 +1,72 @@
+import type { ResolveResult } from "../comments/resolve.mts";
+
+function pushIds(lines: string[], label: string, ids: string[] | undefined): void {
+  if (ids?.length) lines.push(`${label}: ${ids.join(", ")}`);
+}
+
+function formatRateLimit(result: ResolveResult): string | null {
+  const rateLimit = result.rateLimit;
+  if (rateLimit) {
+    const details = [
+      typeof rateLimit.resource === "string" ? `resource ${rateLimit.resource}` : null,
+      typeof rateLimit.retryAfterSeconds === "number"
+        ? `retry after ${rateLimit.retryAfterSeconds}s`
+        : null,
+      typeof rateLimit.remaining === "number" && typeof rateLimit.limit === "number"
+        ? `remaining ${rateLimit.remaining}/${rateLimit.limit}`
+        : null,
+      typeof rateLimit.used === "number" ? `used ${rateLimit.used}` : null,
+      typeof rateLimit.resetAt === "number"
+        ? `reset at ${new Date(rateLimit.resetAt * 1000).toISOString()}`
+        : null,
+    ]
+      .filter(Boolean)
+      .join(", ");
+    const detailSuffix = details ? ` (${details})` : "";
+    return `Stopped: GitHub rate limit hit — ${rateLimit.message}${detailSuffix}`;
+  }
+  return null;
+}
+
+export function formatMutateResult(result: ResolveResult): string {
+  const lines: string[] = [];
+  if (result.sessionRefusal)
+    lines.push(`Stopped: GitHub session access refused — ${result.sessionRefusal}`);
+  if (result.pendingReview) lines.push("Stopped: this login holds a pending review on this PR");
+  if (result.replyLockBusy)
+    lines.push("Stopped: another `apply review` with replies on this PR is still running");
+  pushIds(lines, "Replied to threads", result.repliedThreads);
+  pushIds(lines, "Resolved threads", result.resolvedThreads);
+  pushIds(lines, "Minimized comments", result.minimizedComments);
+  pushIds(lines, "Dismissed reviews", result.dismissedReviews);
+  if (result.strandedReplies?.length)
+    lines.push(
+      `Stranded replies (pending outside any pending review: only this login sees them, and nothing can publish them):\n${result.strandedReplies
+        .map((s) => `  - thread \`${s.threadId}\`: comment \`${s.commentId}\``)
+        .join("\n")}`,
+    );
+  const rateLimit = formatRateLimit(result);
+  if (rateLimit) lines.push(rateLimit);
+  const pendingReason = result.sessionRefusal
+    ? "session access"
+    : result.pendingReview
+      ? "a pending review"
+      : result.replyLockBusy
+        ? "another apply review call"
+        : result.rateLimit
+          ? "rate limit"
+          : "an earlier error";
+  pushIds(lines, `Not replied due to ${pendingReason}`, result.unrepliedThreads);
+  pushIds(lines, `Not resolved due to ${pendingReason}`, result.unresolvedThreads);
+  pushIds(lines, `Not minimized due to ${pendingReason}`, result.unminimizedComments);
+  pushIds(lines, `Not dismissed due to ${pendingReason}`, result.undismissedReviews);
+  const errors = result.rateLimit
+    ? result.errors.filter((e) => !e.startsWith("rate limit:"))
+    : result.errors;
+  if (errors.length) lines.push(`Errors:\n  ${errors.join("\n  ")}`);
+  if (result.instructions?.length)
+    lines.push(
+      `## Instructions\n\n${result.instructions.map((instruction, index) => `${index + 1}. ${instruction}`).join("\n")}`,
+    );
+  return lines.join("\n");
+}

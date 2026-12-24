@@ -139,7 +139,8 @@ describe("Runner", () => {
     const report = await r.run([job("lint"), job("typecheck")]);
 
     expect(report.jobs[0]?.status).toBe("passed");
-    expect(report.jobs[0]?.attempts).toBe(2);
+    expect(report.jobs[0]?.attempts).toBe(3);
+    expect(exec.calls.get("lint")).toBe(3);
     expect(report.jobs[1]?.status).toBe("passed");
     expect(report.jobs[1]?.attempts).toBe(3);
     expect(drv.calls).toHaveLength(2);
@@ -171,7 +172,8 @@ describe("Runner", () => {
     const report = await r.run([job("lint"), job("typecheck")]);
 
     expect(report.jobs[0]?.status).toBe("passed");
-    expect(report.jobs[0]?.attempts).toBe(1);
+    expect(report.jobs[0]?.attempts).toBe(2);
+    expect(exec.calls.get("lint")).toBe(2);
     expect(report.jobs[1]?.status).toBe("passed");
     expect(report.jobs[1]?.attempts).toBe(2);
     expect(drv.calls).toHaveLength(1);

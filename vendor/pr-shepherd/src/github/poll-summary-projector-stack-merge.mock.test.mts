@@ -1,0 +1,68 @@
+import { expect, it, vi } from "vitest";
+
+vi.mock("../state/seen-comments.mts", () => ({
+  loadSeenMap: vi.fn().mockResolvedValue(new Map()),
+}));
+
+import { summarizePollSummaryPr } from "./poll-summary-projector.mts";
+import type { RawSummaryPr } from "./poll-summary-raw.mts";
+
+const raw = {
+  number: 42,
+  title: "Widgets",
+  url: "https://github.com/acme/widgets/pull/42",
+  state: "OPEN",
+  isDraft: false,
+  viewerCanUpdate: true,
+  headRefName: "widgets",
+  headRefOid: "a".repeat(40),
+  baseRefName: "main",
+  baseRefOid: "b".repeat(40),
+  mergeable: "MERGEABLE",
+  mergeStateStatus: "CLEAN",
+  reviewDecision: null,
+  isInMergeQueue: false,
+  mergeQueueEntry: null,
+  stack: { number: 7, size: 2, baseRefName: "main" },
+  stackEntry: { position: 1 },
+  comments: { totalCount: 0, pageInfo: { hasPreviousPage: false }, nodes: [] },
+  reviews: { totalCount: 0, pageInfo: { hasPreviousPage: false }, nodes: [] },
+  reviewThreads: { totalCount: 0, pageInfo: { hasPreviousPage: false }, nodes: [] },
+  commits: { nodes: [] },
+} as RawSummaryPr;
+
+it("keeps the authoritative one-PR command for a stack member in an explicit merge set", async () => {
+  const item = await summarizePollSummaryPr(
+    raw,
+    { owner: "acme", name: "widgets" },
+    {
+      merge: true,
+      readyDelaySeconds: 0,
+    },
+  );
+  expect(item.action).toBe("triage");
+  expect(item.reasons).toContain("authoritative-poll-required");
+  expect(item.pollCommand).toContain("--until-terminal --merge");
+});
+
+it("states the trunk's queue requirement on a GraphQL native-stack row", async () => {
+  const baseRef = {
+    branchProtectionRule: null,
+    rules: { nodes: [], pageInfo: { hasNextPage: false } },
+  };
+  const repo = { owner: "acme", name: "widgets" };
+  const open = await summarizePollSummaryPr({ ...raw, baseRef } as RawSummaryPr, repo, {});
+  expect(open.requiresMergeQueue).toBe(false);
+  const queued = await summarizePollSummaryPr(
+    { ...raw, baseRef, isMergeQueueEnabled: true } as RawSummaryPr,
+    repo,
+    {},
+  );
+  expect(queued.requiresMergeQueue).toBe(true);
+  const standalone = await summarizePollSummaryPr(
+    { ...raw, baseRef, stack: null } as RawSummaryPr,
+    repo,
+    {},
+  );
+  expect(standalone.requiresMergeQueue).toBeUndefined();
+});

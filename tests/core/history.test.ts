@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ROTATE_LINE_THRESHOLD, readHistory, recordRun } from "../../src/core/history.js";
 import { type GitSnapshot, type JobResult, RunReport } from "../../src/core/models.js";
+import * as state from "../../src/core/state.js";
 
 const SNAP: GitSnapshot = { clean: true, branch: "main", hasRemote: true, ahead: 0 };
 
@@ -15,7 +16,7 @@ function mkResult(
   attempts = 1,
   errorLog = "",
 ): JobResult {
-  return { name, status, attempts, driver: null, errorLog, skipReason: null };
+  return { name, status, attempts, driver: null, errorLog, skipReason: null, filesModified: false };
 }
 
 function mkReport(...results: JobResult[]) {
@@ -67,7 +68,7 @@ describe("history.recordRun", () => {
       commitSha: null,
     });
     // Now a fix happens
-    recordRun(mkReport(mkResult("lint", "passed", 2)), {
+    recordRun(mkReport({ ...mkResult("lint", "passed", 2), filesModified: true }), {
       repoRoot: tmp,
       agent: "claude",
       snap: SNAP,
@@ -131,16 +132,23 @@ describe("history.recordRun", () => {
     expect(view.ongoing).toHaveLength(0);
   });
 
-  it("classifies passed-with-attempts>1 as fixed", () => {
-    recordRun(mkReport(mkResult("typecheck", "passed", 2)), {
-      repoRoot: tmp,
-      agent: "claude",
-      snap: SNAP,
-      commitSha: "deadbeef",
-    });
+  it("distinguishes a fixed job from one rechecked after a fix", () => {
+    recordRun(
+      mkReport(
+        { ...mkResult("typecheck", "passed", 2), filesModified: true },
+        mkResult("unrelated", "passed", 2),
+      ),
+      {
+        repoRoot: tmp,
+        agent: "claude",
+        snap: SNAP,
+        commitSha: "deadbeef",
+      },
+    );
     const view = readHistory(tmp);
     expect(view.ongoing[0]?.status).toBe("fixed");
     expect(view.ongoing[0]?.commitSha).toBe("deadbeef");
+    expect(view.ongoing[1]).toMatchObject({ status: "passed", commitSha: null });
   });
 
   it("filters by job name on read", () => {
@@ -150,7 +158,7 @@ describe("history.recordRun", () => {
       snap: SNAP,
       commitSha: null,
     });
-    recordRun(mkReport(mkResult("lint", "passed", 2)), {
+    recordRun(mkReport({ ...mkResult("lint", "passed", 2), filesModified: true }), {
       repoRoot: tmp,
       agent: "claude",
       snap: SNAP,
@@ -189,21 +197,125 @@ describe("history.recordRun", () => {
     expect(existsSync(join(dir, "history.1.jsonl"))).toBe(true);
   });
 
-  it("survives a corrupt head file by starting fresh", () => {
-    const dir = join(tmp, ".pulse");
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "history-head.json"), "not valid json {{{");
-
-    recordRun(mkReport(mkResult("lint", "passed")), {
+  const record = (name = "lint") =>
+    recordRun(mkReport(mkResult(name, "passed")), {
       repoRoot: tmp,
       agent: "claude",
       snap: SNAP,
       commitSha: null,
     });
 
-    const view = readHistory(tmp);
-    expect(view.ongoing).toHaveLength(1);
-    expect(view.ongoing[0]?.status).toBe("passed");
+  it.each(["history-head.json", "history.jsonl", "history.1.jsonl"])(
+    "preserves and reports corrupt %s",
+    (file) => {
+      const dir = join(tmp, ".pulse");
+      mkdirSync(dir);
+      const target = join(dir, file);
+      writeFileSync(target, "not valid json {{{");
+      expect(() => record()).toThrow(/history/i);
+      expect(() => readHistory(tmp)).toThrow(/history/i);
+      expect(readFileSync(target, "utf8")).toBe("not valid json {{{");
+    },
+  );
+
+  it("rejects symlinked state directories", () => {
+    symlinkSync(tmp, join(tmp, ".pulse"));
+    expect(() => record()).toThrow();
+    expect(existsSync(join(tmp, "history-head.json"))).toBe(false);
+  });
+
+  it("preserves the destination of a head symlink", () => {
+    const dir = join(tmp, ".pulse");
+    mkdirSync(dir);
+    const target = join(tmp, "other");
+    writeFileSync(target, "unrelated");
+    symlinkSync(target, join(dir, "history-head.json"));
+    expect(() => record()).toThrow();
+    expect(readFileSync(target, "utf8")).toBe("unrelated");
+  });
+
+  it("rejects overlapping writers and releases the lock on error", () => {
+    expect(() =>
+      recordRun(mkReport(mkResult("lint", "passed")), {
+        agent: "claude",
+        repoRoot: tmp,
+        snap: SNAP,
+        commitSha: null,
+        now: () => {
+          record("overlap");
+          return new Date();
+        },
+      }),
+    ).toThrow(/lock|already running/i);
+    record();
+    expect(readHistory(tmp).ongoing.map((item) => item.job)).toEqual(["lint"]);
+  });
+
+  it("preserves job names that collide with Object keys", () => {
+    record("__proto__");
+    record("constructor");
+    expect(
+      readHistory(tmp)
+        .ongoing.map((item) => item.job)
+        .sort(),
+    ).toEqual(["__proto__", "constructor"]);
+  });
+
+  it("replays a partial write without appending the same streak twice", () => {
+    record();
+    const replace = state.replaceState;
+    const spy = vi.spyOn(state, "replaceState").mockImplementation((path, content) => {
+      if (path.endsWith("history-head.json")) throw new Error("simulated disk full");
+      replace(path, content);
+    });
+    try {
+      expect(() =>
+        recordRun(mkReport(mkResult("lint", "failed")), {
+          repoRoot: tmp,
+          agent: "claude",
+          snap: SNAP,
+          commitSha: null,
+        }),
+      ).toThrow("simulated disk full");
+      expect(() => readHistory(tmp)).toThrow(/Incomplete history/);
+    } finally {
+      spy.mockRestore();
+    }
+    record("other");
+    const view = readHistory(tmp, { job: "lint" });
+    expect(view.finalized.map((item) => item.status)).toEqual(["passed"]);
+    expect(view.ongoing.map((item) => item.status)).toEqual(["escalated"]);
+    expect(existsSync(join(tmp, ".pulse", "history-pending.json"))).toBe(false);
+  });
+
+  it("never truncates an existing backup when rotation fails", () => {
+    record();
+    const backup = join(tmp, ".pulse", "history.1.jsonl");
+    const log = join(tmp, ".pulse", "history.jsonl");
+    const line = `${JSON.stringify(readHistory(tmp).ongoing[0])}\n`;
+    writeFileSync(backup, line);
+    writeFileSync(log, line.repeat(ROTATE_LINE_THRESHOLD));
+    const replace = state.replaceState;
+    const spy = vi.spyOn(state, "replaceState").mockImplementation((path, content) => {
+      if (path === backup) throw new Error("rotation denied");
+      replace(path, content);
+    });
+    try {
+      expect(() =>
+        recordRun(mkReport(mkResult("lint", "failed")), {
+          repoRoot: tmp,
+          agent: "claude",
+          snap: SNAP,
+          commitSha: null,
+        }),
+      ).toThrow("rotation denied");
+      expect(readFileSync(backup, "utf8")).toBe(line);
+      expect(readFileSync(log, "utf8")).toBe(line.repeat(ROTATE_LINE_THRESHOLD));
+    } finally {
+      spy.mockRestore();
+    }
+    record("other");
+    expect(readHistory(tmp).finalized).toHaveLength(ROTATE_LINE_THRESHOLD + 1);
   });
 
   it("writes head as pretty JSON with schema version", () => {

@@ -110,7 +110,7 @@ export class RunReport {
 
   get overallStatus(): "passed" | "failed" {
     const nonSkipped = this.jobs.filter((j) => j.status !== "skipped");
-    if (nonSkipped.length === 0) return "passed";
+    if (nonSkipped.length === 0) return "failed";
     return nonSkipped.every((j) => j.status === "passed") ? "passed" : "failed";
   }
 

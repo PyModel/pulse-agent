@@ -1,0 +1,21 @@
+{
+  "batchData": {},
+  "startupFailureChecks": [
+    {
+      "name": "CI (startup failure)",
+      "status": "COMPLETED",
+      "conclusion": "STARTUP_FAILURE",
+      "source": "startup_failure",
+      "event": "pull_request",
+      "detailsUrl": "https://github.com/owner/repo/actions/runs/999",
+      "runId": "999",
+      "workflowPath": ".github/workflows/ci.yml"
+    }
+  ],
+  "readyDelayState": {
+    "isReady": false,
+    "shouldCancel": false,
+    "remainingSeconds": 600
+  },
+  "expectedExitCode": 12
+}

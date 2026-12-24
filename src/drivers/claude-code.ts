@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { spawn } from "node:child_process";
 import type { FixContext, FixOutcome } from "../core/models.js";
-import { which } from "../util.js";
+import { redact } from "../util.js";
+import { invokeFixer } from "./process.js";
+
 import { buildPrompt } from "./prompt.js";
 import type { AgentDriver } from "./types.js";
 
@@ -18,119 +19,56 @@ export class ClaudeCodeDriver implements AgentDriver {
   }
 
   async fix(context: FixContext, signal?: AbortSignal): Promise<FixOutcome> {
-    if (!which(this.binary)) {
-      return { applied: false, reason: `${this.binary} CLI not found in PATH`, driverLog: "" };
-    }
-    if (signal?.aborted) {
-      return { applied: false, reason: `${this.binary} aborted before start`, driverLog: "" };
-    }
-
-    const prompt = buildPrompt(context);
-    return new Promise((resolve) => {
-      const proc = spawn(
-        this.binary,
-        [
-          "-p",
-          prompt,
-          "--permission-mode",
-          "acceptEdits",
-          "--output-format",
-          "stream-json",
-          "--verbose",
-        ],
-        { cwd: context.repoRoot, stdio: ["ignore", "pipe", "pipe"] },
+    const activity: string[] = [];
+    let pending = "";
+    let resultText = "";
+    let completed = false;
+    const consume = (line: string) => {
+      if (!line.trim()) return;
+      const data: unknown = JSON.parse(line);
+      if (!data || typeof data !== "object") throw new Error("Invalid Claude event");
+      if ("type" in data && data.type === "result") {
+        if (
+          completed ||
+          !("subtype" in data) ||
+          data.subtype !== "success" ||
+          ("is_error" in data && data.is_error !== false)
+        )
+          throw new Error("Claude did not return a successful result");
+        completed = true;
+      }
+      resultText = handleStdoutLine(line, activity, resultText, (a) =>
+        this.onOutput?.(redact(a.join("\n"))),
       );
-
-      const activity: string[] = [];
-      let resultText = "";
-      let done = false;
-
-      const onAbort = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-        resolve({
-          applied: false,
-          reason: `${this.binary} aborted`,
-          driverLog: activity.join("\n").slice(-2000),
-        });
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-
-      const timer = setTimeout(() => {
-        if (!done) {
-          done = true;
-          signal?.removeEventListener("abort", onAbort);
-          try {
-            proc.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-          resolve({
-            applied: false,
-            reason: `${this.binary} CLI timeout after ${this.timeoutSeconds}s`,
-            driverLog: activity.join("\n").slice(-2000),
-          });
-        }
-      }, this.timeoutSeconds * 1000);
-
-      let buffer = "";
-      proc.stdout?.on("data", (chunk: Buffer) => {
-        buffer += chunk.toString("utf-8");
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) {
-          resultText = handleStdoutLine(line, activity, resultText, (a) => this.emit(a));
-        }
-      });
-
-      proc.on("close", (code) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        const log = activity.join("\n");
-
-        if (code !== 0) {
-          resolve({
-            applied: false,
-            reason: `${this.binary} exited ${code}`,
-            driverLog: log.slice(-2000),
-          });
-          return;
-        }
-
-        resolve({
-          applied: true,
-          reason: resultText.slice(0, 200) || `${this.binary} CLI completed`,
-          driverLog: log.slice(-2000),
-        });
-      });
-
-      proc.on("error", (err) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        resolve({
-          applied: false,
-          reason: `failed to spawn ${this.binary}: ${err}`,
-          driverLog: "",
-        });
-      });
+    };
+    return invokeFixer(context, {
+      binary: this.binary,
+      timeoutSeconds: this.timeoutSeconds,
+      signal,
+      args: [
+        "-p",
+        buildPrompt(context),
+        "--restricted",
+        "--strict-mcp-config",
+        "--tools",
+        "Read,Edit,Write,Glob,Grep",
+        "--permission-mode",
+        "acceptEdits",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+      ],
+      onStdout(chunk) {
+        const lines = (pending + chunk).split("\n");
+        pending = lines.pop() ?? "";
+        for (const line of lines) consume(line);
+      },
+      finish() {
+        consume(pending);
+        if (!completed) throw new Error("Missing Claude result");
+        return resultText.slice(0, 200);
+      },
     });
-  }
-
-  private emit(activity: string[]): void {
-    if (this.onOutput) {
-      this.onOutput(activity.join("\n"));
-    }
   }
 }
 
@@ -181,7 +119,7 @@ function parseToolUseBlock(b: Record<string, unknown>): ParsedEvent {
 
 function parseAssistantEvent(data: Record<string, unknown>): ParsedEvent | null {
   const msg = data.message as Record<string, unknown> | undefined;
-  const contentBlocks = (msg?.content as unknown[]) ?? [];
+  const contentBlocks = Array.isArray(msg?.content) ? msg.content : [];
   const parts: string[] = [];
 
   for (const block of contentBlocks) {
@@ -199,7 +137,7 @@ function parseAssistantEvent(data: Record<string, unknown>): ParsedEvent | null 
 
 function parseUserEvent(data: Record<string, unknown>): ParsedEvent | null {
   const msg = data.message as Record<string, unknown> | undefined;
-  const contentBlocks = (msg?.content as unknown[]) ?? [];
+  const contentBlocks = Array.isArray(msg?.content) ? msg.content : [];
   for (const block of contentBlocks) {
     if (typeof block !== "object" || block === null) continue;
     const b = block as Record<string, unknown>;
@@ -227,11 +165,13 @@ export function parseEvent(line: string): ParsedEvent | null {
     return null;
   }
 
+  if (!data || typeof data !== "object") return null;
   const eventType = data.type;
 
   if (eventType === "assistant") return parseAssistantEvent(data);
   if (eventType === "user") return parseUserEvent(data);
-  if (eventType === "result") return { kind: "result", content: (data.result as string) ?? "" };
+  if (eventType === "result" && typeof data.result === "string")
+    return { kind: "result", content: data.result };
 
   return null;
 }

@@ -62,10 +62,11 @@ describe("applyFilter", () => {
     expect(result[1]?.skipReason).toContain("infrastructure");
   });
 
-  it("runs all jobs when no filter and no classifications", () => {
+  it("runs verification jobs only when no filter and no classifications", () => {
     const jobs = [job("lint"), job("deploy")];
     const result = applyFilter(jobs, { only: null });
-    expect(result.every((j) => j.skipReason === null)).toBe(true);
+    expect(result[0]?.skipReason).toBeNull();
+    expect(result[1]?.skipReason).toContain("infrastructure");
   });
 
   it("filters by exact match allowlist", () => {
@@ -92,18 +93,18 @@ describe("applyFilter", () => {
     expect(result[1]?.skipReason).toBeNull();
   });
 
-  it("allowlist takes precedence over classifications", () => {
+  it("allowlist cannot override protected jobs", () => {
     const jobs = [job("lint"), job("deploy")];
     const result = applyFilter(jobs, { only: ["deploy"] }, { lint: "verify", deploy: "infra" });
     // When allowlist is set, classifications are ignored
     expect(result[0]?.skipReason).toContain("allowlist");
-    expect(result[1]?.skipReason).toBeNull();
+    expect(result[1]?.skipReason).toContain("protected");
   });
 
-  it("defaults to verify for unknown jobs in classification", () => {
+  it("fails closed for unknown jobs in classification", () => {
     const jobs = [job("mystery")];
     const result = applyFilter(jobs, { only: null }, { other: "infra" });
-    expect(result[0]?.skipReason).toBeNull();
+    expect(result[0]?.skipReason).toContain("missing");
   });
 
   it("skips jobs matching the exclude list", () => {
@@ -155,23 +156,28 @@ describe("parseClassification", () => {
     expect(parseClassification("null", ["lint"])).toBeNull();
   });
 
-  it("defaults missing jobs to verify", () => {
-    const raw = '{"lint": "verify"}';
-    expect(parseClassification(raw, ["lint", "test"])).toEqual({
-      lint: "verify",
-      test: "verify",
-    });
+  it("rejects missing jobs", () => {
+    expect(parseClassification('{"lint":"verify"}', ["lint", "test"])).toBeNull();
   });
-
-  it("defaults invalid classification values to verify", () => {
-    const raw = '{"lint": "bogus", "deploy": "infra"}';
-    expect(parseClassification(raw, ["lint", "deploy"])).toEqual({
-      lint: "verify",
-      deploy: "infra",
-    });
+  it("rejects invalid labels", () => {
+    expect(parseClassification('{"lint":"bogus","deploy":"infra"}', ["lint", "deploy"])).toBeNull();
   });
 
   it("returns null when even brace-sliced payload is unparseable", () => {
     expect(parseClassification("{not json}", ["lint"])).toBeNull();
   });
+});
+
+it("does not let job selection admit publication jobs", () => {
+  for (const name of [
+    "deploy",
+    "Publish:prod",
+    "docker-push",
+    "release",
+    "pages",
+    "pulse",
+    "upload",
+  ]) {
+    expect(applyFilter([job(name)], { only: [name] })[0]?.skipReason).toBeTruthy();
+  }
 });

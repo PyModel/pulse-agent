@@ -1,0 +1,41 @@
+fragment PollSummaryCheckContexts on StatusCheckRollupContextConnection {
+  totalCount
+  pageInfo {
+    hasPreviousPage
+    startCursor
+  }
+  nodes {
+    __typename
+    ... on CheckRun {
+      id
+      name
+      status
+      conclusion
+      detailsUrl
+      startedAt
+      completedAt
+      checkSuite {
+        status
+        createdAt
+        updatedAt
+        workflowRun {
+          databaseId
+          event
+          createdAt
+          updatedAt
+          workflow {
+            databaseId
+            name
+          }
+        }
+      }
+    }
+    ... on StatusContext {
+      context
+      state
+      createdAt
+      targetUrl
+      description
+    }
+  }
+}

@@ -5,18 +5,24 @@ import { resolve } from "node:path";
 import { detectPlatform } from "../core/ci-detect.js";
 import { CIParseError, parseCIConfig } from "../core/ci-parser.js";
 import { ConfigError, type PulseConfig, loadConfig } from "../core/config.js";
-import { applyFilter, classifyWithLLM, loadCache, saveCache } from "../core/filter.js";
-import { commit, push, snapshot } from "../core/git.js";
-import { ensurePulseIgnored } from "../core/gitignore.js";
+import {
+  applyFilter,
+  classifyWithLLM,
+  loadCache,
+  requireSelection,
+  saveCache,
+} from "../core/filter.js";
+import { type RunSnapshot, commit, currentBranch, push, snapshot } from "../core/git.js";
+import { type VerifiedFiles, captureFiles, pulseStateIgnored } from "../core/git.js";
 import { recordRun } from "../core/history.js";
-import type { CIJob, CommitPushReason, GitSnapshot } from "../core/models.js";
-import { type RunReport, isCommittable, isPushable } from "../core/models.js";
+import type { CIJob, CommitPushReason } from "../core/models.js";
+import { type RunReport, isCommittable } from "../core/models.js";
 import { Runner, type RunnerConfig } from "../core/runner.js";
 import {
   AbortedError,
   LockAcquireError,
   PulseLock,
-  type WatchConfig,
+  fileSnapshot,
   waitForChangeThenIdle,
 } from "../core/watcher.js";
 import { ClaudeCodeDriver } from "../drivers/claude-code.js";
@@ -32,7 +38,10 @@ interface RunOptions {
   failFast: boolean;
   jobs?: string;
   push?: boolean;
+  commit?: boolean;
+  fixPaths?: string[];
   watch: boolean;
+  watchFix?: boolean;
   debounce: number;
 }
 
@@ -45,6 +54,8 @@ interface ResolvedOptions {
   failFast: boolean;
   jobs?: string;
   push: boolean;
+  commit: boolean;
+  fixPaths: string[];
   watch: boolean;
   debounce: number;
   excludeJobs: string[] | null;
@@ -56,20 +67,20 @@ function resolveOptions(opts: RunOptions, cfg: PulseConfig | null): ResolvedOpti
   return {
     agent: opts.agent,
     repo: opts.repo,
-    maxAttempts: opts.maxAttempts ?? cfg?.max_attempts ?? 3,
+    maxAttempts: opts.watch && !opts.watchFix ? 1 : (opts.maxAttempts ?? cfg?.max_attempts ?? 3),
     output: opts.output,
     dryRun: opts.dryRun,
     failFast: opts.failFast,
     jobs: include,
-    push: opts.push ?? cfg?.push ?? true,
+    push: opts.push === true,
+    commit: opts.commit === true || opts.push === true,
+    fixPaths: opts.fixPaths ?? [],
     watch: opts.watch,
     debounce: opts.debounce,
     excludeJobs: cfg?.jobs?.exclude ?? null,
     classification: cfg?.classification ?? "llm",
   };
 }
-
-const VALID_AGENTS = ["claude", "codex"];
 
 function buildDriver(agent: string): AgentDriver | null {
   if (agent === "claude") return new ClaudeCodeDriver();
@@ -83,25 +94,59 @@ interface CommitPushResult {
   reason: CommitPushReason;
 }
 
+function verifyFixes(repoRoot: string, opts: ResolvedOptions, driver: AgentDriver) {
+  let verified: VerifiedFiles | undefined;
+  const wrapped: AgentDriver = {
+    name: driver.name,
+    get onOutput() {
+      return driver.onOutput;
+    },
+    set onOutput(callback) {
+      driver.onOutput = callback;
+    },
+    async fix(context, signal) {
+      const outcome = await driver.fix(context, signal);
+      if (opts.commit && outcome.applied && !signal?.aborted)
+        verified = captureFiles(repoRoot, opts.fixPaths);
+      return outcome;
+    },
+  };
+  return {
+    driver: wrapped,
+    get verified() {
+      return verified;
+    },
+  };
+}
+
 function autoCommitPush(
   repoRoot: string,
-  snap: GitSnapshot,
+  snap: RunSnapshot | null,
   report: RunReport,
-  noPush: boolean,
+  opts: ResolvedOptions,
+  verified: VerifiedFiles | undefined,
 ): CommitPushResult {
-  if (!isCommittable(snap)) return { sha: null, pushed: false, reason: "dirty_pre_run" };
   if (report.overallStatus !== "passed") return { sha: null, pushed: false, reason: "run_failed" };
+  if (!opts.commit || opts.maxAttempts === 1) return { sha: null, pushed: false, reason: "ok" };
   if (report.fixedJobs.length === 0) return { sha: null, pushed: false, reason: "no_fixed_jobs" };
 
-  const cr = commit(repoRoot, report.fixedJobs);
-  if (!cr.ok) return { sha: null, pushed: false, reason: cr.reason as CommitPushReason };
+  if (!snap || !isCommittable(snap)) return { sha: null, pushed: false, reason: "dirty_pre_run" };
+  if (!verified) throw new Error("Missing pre-verification file evidence");
+  const cr = commit(repoRoot, report.fixedJobs, opts.fixPaths, snap, verified);
+  if (!cr.ok) {
+    console.error(cr.message);
+    return { sha: cr.sha || null, pushed: false, reason: cr.reason };
+  }
 
-  if (noPush || !isPushable(snap)) {
+  if (!opts.push) {
     return { sha: cr.sha, pushed: false, reason: "ok" };
   }
 
-  const pr = push(repoRoot);
-  if (!pr.ok) return { sha: cr.sha, pushed: false, reason: "push_failed" };
+  const pr = push(repoRoot, { before: snap, sha: cr.sha });
+  if (!pr.ok) {
+    console.error(pr.error);
+    return { sha: cr.sha, pushed: false, reason: "push_failed" };
+  }
   return { sha: cr.sha, pushed: true, reason: "ok" };
 }
 
@@ -122,117 +167,91 @@ async function classifyJobs(
   allJobs: CIJob[],
   opts: ResolvedOptions,
   repoRoot: string,
+  signal: AbortSignal,
 ): Promise<Record<string, string> | null> {
   const jobNames = allJobs.map((j) => j.name);
   let classifications = loadCache(repoRoot, jobNames);
   if (!classifications) {
-    console.log(`PULSE: classifying jobs with ${opts.agent}...`);
-    classifications = await classifyWithLLM(jobNames, opts.agent, repoRoot);
-    if (classifications) {
-      saveCache(repoRoot, jobNames, classifications);
-    }
+    console.error(`PULSE: classifying jobs with ${opts.agent}...`);
+    classifications = await classifyWithLLM(jobNames, opts.agent, repoRoot, signal);
+    if (!classifications)
+      throw new Error("Job classification unavailable. Specify trusted local jobs with --jobs.");
+    saveCache(repoRoot, jobNames, classifications);
   }
   return classifications;
+}
+
+function deliveryCode(report: RunReport, result: CommitPushResult): number {
+  if (["dirty_pre_run", "nothing_staged", "commit_failed", "push_failed"].includes(result.reason)) {
+    console.error("Pulse delivery failed:", result.reason);
+    return 1;
+  }
+  return report.exitCode();
+}
+
+function filterConfig(opts: ResolvedOptions) {
+  return {
+    only:
+      opts.jobs !== undefined
+        ? opts.jobs
+            .split(",")
+            .map((job) => job.trim())
+            .filter(Boolean)
+        : null,
+    exclude: opts.excludeJobs,
+  };
+}
+
+async function selectJobs(
+  allJobs: CIJob[],
+  opts: ResolvedOptions,
+  repoRoot: string,
+  signal: AbortSignal,
+) {
+  const filterCfg = filterConfig(opts);
+  const classifications =
+    !filterCfg.only && opts.classification === "llm"
+      ? await classifyJobs(allJobs, opts, repoRoot, signal)
+      : null;
+  const jobs = applyFilter(allJobs, filterCfg, classifications);
+  if (!opts.dryRun) requireSelection(jobs, filterCfg.only);
+  return jobs;
 }
 
 async function runHeadless(
   opts: ResolvedOptions,
   repoRoot: string,
   driver: AgentDriver,
-  uncommitted: boolean,
+  allJobs: CIJob[],
+  signal: AbortSignal,
+  lock: PulseLock | null,
 ): Promise<number> {
-  const jobsOrCode = await parseJobs(repoRoot);
-  if (jobsOrCode === 2) return 2;
-  const allJobs = jobsOrCode;
-
-  if (allJobs.length === 0) {
-    if (uncommitted) printUncommittedNotice();
-    const msg =
-      "No CI configuration found (.gitlab-ci.yml, .github/workflows/, or bitbucket-pipelines.yml)";
-    if (opts.output === "json") {
-      console.log(JSON.stringify({ agent: opts.agent, jobs: [], reason: msg }));
-    } else {
-      console.log(msg);
-    }
-    return 0;
-  }
-
-  const filterCfg = {
-    only: opts.jobs
-      ? opts.jobs
-          .split(",")
-          .map((j) => j.trim())
-          .filter(Boolean)
-      : null,
-    exclude: opts.excludeJobs,
-  };
-
-  if (opts.watch) {
-    return runWatchMode(repoRoot, driver, allJobs, filterCfg, opts, uncommitted);
-  }
-
-  // dry-run / json paths: classify inline (non-TUI), warn on stderr
-  if (uncommitted) printUncommittedNotice();
-  let classifications: Record<string, string> | null = null;
-  if (!filterCfg.only && opts.classification === "llm") {
-    classifications = await classifyJobs(allJobs, opts, repoRoot);
-  }
-  const jobs = applyFilter(allJobs, filterCfg, classifications);
-
+  const jobs = await selectJobs(allJobs, opts, repoRoot, signal);
+  if (signal.aborted) return 130;
   if (opts.dryRun) {
     printDryRun(jobs);
     return 0;
   }
-
-  const config: Partial<RunnerConfig> = {
+  const snap = opts.commit ? snapshot(repoRoot) : null;
+  const historySnap = snap ?? { branch: currentBranch(repoRoot) };
+  const evidence = verifyFixes(repoRoot, opts, driver);
+  const runner = new Runner(repoRoot, evidence.driver, {
     maxAttempts: opts.maxAttempts,
     failFast: opts.failFast,
-  };
-
-  if (opts.output === "json") {
-    const snap = snapshot(repoRoot);
-    const runner = new Runner(repoRoot, driver, config);
-    const report = await runner.run(jobs);
-    console.log(JSON.stringify(report.toDict(), null, 2));
-    const { sha } = autoCommitPush(repoRoot, snap, report, !opts.push);
-    recordRun(report, { repoRoot, agent: opts.agent, snap, commitSha: sha });
-    return report.exitCode();
-  }
-
-  return 0;
+  });
+  const report = await runner.run(jobs, false, signal);
+  if (signal.aborted) return 130;
+  lock?.assertHeld();
+  const result = autoCommitPush(repoRoot, snap, report, opts, evidence.verified);
+  recordRun(report, { repoRoot, agent: opts.agent, snap: historySnap, commitSha: result.sha });
+  console.log(JSON.stringify({ ...report.toDict(), delivery: result }, null, 2));
+  return deliveryCode(report, result);
 }
 
 function printUncommittedNotice(): void {
   console.error(
     "pulse: uncommitted changes present in working tree; auto-commit will be skipped for this run",
   );
-}
-
-interface UINotice {
-  setNotice(msg: string): void;
-  setLoading(msg: string, step?: number): void;
-}
-
-function setUncommittedUiNotice(ui: UINotice, uncommitted: boolean): void {
-  if (uncommitted) ui.setNotice("Uncommitted changes; auto-commit will be skipped this run.");
-}
-
-async function classifyOnUI(
-  ui: UINotice,
-  allJobs: CIJob[],
-  filterCfg: { only: string[] | null; exclude: string[] | null },
-  opts: ResolvedOptions,
-  repoRoot: string,
-): Promise<Record<string, string> | null> {
-  if (filterCfg.only || opts.classification !== "llm") return null;
-  const jobNames = allJobs.map((j) => j.name);
-  ui.setLoading("Loading job cache...", 2);
-  let classifications = loadCache(repoRoot, jobNames);
-  if (classifications) return classifications;
-  ui.setLoading(`Classifying ${jobNames.length} jobs with ${opts.agent}...`, 2);
-  classifications = await classifyWithLLM(jobNames, opts.agent, repoRoot);
-  if (classifications) saveCache(repoRoot, jobNames, classifications);
-  return classifications;
 }
 
 function printDryRun(jobs: CIJob[]): void {
@@ -260,89 +279,96 @@ function loadConfigSafe(repoRoot: string): PulseConfig | null | 2 {
   }
 }
 
-async function parseJobsSafe(repoRoot: string): Promise<CIJob[] | 2> {
-  return parseJobs(repoRoot);
+type RunUI = import("../core/ui/run-ui.js").PulseUI;
+
+async function waitForRerun(
+  ui: RunUI,
+  opts: ResolvedOptions,
+  repoRoot: string,
+  signal: AbortSignal,
+  baseline?: ReturnType<typeof fileSnapshot>,
+) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted) abort();
+  try {
+    const key = ui.waitForRerun(controller.signal);
+    if (!opts.watch) return await key;
+    const fs = waitForChangeThenIdle(
+      repoRoot,
+      { debounceSeconds: opts.debounce },
+      controller.signal,
+      baseline,
+    )
+      .then(() => "rerun" as const)
+      .catch((err) => {
+        if (err instanceof AbortedError && controller.signal.aborted) return "aborted" as const;
+        throw err;
+      });
+    return await Promise.race([key, fs]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+    controller.abort();
+  }
 }
 
+async function runUiJobs(
+  ui: RunUI,
+  opts: ResolvedOptions,
+  repoRoot: string,
+  driver: AgentDriver,
+  jobs: CIJob[],
+  signal: AbortSignal,
+  lock: PulseLock | null,
+): Promise<number> {
+  const snap = opts.commit ? snapshot(repoRoot) : null;
+  const historySnap = snap ?? { branch: currentBranch(repoRoot) };
+  ui.initJobs(jobs);
+  const runController = new AbortController();
+  const abort = () => runController.abort();
+  signal.addEventListener("abort", abort, { once: true });
+  ui.setOnAbort(abort);
+  try {
+    const config: Partial<RunnerConfig> = {
+      maxAttempts: opts.maxAttempts,
+      failFast: opts.failFast,
+    };
+    const evidence = verifyFixes(repoRoot, opts, driver);
+    const runner = new Runner(repoRoot, evidence.driver, config, undefined, ui.callback);
+    const report = await runner.run(jobs, false, runController.signal);
+    if (signal.aborted) return 130;
+    lock?.assertHeld();
+    const result = runController.signal.aborted
+      ? { sha: null, pushed: false, reason: "run_failed" as const }
+      : autoCommitPush(repoRoot, snap, report, opts, evidence.verified);
+    recordRun(report, { repoRoot, agent: opts.agent, snap: historySnap, commitSha: result.sha });
+    ui.markDone(report, result.sha, result.pushed, result.reason);
+    return runController.signal.aborted ? 130 : deliveryCode(report, result);
+  } finally {
+    signal.removeEventListener("abort", abort);
+    ui.setOnAbort(null);
+  }
+}
 async function runTuiMode(
   opts: ResolvedOptions,
   repoRoot: string,
   driver: AgentDriver,
   allJobs: CIJob[],
   uncommitted: boolean,
+  controller: AbortController,
+  lock: PulseLock | null,
 ): Promise<number> {
-  // ── TUI mode: jobs found, launch UI ──────────────────────
-  // Lazy import: @opentui/core uses bun:ffi, only load when TUI is needed
   const { PulseUI } = await import("../core/ui/run-ui.js");
-  const ui = new PulseUI(opts.agent, repoRoot);
-  await ui.start();
-  setUncommittedUiNotice(ui, uncommitted);
-
-  const filterCfg = {
-    only: opts.jobs
-      ? opts.jobs
-          .split(",")
-          .map((j) => j.trim())
-          .filter(Boolean)
-      : null,
-    exclude: opts.excludeJobs,
-  };
-
-  const classifications = await classifyOnUI(ui, allJobs, filterCfg, opts, repoRoot);
-  let jobs = applyFilter(allJobs, filterCfg, classifications);
-
-  // Ensure welcome screen is visible for at least 2 seconds total
-  const elapsed = Date.now() - ui.startedAt;
-  const remaining = Math.max(0, 2000 - elapsed);
-  ui.setLoading("Ready.", 3);
-  if (remaining > 0) await new Promise((r) => setTimeout(r, remaining));
-
-  const noPush = !opts.push;
-  const config: Partial<RunnerConfig> = {
-    maxAttempts: opts.maxAttempts,
-    failFast: opts.failFast,
-  };
-  const platform = detectPlatform(repoRoot);
-
-  let lastExitCode = 0;
-
-  const runOnce = async () => {
-    const currentSnap = snapshot(repoRoot);
-    ui.initJobs(jobs);
-    const runner = new Runner(repoRoot, driver, config, undefined, ui.callback);
-    const report = await runner.run(jobs);
-    const { sha, pushed, reason } = autoCommitPush(repoRoot, currentSnap, report, noPush);
-    recordRun(report, { repoRoot, agent: opts.agent, snap: currentSnap, commitSha: sha });
-    ui.markDone(report, sha, pushed, reason);
-    lastExitCode = report.exitCode();
-  };
-
+  const signal = controller.signal;
+  const ui = new PulseUI(opts.agent, repoRoot, () => controller.abort());
   try {
-    await runOnce();
-
-    // Stay open, wait for user input
-    while (true) {
-      const action = await ui.waitForRerun();
-      if (action === "quit") break;
-      // Re-parse CI config in case it changed
-      try {
-        const freshJobs = applyFilter(
-          parseCIConfig(repoRoot, platform),
-          filterCfg,
-          classifications,
-        );
-        jobs = freshJobs;
-      } catch {
-        // Keep old jobs if parse fails
-      }
-      await runOnce();
-    }
-  } catch {
-    // Ctrl+C or error
+    await ui.start();
+    ui.setNotice(uncommitted ? "Uncommitted changes. Pulse will skip automatic commit." : "");
+    return await runInteractiveLoop(opts, repoRoot, driver, allJobs, signal, ui, lock);
+  } finally {
+    ui.stop();
   }
-
-  ui.stop();
-  return lastExitCode;
 }
 
 export async function runRunCommand(rawOpts: RunOptions): Promise<number> {
@@ -350,12 +376,6 @@ export async function runRunCommand(rawOpts: RunOptions): Promise<number> {
   if (!existsSync(repoRoot)) {
     console.error(`Error: repo path not found: ${repoRoot}`);
     return 2;
-  }
-
-  try {
-    ensurePulseIgnored(repoRoot);
-  } catch {
-    // Non-fatal: a read-only repo or permission error should not block the run.
   }
 
   let uncommitted = false;
@@ -368,127 +388,145 @@ export async function runRunCommand(rawOpts: RunOptions): Promise<number> {
   if (fileConfigOrCode === 2) return 2;
   const fileConfig = fileConfigOrCode;
 
-  // agent: CLI positional takes precedence, then config, then no further default
   const agent = rawOpts.agent || fileConfig?.agent || "claude";
   const opts = resolveOptions({ ...rawOpts, agent }, fileConfig);
 
-  if (!VALID_AGENTS.includes(opts.agent)) {
-    console.error(`Unknown agent: ${opts.agent}. Valid: ${VALID_AGENTS.join(", ")}`);
-    return 2;
-  }
-
   const driver = buildDriver(opts.agent);
   if (!driver) {
-    console.error(`Unknown agent: ${opts.agent}`);
+    console.error("Unknown agent:", opts.agent);
     return 2;
   }
-
-  // For non-TUI modes (dry-run, json, watch), parse inline
-  if (opts.dryRun || opts.output === "json" || opts.watch) {
-    return runHeadless(opts, repoRoot, driver, uncommitted);
-  }
-
-  // ── Pre-TUI checks (before loading OpenTUI) ──────────────
-  const allJobsOrCode = await parseJobsSafe(repoRoot);
-  if (allJobsOrCode === 2) return 2;
-  const allJobs = allJobsOrCode;
-
-  if (allJobs.length === 0) {
-    if (uncommitted) printUncommittedNotice();
-    console.log(
-      "No CI configuration found (.gitlab-ci.yml, .github/workflows/, or bitbucket-pipelines.yml)",
+  if (!validOptions(opts)) return 2;
+  return runParsedJobs(opts, repoRoot, driver, uncommitted);
+}
+async function runParsedJobs(
+  opts: ResolvedOptions,
+  repoRoot: string,
+  driver: AgentDriver,
+  uncommitted: boolean,
+) {
+  if (!opts.dryRun && opts.commit && opts.maxAttempts > 1 && !pulseStateIgnored(repoRoot)) {
+    console.error(
+      "Automatic commits require untracked, ignored .pulse/ and .pulse.lock. Check your Git ignore rules first.",
     );
-    return 0;
+    return 2;
+  }
+  const allJobs = await parseJobs(repoRoot);
+  if (allJobs === 2) return 2;
+  if (uncommitted) printUncommittedNotice();
+  if (!allJobs.length) {
+    const reason = "No CI configuration or jobs found";
+    if (opts.output === "json")
+      console.log(JSON.stringify({ agent: opts.agent, jobs: [], reason }));
+    else console.log(reason);
+    return opts.dryRun ? 0 : 2;
   }
 
-  return runTuiMode(opts, repoRoot, driver, allJobs, uncommitted);
+  return runWithSignals(opts, repoRoot, driver, allJobs, uncommitted);
 }
 
-async function runWatchMode(
+async function runWithSignals(
+  opts: ResolvedOptions,
   repoRoot: string,
   driver: AgentDriver,
   allJobs: CIJob[],
-  filterCfg: { only: string[] | null; exclude: string[] | null },
-  opts: ResolvedOptions,
   uncommitted: boolean,
+) {
+  const controller = new AbortController();
+  let signalCode: number | undefined;
+  const interrupt = (code: number) => {
+    signalCode ??= code;
+    controller.abort();
+  };
+  const handlers = {
+    SIGINT: () => interrupt(130),
+    SIGTERM: () => interrupt(143),
+    SIGHUP: () => interrupt(129),
+  };
+  const lock = opts.dryRun
+    ? null
+    : new PulseLock(repoRoot, { registerSignals: false, onError: (err) => controller.abort(err) });
+  if (!acquireWatchLock(lock)) return 2;
+  const release = () => lock?.release();
+  process.on("exit", release);
+  for (const [name, fn] of Object.entries(handlers)) process.on(name, fn);
+  try {
+    const code =
+      opts.dryRun || opts.output === "json"
+        ? await runHeadless(opts, repoRoot, driver, allJobs, controller.signal, lock)
+        : await runTuiMode(opts, repoRoot, driver, allJobs, uncommitted, controller, lock);
+    const reason = controller.signal.reason;
+    if (reason instanceof Error && reason.name !== "AbortError") throw reason;
+    return signalCode ?? code;
+  } catch (error) {
+    if (error === controller.signal.reason && error instanceof Error && error.name === "AbortError")
+      return signalCode ?? 130;
+    throw error;
+  } finally {
+    for (const [name, fn] of Object.entries(handlers)) process.off(name, fn);
+    process.off("exit", release);
+    release();
+  }
+}
+
+function validOptions(opts: ResolvedOptions): boolean {
+  if (
+    !Number.isSafeInteger(opts.maxAttempts) ||
+    opts.maxAttempts <= 0 ||
+    !Number.isFinite(opts.debounce) ||
+    opts.debounce < 0 ||
+    !["text", "json"].includes(opts.output)
+  ) {
+    console.error("Invalid maximum attempts, debounce interval or output format");
+    return false;
+  }
+  if (!opts.dryRun && opts.commit && opts.maxAttempts > 1 && !opts.fixPaths.length) {
+    console.error("Automatic commit and push require --fix-path with exact authorized paths");
+    return false;
+  }
+  if (opts.watch && !opts.dryRun && opts.output === "json") {
+    console.error("Interactive watch requires text output");
+    return false;
+  }
+
+  return true;
+}
+
+function acquireWatchLock(lock: PulseLock | null): boolean {
+  try {
+    lock?.acquire();
+    return true;
+  } catch (error) {
+    if (!(error instanceof LockAcquireError)) throw error;
+    console.error("Pulse watch:", error.message);
+    return false;
+  }
+}
+
+async function runInteractiveLoop(
+  opts: ResolvedOptions,
+  repoRoot: string,
+  driver: AgentDriver,
+  allJobs: CIJob[],
+  signal: AbortSignal,
+  ui: RunUI,
+  lock: PulseLock | null,
 ): Promise<number> {
-  const config: Partial<RunnerConfig> = { maxAttempts: opts.maxAttempts, failFast: opts.failFast };
-  const { PulseUI } = await import("../core/ui/run-ui.js");
-  const ui = new PulseUI(opts.agent, repoRoot);
-  const watchCfg: Partial<WatchConfig> = { debounceSeconds: opts.debounce };
-
-  const lock = new PulseLock(repoRoot);
-  try {
-    lock.acquire();
-  } catch (err) {
-    if (err instanceof LockAcquireError) {
-      console.error(`Pulse watch: ${err.message}`);
-      return 2;
-    }
-    throw err;
+  let currentJobs = allJobs;
+  let lastExitCode = 130;
+  while (!signal.aborted) {
+    const baseline = opts.watch ? fileSnapshot(repoRoot) : undefined;
+    ui.setLoading("Selecting jobs...", 2);
+    const jobs = await selectJobs(currentJobs, opts, repoRoot, signal);
+    if (signal.aborted) break;
+    lock?.assertHeld();
+    ui.setLoading("Ready.", 3);
+    lastExitCode = await runUiJobs(ui, opts, repoRoot, driver, jobs, signal, lock);
+    if (signal.aborted) break;
+    if ((await waitForRerun(ui, opts, repoRoot, signal, baseline)) !== "rerun") break;
+    const freshJobs = await parseJobs(repoRoot);
+    if (freshJobs === 2 || !freshJobs.length) return 2;
+    currentJobs = freshJobs;
   }
-
-  await ui.start();
-  setUncommittedUiNotice(ui, uncommitted);
-
-  const classifications = await classifyOnUI(ui, allJobs, filterCfg, opts, repoRoot);
-  const jobs = applyFilter(allJobs, filterCfg, classifications);
-  const runnable = jobs.filter((j) => !j.skipReason);
-  if (runnable.length === 0) {
-    ui.stop();
-    lock.release();
-    console.error("Pulse watch: nothing to run -- all jobs are skipped");
-    return 0;
-  }
-  ui.setLoading("Ready.", 3);
-
-  try {
-    const runOnce = async () => {
-      const preSnap = snapshot(repoRoot);
-      ui.initJobs(jobs);
-      const runController = new AbortController();
-      ui.setOnAbort(() => runController.abort());
-      try {
-        const runner = new Runner(repoRoot, driver, config, undefined, ui.callback);
-        const report = await runner.run(jobs, false, runController.signal);
-        const { sha, pushed, reason } = autoCommitPush(repoRoot, preSnap, report, !opts.push);
-        recordRun(report, { repoRoot, agent: opts.agent, snap: preSnap, commitSha: sha });
-        ui.markDone(report, sha, pushed, reason);
-      } finally {
-        ui.setOnAbort(null);
-      }
-    };
-
-    await runOnce();
-
-    while (true) {
-      const abort = new AbortController();
-      const fsPromise = waitForChangeThenIdle(repoRoot, watchCfg, abort.signal)
-        .then(() => "fs" as const)
-        .catch((err) => {
-          if (err instanceof AbortedError) return "aborted" as const;
-          throw err;
-        });
-      const keyPromise = ui.waitForRerun(abort.signal);
-
-      let trigger: "fs" | "rerun" | "quit" | "aborted";
-      try {
-        trigger = await Promise.race([fsPromise, keyPromise]);
-      } catch {
-        abort.abort();
-        break;
-      }
-
-      abort.abort();
-      if (trigger === "quit") break;
-      await runOnce();
-    }
-  } catch {
-    // Ctrl+C
-  }
-
-  ui.stop();
-  lock.release();
-
-  return 0;
+  return lastExitCode;
 }

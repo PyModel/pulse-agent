@@ -777,13 +777,16 @@ export class PulseUI {
   private spinner: Spinner;
   private view: ViewTree | null = null;
   private keypressHandler: ((event: { name?: string; ctrl?: boolean }) => void) | null = null;
-  private sigintHandler: (() => void) | null = null;
   private renderTimer: ReturnType<typeof setInterval> | null = null;
   private agent: string;
   private repo: string;
   startedAt = 0;
 
-  constructor(agent: string, repo: string) {
+  constructor(
+    agent: string,
+    repo: string,
+    private readonly requestQuit: () => void,
+  ) {
     this.tuiState = new TuiState();
     this.spinner = new Spinner();
     this.agent = agent;
@@ -828,9 +831,8 @@ export class PulseUI {
 
     // Keyboard handler via OpenTUI's keypress API
     const quit = () => {
-      this.stop();
-      if (this.tuiState.onQuit) this.tuiState.onQuit();
-      process.exit(0);
+      this.tuiState.onQuit?.();
+      this.requestQuit();
     };
 
     this.keypressHandler = (event) => {
@@ -855,10 +857,6 @@ export class PulseUI {
       }
     };
     this.view.renderer.keyInput.on("keypress", this.keypressHandler);
-
-    // Safety net: SIGINT (e.g., when raw mode is off or signal bypasses stdin parser)
-    this.sigintHandler = quit;
-    process.on("SIGINT", this.sigintHandler);
   }
 
   stop() {
@@ -871,10 +869,7 @@ export class PulseUI {
       this.view.renderer.keyInput.off("keypress", this.keypressHandler);
       this.keypressHandler = null;
     }
-    if (this.sigintHandler) {
-      process.removeListener("SIGINT", this.sigintHandler);
-      this.sigintHandler = null;
-    }
+
     if (this.view) {
       this.view.renderer.destroy();
       this.view = null;
@@ -907,14 +902,14 @@ export class PulseUI {
         resolve("aborted");
       };
       signal?.addEventListener("abort", onAbort, { once: true });
-      this.tuiState.onRerun = () => {
+      const finish = (action: "rerun" | "quit") => {
         signal?.removeEventListener("abort", onAbort);
-        resolve("rerun");
+        this.tuiState.onRerun = null;
+        this.tuiState.onQuit = null;
+        resolve(action);
       };
-      this.tuiState.onQuit = () => {
-        signal?.removeEventListener("abort", onAbort);
-        resolve("quit");
-      };
+      this.tuiState.onRerun = () => finish("rerun");
+      this.tuiState.onQuit = () => finish("quit");
     });
   }
 

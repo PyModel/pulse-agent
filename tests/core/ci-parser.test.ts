@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CIParseError, parseCIConfig } from "../../src/core/ci-parser.js";
+import { applyFilter } from "../../src/core/filter.js";
 
 describe("parseCIConfig", () => {
   let tmp: string;
@@ -16,6 +17,30 @@ describe("parseCIConfig", () => {
 
   afterEach(() => {
     rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it.each([
+    [
+      ".gitlab-ci.yml",
+      "variables: {MODE: prod}\nunit: {script: ['if [ \"$MODE\" = prod ]; then false; fi']}",
+    ],
+    [".gitlab-ci.yml", "services: [postgres]\nunit: {script: [echo test]}"],
+    [".gitlab-ci.yml", "unit: {variables: {MODE: prod}, script: [echo test]}"],
+    [".gitlab-ci.yml", "unit: {before_script: [echo setup], script: [{step: task}]}"],
+    [".gitlab-ci.yml", "unit: {when: manual, script: [echo publish]}"],
+    [".gitlab-ci.yml", "unit: {script: [echo test, {bad: command}]}"],
+    [
+      "bitbucket-pipelines.yml",
+      "pipelines: {default: [{step: {name: unit, script: [echo check, {pipe: task}]}}]}",
+    ],
+    [
+      "bitbucket-pipelines.yml",
+      "pipelines: {default: [{stage: {deployment: prod, steps: [{step: {name: unit, script: [echo publish]}}]}}]}",
+    ],
+  ])("refuses partial or guarded commands in %s", (file, source) => {
+    writeFileSync(join(tmp, file), source);
+    const jobs = parseCIConfig(tmp);
+    expect(() => applyFilter(jobs, { only: ["unit"] })).toThrow(/unsupported/i);
   });
 
   describe("GitLab CI", () => {
@@ -207,6 +232,20 @@ test:
   });
 
   describe("GitHub Actions", () => {
+    it.each(["if: false", "working-directory: subdir", "env: { MODE: release }", "shell: pwsh"])(
+      "blocks unsupported semantics %s on selected jobs",
+      (field) => {
+        mkdirSync(join(tmp, ".github", "workflows"), { recursive: true });
+        writeFileSync(
+          join(tmp, ".github", "workflows", "ci.yml"),
+          `jobs:\n  test:\n    steps:\n      - run: echo verify\n      - run: echo publish\n        ${field}\n`,
+        );
+        const jobs = parseCIConfig(tmp);
+        expect(() => applyFilter(jobs, { only: ["test"] })).toThrow(/unsupported/i);
+        expect(applyFilter(jobs, { only: ["lint"] })[0]?.skipReason).toBeTruthy();
+      },
+    );
+
     it("extracts run commands from steps", () => {
       mkdirSync(join(tmp, ".github", "workflows"), { recursive: true });
       writeFileSync(

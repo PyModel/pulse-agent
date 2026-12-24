@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "./src",
+    "outDir": "./bin",
+    "declaration": true,
+    "sourceMap": false
+  },
+  "exclude": [
+    "node_modules",
+    "bin",
+    "src/**/*.test.mts",
+    "src/**/*.mock.test.mts",
+    "test-helpers",
+    "fixtures"
+  ]
+}

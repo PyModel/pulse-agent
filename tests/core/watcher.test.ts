@@ -9,9 +9,9 @@ import {
   LockAcquireError,
   type LockfileV1,
   type PidChecker,
-  type Signaler,
   PulseLock,
   type PulseLockOptions,
+  type Signaler,
   decide,
   fileSnapshot,
   parseLockfile,
@@ -213,7 +213,7 @@ describe("parseLockfile", () => {
 describe("decide", () => {
   const now = () => 1_000_000;
 
-  it("reclaims on malformed", () => {
+  it("blocks on malformed owner", () => {
     expect(
       decide(
         { kind: "malformed" },
@@ -225,10 +225,10 @@ describe("decide", () => {
           legacyStaleAgeMs: 600_000,
         },
       ),
-    ).toBe("reclaim");
+    ).toBe("block");
   });
 
-  it("reclaims on empty", () => {
+  it("blocks on empty owner", () => {
     expect(
       decide(
         { kind: "empty" },
@@ -240,7 +240,7 @@ describe("decide", () => {
           legacyStaleAgeMs: 600_000,
         },
       ),
-    ).toBe("reclaim");
+    ).toBe("block");
   });
 
   it("legacy: reclaims when pid dead", () => {
@@ -258,7 +258,7 @@ describe("decide", () => {
     ).toBe("reclaim");
   });
 
-  it("legacy: reclaims when cmdline not pulse", () => {
+  it("legacy: blocks live pid despite unrelated cmdline", () => {
     expect(
       decide(
         { kind: "legacy", pid: 42, mtime: now() - 1000 },
@@ -270,10 +270,10 @@ describe("decide", () => {
           legacyStaleAgeMs: 600_000,
         },
       ),
-    ).toBe("reclaim");
+    ).toBe("block");
   });
 
-  it("legacy: reclaims when mtime > legacyStaleAgeMs", () => {
+  it("legacy: blocks live pid despite old mtime", () => {
     expect(
       decide(
         { kind: "legacy", pid: 42, mtime: now() - 700_000 },
@@ -285,7 +285,7 @@ describe("decide", () => {
           legacyStaleAgeMs: 600_000,
         },
       ),
-    ).toBe("reclaim");
+    ).toBe("block");
   });
 
   it("legacy: blocks when fresh, alive, pulse-like", () => {
@@ -327,7 +327,7 @@ describe("decide", () => {
     ).toBe("reclaim");
   });
 
-  it("v1: reclaims when cmdline mismatches and not pulse", () => {
+  it("v1: blocks live pid despite mismatched cmdline", () => {
     expect(
       decide(
         {
@@ -348,10 +348,10 @@ describe("decide", () => {
           legacyStaleAgeMs: 600_000,
         },
       ),
-    ).toBe("reclaim");
+    ).toBe("block");
   });
 
-  it("v1: terminates when heartbeat stale", () => {
+  it("v1: blocks live pid despite stale heartbeat", () => {
     expect(
       decide(
         {
@@ -372,7 +372,7 @@ describe("decide", () => {
           legacyStaleAgeMs: 600_000,
         },
       ),
-    ).toBe("terminate");
+    ).toBe("block");
   });
 
   it("v1: blocks when fresh heartbeat", () => {
@@ -473,7 +473,7 @@ describe("PulseLock acquire/release", () => {
     lock.release();
   });
 
-  it("acquire reclaims lockfile with recycled pid", () => {
+  it("acquire preserves lockfile with potentially recycled pid", () => {
     writeV1(lockPath, {
       version: 1,
       pid: 42,
@@ -486,13 +486,13 @@ describe("PulseLock acquire/release", () => {
       pidAlive: () => true,
       probeCmdline: () => NON_PULSE_CMDLINE,
     });
-    expect(() => lock.acquire()).not.toThrow();
-    const body = JSON.parse(readFileSync(lockPath, "utf-8"));
-    expect(body.pid).toBe(process.pid);
+    const before = readFileSync(lockPath, "utf8");
+    expect(() => lock.acquire()).toThrow(LockAcquireError);
     lock.release();
+    expect(readFileSync(lockPath, "utf8")).toBe(before);
   });
 
-  it("acquire terminates hung Pulse via SIGTERM", () => {
+  it("acquire never signals a stale live PID with SIGTERM", () => {
     writeV1(lockPath, {
       version: 1,
       pid: 42,
@@ -511,13 +511,14 @@ describe("PulseLock acquire/release", () => {
         if (sig === "SIGTERM") alive = false;
       },
     });
-    expect(() => lock.acquire()).not.toThrow();
-    expect(sigCalls[0]).toEqual([42, "SIGTERM"]);
-    expect(sigCalls.find((c) => c[1] === "SIGKILL")).toBeUndefined();
+    const before = readFileSync(lockPath, "utf8");
+    expect(() => lock.acquire()).toThrow(LockAcquireError);
     lock.release();
+    expect(readFileSync(lockPath, "utf8")).toBe(before);
+    expect(sigCalls).toEqual([]);
   });
 
-  it("acquire escalates to SIGKILL when SIGTERM ignored", () => {
+  it("acquire never escalates to SIGKILL when heartbeat stalls", () => {
     writeV1(lockPath, {
       version: 1,
       pid: 42,
@@ -540,13 +541,14 @@ describe("PulseLock acquire/release", () => {
       },
       { termGraceMs: 50, killGraceMs: 50 },
     );
-    expect(() => lock.acquire()).not.toThrow();
-    expect(sigCalls).toContain("SIGTERM");
-    expect(sigCalls).toContain("SIGKILL");
+    const before = readFileSync(lockPath, "utf8");
+    expect(() => lock.acquire()).toThrow(LockAcquireError);
     lock.release();
+    expect(readFileSync(lockPath, "utf8")).toBe(before);
+    expect(sigCalls).toEqual([]);
   });
 
-  it("acquire throws LockAcquireError with SIGKILL message when termination fully fails", () => {
+  it("acquire names live owner without suggesting SIGKILL", () => {
     writeV1(lockPath, {
       version: 1,
       pid: 42,
@@ -571,7 +573,7 @@ describe("PulseLock acquire/release", () => {
       throw new Error("acquire should have thrown");
     } catch (err) {
       expect(err).toBeInstanceOf(LockAcquireError);
-      expect((err as Error).message).toMatch(/SIGKILL/);
+      expect((err as Error).message).not.toMatch(/SIGKILL/);
       expect((err as Error).message).toMatch(/42/);
     }
   });
@@ -615,18 +617,20 @@ describe("PulseLock acquire/release", () => {
     lock.release();
   });
 
-  it("acquire reclaims legacy lockfile with recycled pid", () => {
+  it("acquire preserves legacy lockfile with possibly recycled pid", () => {
     writeLegacy(lockPath, 42);
     const lock = mkLock(tmp, {
       now: () => 1_000_000,
       pidAlive: () => true,
       probeCmdline: () => NON_PULSE_CMDLINE,
     });
-    expect(() => lock.acquire()).not.toThrow();
+    const before = readFileSync(lockPath, "utf8");
+    expect(() => lock.acquire()).toThrow(LockAcquireError);
     lock.release();
+    expect(readFileSync(lockPath, "utf8")).toBe(before);
   });
 
-  it("acquire reclaims legacy lockfile with old mtime", async () => {
+  it("acquire preserves legacy live lockfile despite old mtime", async () => {
     writeLegacy(lockPath, 42);
     // Force mtime into the past
     const past = (Date.now() - 700_000) / 1000;
@@ -636,8 +640,10 @@ describe("PulseLock acquire/release", () => {
       pidAlive: () => true,
       probeCmdline: () => PULSE_CMDLINE,
     });
-    expect(() => lock.acquire()).not.toThrow();
+    const before = readFileSync(lockPath, "utf8");
+    expect(() => lock.acquire()).toThrow(LockAcquireError);
     lock.release();
+    expect(readFileSync(lockPath, "utf8")).toBe(before);
   });
 
   it("acquire blocks legacy lockfile with fresh mtime + pulse cmdline", () => {
@@ -650,26 +656,30 @@ describe("PulseLock acquire/release", () => {
     expect(() => lock.acquire()).toThrow(LockAcquireError);
   });
 
-  it("acquire reclaims malformed lockfile", () => {
+  it("acquire preserves malformed lockfile", () => {
     writeFileSync(lockPath, "{not-json");
     const lock = mkLock(tmp, {
       now: () => 1_000_000,
       pidAlive: () => true,
       probeCmdline: () => PULSE_CMDLINE,
     });
-    expect(() => lock.acquire()).not.toThrow();
+    const before = readFileSync(lockPath, "utf8");
+    expect(() => lock.acquire()).toThrow(LockAcquireError);
     lock.release();
+    expect(readFileSync(lockPath, "utf8")).toBe(before);
   });
 
-  it("acquire reclaims empty lockfile", () => {
+  it("acquire preserves empty lockfile", () => {
     writeFileSync(lockPath, "");
     const lock = mkLock(tmp, {
       now: () => 1_000_000,
       pidAlive: () => true,
       probeCmdline: () => PULSE_CMDLINE,
     });
-    expect(() => lock.acquire()).not.toThrow();
+    const before = readFileSync(lockPath, "utf8");
+    expect(() => lock.acquire()).toThrow(LockAcquireError);
     lock.release();
+    expect(readFileSync(lockPath, "utf8")).toBe(before);
   });
 
   it("release is idempotent", () => {
@@ -705,7 +715,7 @@ describe("PulseLock acquire/release", () => {
     expect(body.pid).toBe(12345);
   });
 
-  it("heartbeat advances heartbeatAt via rename", async () => {
+  it("heartbeat advances heartbeatAt on its owned inode", async () => {
     let t = 1_000_000;
     const lock = mkLock(
       tmp,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -45,7 +46,7 @@ describe("runDoctorCommand", () => {
   });
 
   it("passes CI config and jobs parseable when .gitlab-ci.yml has jobs", async () => {
-    mkdirSync(join(tmp, ".git"), { recursive: true });
+    execFileSync("git", ["init", "-q", tmp]);
     writeFileSync(
       join(tmp, ".gitlab-ci.yml"),
       "stages:\n  - test\n\nlint:\n  stage: test\n  script:\n    - echo hi\n",
@@ -63,6 +64,24 @@ describe("runDoctorCommand", () => {
     expect([0, 1]).toContain(code);
   });
 
+  it("does not leave a cache directory during diagnosis", async () => {
+    await runDoctorCommand({ repo: tmp, output: "json" });
+    expect(existsSync(join(tmp, ".pulse"))).toBe(false);
+  });
+  it("rejects a symlink cache", async () => {
+    symlinkSync(tmp, join(tmp, ".pulse"));
+    await runDoctorCommand({ repo: tmp, output: "json" });
+    expect(JSON.parse(captured).checks).toContainEqual(
+      expect.objectContaining({ name: "Write permissions", status: "fail" }),
+    );
+  });
+  it("does not accept an empty .git directory as a working repository", async () => {
+    mkdirSync(join(tmp, ".git"));
+    await runDoctorCommand({ repo: tmp, output: "json" });
+    expect(JSON.parse(captured).checks).toContainEqual(
+      expect.objectContaining({ name: "Git repository", status: "fail" }),
+    );
+  });
   it("text output includes PULSE branding and a summary line", async () => {
     const code = await runDoctorCommand({ repo: tmp, output: "text" });
     expect(code).toBe(1);

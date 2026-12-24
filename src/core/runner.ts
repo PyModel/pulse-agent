@@ -3,7 +3,7 @@
 import { buildBatchPrompt } from "../drivers/prompt.js";
 import type { AgentDriver } from "../drivers/types.js";
 import { LocalExecutor } from "./executor.js";
-import type { CIJob, ExecResult, FixContext, JobResult } from "./models.js";
+import type { CIJob, ExecResult, FixContext, FixOutcome, JobResult } from "./models.js";
 import { RunReport } from "./models.js";
 
 interface JobExecutor {
@@ -58,6 +58,7 @@ export class Runner {
   private config: RunnerConfig;
   private executor: JobExecutor;
   private cb: RunnerCallback;
+  private active = false;
   private appliedJobs: Set<string> = new Set();
 
   constructor(
@@ -70,21 +71,32 @@ export class Runner {
     this.repoRoot = repoRoot;
     this.driver = driver;
     this.config = { ...DEFAULT_CONFIG, ...config };
+    if (!Number.isSafeInteger(this.config.maxAttempts) || this.config.maxAttempts < 1) {
+      throw new RangeError("maxAttempts must be a positive safe integer");
+    }
     this.executor = executor ?? new LocalExecutor(repoRoot, this.config.jobTimeoutSeconds);
     this.cb = callback ?? new NullCallback();
   }
 
   async run(jobs: CIJob[], dryRun = false, signal?: AbortSignal): Promise<RunReport> {
-    const results = new Map<string, JobResult>();
-    this.appliedJobs = new Set<string>();
-    const runnable = this.partitionJobs(jobs, dryRun, results);
+    if (this.active) throw new Error("Runner already active");
+    if (new Set(jobs.map((j) => j.name)).size !== jobs.length)
+      throw new Error("Duplicate job names require distinct identifiers");
+    this.active = true;
+    try {
+      const results = new Map<string, JobResult>();
+      this.appliedJobs = new Set<string>();
+      const runnable = this.partitionJobs(jobs, dryRun, results);
 
-    if (runnable.length !== 0) {
-      await this.runAttempts(runnable, results, signal);
+      if (runnable.length !== 0) {
+        await this.runAttempts(runnable, results, signal);
+      }
+
+      const ordered = jobs.map((j) => results.get(j.name) ?? notRunResult(j.name));
+      return new RunReport(ordered, this.driver.name);
+    } finally {
+      this.active = false;
     }
-
-    const ordered = jobs.map((j) => results.get(j.name) ?? notRunResult(j.name));
-    return new RunReport(ordered, this.driver.name);
   }
 
   private async runAttempts(
@@ -92,7 +104,7 @@ export class Runner {
     results: Map<string, JobResult>,
     signal?: AbortSignal,
   ): Promise<void> {
-    let pending = [...runnable];
+    const pending = runnable;
     for (let attempt = 1; attempt <= this.config.maxAttempts; attempt++) {
       if (signal?.aborted) {
         this.markAborted(pending, attempt, results);
@@ -107,20 +119,24 @@ export class Runner {
       }
 
       const { failed, cancelled } = this.classifyResults(pending, execResults, attempt, results);
-      if (failed.length === 0 && cancelled.length === 0) return;
       if (failed.length === 0) {
-        pending = cancelled;
-        continue;
-      }
-
-      if (attempt >= this.config.maxAttempts) {
-        this.escalateJobs(failed, attempt, results);
+        this.markAborted(cancelled, attempt, results);
         return;
       }
 
-      const nextPending = await this.runFixStep(failed, cancelled, attempt, results, signal);
-      if (nextPending === null) return;
-      pending = nextPending;
+      const blocked = [...execResults.values()].some(
+        (er) => er.timedOut || ([-1, 124, 126, 127].includes(er.exitCode) && !er.cancelled),
+      );
+      if (attempt >= this.config.maxAttempts || blocked) {
+        this.escalateJobs(failed, attempt, results);
+        this.markAborted(cancelled, attempt, results);
+        return;
+      }
+
+      // Any edit can invalidate an earlier pass. Recheck the whole selected suite.
+      const applied = await this.runFixStep(failed, cancelled, attempt, results, signal);
+      if (!applied) return;
+      for (const job of pending) results.delete(job.name);
     }
   }
 
@@ -130,7 +146,7 @@ export class Runner {
     attempt: number,
     results: Map<string, JobResult>,
     signal?: AbortSignal,
-  ): Promise<CIJob[] | null> {
+  ): Promise<boolean> {
     const contexts: FixContext[] = failed.map(([job, log]) => ({
       repoRoot: this.repoRoot,
       jobName: job.name,
@@ -146,19 +162,23 @@ export class Runner {
 
     this.cb.driverStarted(batchLabel, this.driver.name);
     this.driver.onOutput = (log: string) => this.cb.driverLogUpdate(batchLabel, log);
-    const outcome = await this.driver.fix(batchContext, signal);
-    this.driver.onOutput = null;
+    let outcome: FixOutcome;
+    try {
+      outcome = await this.driver.fix(batchContext, signal);
+    } finally {
+      this.driver.onOutput = null;
+    }
 
     if (signal?.aborted) {
       this.markAborted([...failed.map(([job]) => job), ...cancelled], attempt, results);
-      return null;
+      return false;
     }
     if (!outcome.applied) {
       this.escalateJobs(failed, attempt, results, outcome.reason);
-      return null;
+      return false;
     }
     for (const [job] of failed) this.appliedJobs.add(job.name);
-    return [...failed.map(([job]) => job), ...cancelled];
+    return true;
   }
 
   private markAborted(jobs: CIJob[], attempt: number, results: Map<string, JobResult>): void {
@@ -188,29 +208,28 @@ export class Runner {
       this.cb.jobStarted(job.name, attempt, this.config.maxAttempts);
     }
 
-    const controller = failFast || external ? new AbortController() : undefined;
-    const onExternalAbort = () => controller?.abort();
-    if (external && controller) {
-      if (external.aborted) controller.abort();
-      else external.addEventListener("abort", onExternalAbort, { once: true });
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (external?.aborted) controller.abort();
+    else external?.addEventListener("abort", onExternalAbort, { once: true });
+
+    const tasks = jobs.map(async (job): Promise<[string, ExecResult]> => {
+      const result = await this.executor.runJob(job, controller.signal);
+      if (!result.cancelled) {
+        this.cb.jobLogUpdate(job.name, result.log);
+        if (failFast && (result.exitCode !== 0 || result.timedOut)) controller.abort();
+      }
+      return [job.name, result];
+    });
+    try {
+      return new Map(await Promise.all(tasks));
+    } catch (error) {
+      controller.abort();
+      await Promise.allSettled(tasks);
+      throw error;
+    } finally {
+      external?.removeEventListener("abort", onExternalAbort);
     }
-
-    const pairs = await Promise.all(
-      jobs.map(async (job): Promise<[string, ExecResult]> => {
-        const result = await this.executor.runJob(job, controller?.signal);
-        if (!result.cancelled) {
-          this.cb.jobLogUpdate(job.name, result.log);
-        }
-        if (failFast && !result.cancelled && result.exitCode !== 0) {
-          controller?.abort();
-        }
-        return [job.name, result];
-      }),
-    );
-
-    external?.removeEventListener("abort", onExternalAbort);
-
-    return new Map(pairs);
   }
 
   private classifyResults(
@@ -228,7 +247,7 @@ export class Runner {
         cancelled.push(job);
         continue;
       }
-      if (er.exitCode === 0) {
+      if (!er.timedOut && er.exitCode === 0) {
         const result: JobResult = {
           name: job.name,
           status: "passed",

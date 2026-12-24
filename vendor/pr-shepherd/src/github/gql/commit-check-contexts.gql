@@ -1,0 +1,84 @@
+query CommitCheckContexts($owner: String!, $repo: String!, $oid: String!, $cursor: String) {
+  _shepherdRateLimit: rateLimit {
+    cost
+    limit
+    nodeCount
+    remaining
+    resetAt
+    used
+  }
+  repository(owner: $owner, name: $repo) {
+    object(expression: $oid) {
+      __typename
+      ... on Commit {
+        oid
+        statusCheckRollup {
+          contexts(first: 100, after: $cursor) {
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
+            nodes {
+              __typename
+              ... on CheckRun {
+                id
+                name
+                status
+                conclusion
+                detailsUrl
+                completedAt
+                startedAt
+                title
+                summary
+                annotations(first: 1) {
+                  totalCount
+                  nodes {
+                    fullDatabaseId
+                    path
+                    annotationLevel
+                    title
+                    message
+                    rawDetails
+                    blobUrl
+                    location {
+                      start {
+                        line
+                        column
+                      }
+                      end {
+                        line
+                        column
+                      }
+                    }
+                  }
+                }
+                checkSuite {
+                  status
+                  createdAt
+                  updatedAt
+                  workflowRun {
+                    event
+                    createdAt
+                    updatedAt
+                    workflow {
+                      name
+                      databaseId
+                    }
+                    databaseId
+                  }
+                }
+              }
+              ... on StatusContext {
+                context
+                state
+                description
+                targetUrl
+                createdAt
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

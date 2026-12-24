@@ -1,0 +1,25 @@
+import { iterateResultToExitCode } from "../exit-codes.mts";
+import type { IterateResult } from "../types.mts";
+import { formatIterateResult, projectIterateLean, projectIterateVerbose } from "./formatters.mts";
+
+interface EmitIterateResultOpts {
+  format: "text" | "json";
+  verbose: boolean;
+  readyDelaySuffix?: string;
+}
+
+export function emitIterateResult(result: IterateResult, opts: EmitIterateResultOpts): void {
+  const projectionOpts = {
+    readyDelaySuffix: opts.readyDelaySuffix,
+  };
+  if (opts.format === "json") {
+    const output = opts.verbose
+      ? projectIterateVerbose(result, projectionOpts)
+      : projectIterateLean(result, projectionOpts);
+    process.stdout.write(`${JSON.stringify(output)}\n`);
+  } else {
+    const text = formatIterateResult(result, { verbose: opts.verbose, ...projectionOpts });
+    process.stdout.write(`${text}\n`);
+  }
+  process.exitCode = iterateResultToExitCode(result);
+}

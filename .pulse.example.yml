@@ -6,12 +6,12 @@
 # One of: claude, codex
 agent: claude
 
-# Max fix attempts per job (overrides --max-attempts).
+# Maximum runs per job including verification. --max-attempts takes precedence.
 max_attempts: 3
 
-# Auto-push after a successful fix. Set to false to keep fixes local only.
-# Equivalent to passing --no-push on the CLI.
-push: true
+# Legacy setting. Only explicit --push --fix-path enables publication.
+# Files must be verified on a clean tracked branch.
+push: false
 
 # Job filtering. `include` is a prefix-match allowlist (equivalent to --jobs).
 # `exclude` is a prefix-match blocklist applied after the allowlist / classifier.
@@ -23,5 +23,5 @@ jobs:
 
 # How to decide which jobs are "verify" (runnable locally) vs "infra" (skip).
 # - llm: use the configured agent to classify (default, cached in .pulse/)
-# - none: run every job the parser finds (no skipping by classifier)
+# - none: skip model classification. Protected jobs remain excluded.
 classification: llm

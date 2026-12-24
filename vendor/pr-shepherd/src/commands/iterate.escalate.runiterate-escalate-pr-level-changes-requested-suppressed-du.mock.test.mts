@@ -1,0 +1,54 @@
+import { describe, it, expect } from "vitest";
+import {
+  registerIterateHooks,
+  makeOpts,
+  makeReport,
+  mockRunCheck,
+  mockUpdateReadyDelay,
+} from "../../test-helpers/commands/iterate-test-support.mts";
+import { runIterate } from "./iterate/index.mts";
+
+registerIterateHooks();
+
+// ---------------------------------------------------------------------------
+// Escalate
+// ---------------------------------------------------------------------------
+
+describe("runIterate — CHANGES_REQUESTED review with merge CONFLICTS routes to triage", () => {
+  it("routes to triage when changesRequestedReviews + merge CONFLICTS (rebase + dismiss)", async () => {
+    mockRunCheck.mockResolvedValue(
+      makeReport({
+        status: "FAILING",
+        mergeStatus: {
+          status: "CONFLICTS",
+          state: "OPEN" as const,
+          isDraft: false,
+          mergeable: "CONFLICTING",
+          reviewDecision: null,
+          blockingBotReviewInProgress: false,
+          mergeStateStatus: "DIRTY",
+        },
+        changesRequestedReviews: [
+          { id: "review-1", author: "boss", authorType: "Unknown" as const, body: "Needs rework" },
+        ],
+        threads: {
+          actionable: [],
+          resolutionOnly: [],
+          autoResolved: [],
+          autoResolveErrors: [],
+          firstLook: [],
+        },
+        comments: { actionable: [], firstLook: [] },
+      }),
+    );
+    mockUpdateReadyDelay.mockResolvedValue({
+      isReady: false,
+      shouldCancel: false,
+      remainingSeconds: 600,
+    });
+
+    const result = await runIterate(makeOpts());
+
+    expect(result.action).toBe("triage");
+  });
+});

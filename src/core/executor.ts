@@ -1,200 +1,213 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { spawn } from "node:child_process";
+import { redact } from "../util.js";
 import type { CIJob, ExecResult } from "./models.js";
 
-const PKG_MGR_RE = /^\s*(apt-get|apt|yum|dnf|apk)\s/;
-
-function needsSudo(cmd: string): boolean {
-  if (process.getuid?.() === 0) return false;
-  return PKG_MGR_RE.test(cmd);
+interface ProcessOptions {
+  cwd: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  env?: NodeJS.ProcessEnv;
+  onStdout?: (chunk: string) => void;
 }
 
-function prependSudo(cmd: string): string {
-  const parts = cmd.split(/(&&|\|\|)/);
-  return parts
-    .map((part) => {
-      const stripped = part.trim();
-      if (stripped === "&&" || stripped === "||") return part;
-      if (PKG_MGR_RE.test(stripped)) {
-        return part.replace(stripped, `sudo ${stripped}`);
-      }
-      return part;
-    })
-    .join("");
+interface ProcessResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  timedOut: boolean;
+  cancelled: boolean;
 }
 
-function runShellCommand(
-  cmd: string,
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<{ stdout: string; exitCode: number; timedOut: boolean; cancelled: boolean }> {
-  return new Promise((resolve) => {
-    if (signal?.aborted) {
-      resolve({ stdout: "", exitCode: -1, timedOut: false, cancelled: true });
-      return;
-    }
+const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 
-    const proc = spawn("sh", ["-c", cmd], {
+function validateTimeout(ms: number) {
+  if (!Number.isFinite(ms) || ms <= 0 || ms > 2_147_483_647) {
+    throw new RangeError("Timeout must fit a positive timer interval");
+  }
+}
+
+function terminateGroup(pid: number | undefined) {
+  if (pid === undefined || pid <= 1) return;
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+}
+
+function processExitCode(code: number | null, cancelled: boolean, timedOut: boolean) {
+  if (cancelled) return -1;
+  if (timedOut) return 124;
+  return code ?? -1;
+}
+
+/** Each child owns a new POSIX process group. Drain both streams before returning. */
+export async function runProcess(
+  binary: string,
+  args: string[],
+  options: ProcessOptions,
+): Promise<ProcessResult> {
+  const { cwd, env, signal, timeoutMs } = options;
+  validateTimeout(timeoutMs);
+  if (signal?.aborted)
+    return { stdout: "", stderr: "", exitCode: -1, cancelled: true, timedOut: false };
+  if (process.platform === "win32") throw new Error("Process group supervision requires POSIX");
+  const deadline = performance.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const child = spawn(binary, args, {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
     });
-    const chunks: Buffer[] = [];
-    let timedOut = false;
+    let stdout = "";
+    let stderr = "";
+    let outBytes = 0;
+    let errBytes = 0;
+    let failure: Error | undefined;
     let cancelled = false;
-    let done = false;
-
-    const kill = () => {
-      const pid = proc.pid;
-      if (pid === undefined) {
-        proc.kill("SIGKILL");
-        return;
-      }
+    let timedOut = false;
+    let exited = false;
+    let stopped = false;
+    function closePipes() {
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+    function cleanupError(error: unknown) {
+      const cause = failure ? new AggregateError([failure, error]) : error;
+      failure = new Error("Failed to stop child process group", { cause });
+      if (!exited) child.kill("SIGKILL");
+      closePipes();
+    }
+    function kill() {
       try {
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        proc.kill("SIGKILL");
+        terminateGroup(child.pid);
+        stopped = true;
+      } catch (error) {
+        // Darwin can report EPERM for a zombie until libuv reaps the leader.
+        // Stop a live leader by its child handle and recheck the group on exit.
+        if (!exited && (error as NodeJS.ErrnoException).code === "EPERM") {
+          child.kill("SIGKILL");
+          return;
+        }
+        cleanupError(error);
       }
-    };
-
-    const timer = setTimeout(() => {
-      if (!done) {
-        timedOut = true;
-        kill();
-      }
-    }, timeoutMs);
-
-    const onAbort = () => {
-      if (!done) {
-        cancelled = true;
-        kill();
-      }
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    proc.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
-    proc.stderr?.on("data", (chunk: Buffer) => chunks.push(chunk));
-
-    proc.on("close", (code) => {
-      done = true;
+    }
+    function fail(error: unknown) {
+      failure ??= error instanceof Error ? error : new Error(String(error));
+      if (!exited && !stopped) kill();
+    }
+    const timer = setTimeout(
+      () => {
+        if (!cancelled) timedOut = true;
+        if (!exited && !stopped) kill();
+        closePipes();
+      },
+      Math.ceil(deadline - performance.now()),
+    );
+    function abort() {
+      if (timedOut) return;
+      cancelled = true;
+      if (!exited && !stopped) kill();
+      closePipes();
+    }
+    signal?.addEventListener("abort", abort, { once: true });
+    child.stdout
+      .setEncoding("utf8")
+      .on("data", (chunk: string) => {
+        if (failure) return;
+        outBytes += Buffer.byteLength(chunk);
+        if (outBytes > MAX_OUTPUT_BYTES) return fail(new Error("stdout exceeded 8 MiB"));
+        stdout += chunk;
+        try {
+          options.onStdout?.(chunk);
+        } catch (error) {
+          fail(error);
+        }
+      })
+      .on("error", fail);
+    child.stderr
+      .setEncoding("utf8")
+      .on("data", (chunk: string) => {
+        if (failure) return;
+        errBytes += Buffer.byteLength(chunk);
+        if (errBytes > MAX_OUTPUT_BYTES) return fail(new Error("stderr exceeded 8 MiB"));
+        stderr += chunk;
+      })
+      .on("error", fail);
+    child.once("error", (error) => {
+      failure ??= error;
+    });
+    child.once("exit", () => {
+      exited = true;
+      // A shell can leave background children holding the pipes open even on success.
+      if (!stopped) kill();
+    });
+    child.once("close", (code, termination) => {
       clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      let exitCode: number;
-      if (cancelled) exitCode = -1;
-      else if (timedOut) exitCode = 124;
-      else exitCode = code ?? -1;
+      signal?.removeEventListener("abort", abort);
+      if (failure) return reject(failure);
+      if (!cancelled && performance.now() >= deadline) timedOut = true;
+      if (termination) stderr += `\nTerminated by ${termination}\n`;
+      const exitCode = processExitCode(code, cancelled, timedOut);
       resolve({
-        stdout: Buffer.concat(chunks).toString("utf-8"),
+        stdout,
+        stderr,
         exitCode,
         timedOut,
         cancelled,
-      });
-    });
-
-    proc.on("error", (err) => {
-      done = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      resolve({
-        stdout: `Pulse: failed to spawn: ${err}\n`,
-        exitCode: 127,
-        timedOut: false,
-        cancelled: false,
       });
     });
   });
 }
 
 export class LocalExecutor {
-  repoRoot: string;
-  timeoutSeconds: number;
-
-  constructor(repoRoot: string, timeoutSeconds = 300) {
-    this.repoRoot = repoRoot;
-    this.timeoutSeconds = timeoutSeconds;
+  constructor(
+    public repoRoot: string,
+    public timeoutSeconds = 300,
+  ) {
+    validateTimeout(timeoutSeconds * 1000);
   }
 
   async runJob(job: CIJob, signal?: AbortSignal): Promise<ExecResult> {
-    if (job.script.length === 0) {
-      return {
-        log: "(job has no script commands)",
-        exitCode: 0,
-        timedOut: false,
-        durationSeconds: 0,
-      };
-    }
-
     const start = performance.now();
-    const logParts: string[] = [];
+    const deadline = start + this.timeoutSeconds * 1000;
     const env = { ...process.env, PULSE_RUN: "1" };
-    let remaining = this.timeoutSeconds * 1000;
-
-    for (const rawCmd of job.script) {
-      if (signal?.aborted) {
-        const duration = (performance.now() - start) / 1000;
-        return {
-          log: logParts.join(""),
-          exitCode: -1,
-          timedOut: false,
-          cancelled: true,
-          durationSeconds: duration,
-        };
-      }
-
-      const cmd = needsSudo(rawCmd) ? prependSudo(rawCmd) : rawCmd;
-      const cmdStart = performance.now();
-      logParts.push(`$ ${cmd}\n`);
-
-      const result = await runShellCommand(
-        cmd,
-        this.repoRoot,
-        env,
-        Math.max(100, remaining),
-        signal,
-      );
-      logParts.push(result.stdout);
-      const elapsed = performance.now() - cmdStart;
-      remaining -= elapsed;
-
-      if (result.cancelled) {
-        const duration = (performance.now() - start) / 1000;
-        return {
-          log: logParts.join(""),
-          exitCode: -1,
-          timedOut: false,
-          cancelled: true,
-          durationSeconds: duration,
-        };
-      }
-
-      if (result.timedOut) {
-        logParts.push(`\nPulse: command timed out after ${this.timeoutSeconds}s\n`);
-        const duration = (performance.now() - start) / 1000;
-        return { log: logParts.join(""), exitCode: 124, timedOut: true, durationSeconds: duration };
-      }
-
-      if (result.exitCode !== 0) {
-        const duration = (performance.now() - start) / 1000;
-        return {
-          log: logParts.join(""),
-          exitCode: result.exitCode,
-          timedOut: false,
-          durationSeconds: duration,
-        };
-      }
-
-      if (remaining <= 0) {
-        logParts.push(`\nPulse: overall job timeout reached (${this.timeoutSeconds}s)\n`);
-        const duration = (performance.now() - start) / 1000;
-        return { log: logParts.join(""), exitCode: 124, timedOut: true, durationSeconds: duration };
-      }
+    let log = "";
+    const result = (exitCode: number, timedOut = false, cancelled = false): ExecResult => ({
+      log: redact(log),
+      exitCode,
+      timedOut,
+      cancelled,
+      durationSeconds: (performance.now() - start) / 1000,
+    });
+    const timeout = () => {
+      log += `\nPulse: command timed out after ${this.timeoutSeconds}s\n`;
+      return result(124, true);
+    };
+    if (signal?.aborted) return result(-1, false, true);
+    if (!job.script.some((cmd) => cmd.trim())) {
+      log = "(job has no script commands)";
+      return result(127);
     }
-
-    const duration = (performance.now() - start) / 1000;
-    return { log: logParts.join(""), exitCode: 0, timedOut: false, durationSeconds: duration };
+    for (const cmd of job.script) {
+      if (signal?.aborted) return result(-1, false, true);
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return timeout();
+      log += `$ ${cmd}\n`;
+      const output = await runProcess("bash", ["-eo", "pipefail", "-c", cmd], {
+        cwd: this.repoRoot,
+        env,
+        timeoutMs: remaining,
+        signal,
+      });
+      log += output.stdout + output.stderr;
+      if (output.cancelled) return result(-1, false, true);
+      if (output.timedOut || performance.now() >= deadline) return timeout();
+      if (output.exitCode !== 0) return result(output.exitCode);
+    }
+    return result(0);
   }
 }

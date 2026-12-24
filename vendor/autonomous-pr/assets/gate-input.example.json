@@ -1,0 +1,29 @@
+{
+  "pr": 123,
+  "head_sha": "1111111111111111111111111111111111111111",
+  "draft": false,
+  "policy_files": ["POLICY.md"],
+  "humans": ["owner"],
+  "tripwire": false,
+  "floors": [
+    {"kind": "billing", "class": 2, "hit": false, "why": "no charge, refund or provider code path changes"},
+    {"kind": "user_data", "class": 2, "hit": false, "why": "no stored, exported or logged personal data changes"},
+    {"kind": "auth", "class": 2, "hit": false, "why": "no login, session or permission check changes"},
+    {"kind": "credentials", "class": 2, "hit": false, "why": "no secret is added, moved or read"},
+    {"kind": "security", "class": 2, "hit": false, "why": "no security control changes"},
+    {"kind": "compliance", "class": 2, "hit": false, "why": "no path under Compliance paths is touched"},
+    {"kind": "policy", "class": 1, "hit": false, "why": "no policy, CI or agent instruction file is touched"}
+  ],
+  "classifiers": {
+    "risk": {"needs_human": false, "why": "checked src/menu/sort.ts: it only reorders rows on screen, and a revert undoes it"},
+    "architecture": {"needs_human": false, "why": "checked the imports: the change stays inside the menu module"},
+    "decisions": {"needs_human": false, "why": "checked the order's Ask: the sort order follows the ruling it quotes"}
+  },
+  "signals": {
+    "tests": {"state": "pass", "sha": "1111111111111111111111111111111111111111"},
+    "review": {"state": "pass", "sha": "1111111111111111111111111111111111111111", "open_must_fix": 0},
+    "security": {"state": "pass", "sha": "1111111111111111111111111111111111111111"},
+    "scope": {"state": "pass", "sha": "1111111111111111111111111111111111111111"}
+  },
+  "approvals": []
+}

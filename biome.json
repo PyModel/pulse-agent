@@ -26,6 +26,6 @@
     "lineWidth": 100
   },
   "files": {
-    "ignore": ["dist", "node_modules", ".pulse", "coverage"]
+    "ignore": ["dist", "node_modules", ".pulse", "coverage", "vendor"]
   }
 }

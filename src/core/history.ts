@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "zod/v3";
 import type { GitSnapshot, JobResult, RunReport } from "./models.js";
+import { checkStateDirectory, readState, replaceState } from "./state.js";
+import { LockAcquireError, PulseLock } from "./watcher.js";
 
 const HISTORY_SCHEMA_VERSION = 1;
 export const ROTATE_LINE_THRESHOLD = 5_000;
@@ -47,59 +43,110 @@ function historyPaths(repoRoot: string) {
     log: join(dir, HISTORY_FILE),
     backup: join(dir, HISTORY_BACKUP),
     head: join(dir, HEAD_FILE),
+    pending: join(dir, "history-pending.json"),
   };
 }
 
-function ensureDir(path: string) {
-  if (!existsSync(path)) mkdirSync(path, { recursive: true });
-}
+type Paths = ReturnType<typeof historyPaths>;
+const entrySchema = z
+  .object({
+    v: z.literal(1),
+    job: z.string(),
+    status: z.enum(["passed", "fixed", "escalated"]),
+    agent: z.string().nullable(),
+    attempts: z.number().int().nonnegative(),
+    errorFirstLine: z.string().nullable(),
+    branch: z.string().nullable(),
+    commitSha: z.string().nullable(),
+    runs: z.number().int().positive(),
+    firstAt: z.string().datetime(),
+    lastAt: z.string().datetime(),
+  })
+  .strict();
 
-function readHead(headPath: string): HeadFile {
-  if (!existsSync(headPath)) return { v: HISTORY_SCHEMA_VERSION, jobs: {} };
-  try {
-    const parsed = JSON.parse(readFileSync(headPath, "utf-8"));
-    if (parsed && typeof parsed === "object" && parsed.v === HISTORY_SCHEMA_VERSION) {
-      return parsed as HeadFile;
-    }
-  } catch {
-    // Corrupt head: start over rather than crash a run
-  }
-  return { v: HISTORY_SCHEMA_VERSION, jobs: {} };
-}
-
-function writeHead(headPath: string, head: HeadFile) {
-  ensureDir(dirname(headPath));
-  writeFileSync(headPath, `${JSON.stringify(head, null, 2)}\n`);
-}
-
-function appendEntry(logPath: string, backupPath: string, entry: HistoryEntry) {
-  ensureDir(dirname(logPath));
-  appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
-  rotateIfNeeded(logPath, backupPath);
-}
-
-function rotateIfNeeded(logPath: string, backupPath: string) {
-  if (!existsSync(logPath)) return;
-  const lines = countLines(logPath);
-  if (lines < ROTATE_LINE_THRESHOLD) return;
-  // Replace any existing backup; only keep one rotation file.
-  if (existsSync(backupPath)) {
+function decodeHead(raw: string | null): HeadFile {
+  const jobs: Record<string, HistoryEntry> = Object.create(null);
+  if (raw !== null) {
     try {
-      writeFileSync(backupPath, "");
+      const parsed = z.object({ v: z.literal(1), jobs: z.object({}).passthrough() }).strict();
+      const data = JSON.parse(raw);
+      parsed.parse(data);
+      for (const [key, value] of Object.entries(data.jobs)) {
+        const entry = entrySchema.parse(value);
+        if (entry.job !== key) throw new Error("Mismatched job key");
+        jobs[key] = entry;
+      }
     } catch {
-      // ignore
+      throw new Error("Invalid history-head.json. Preserve and inspect the file before retrying.");
     }
   }
-  renameSync(logPath, backupPath);
+  return { v: HISTORY_SCHEMA_VERSION, jobs };
 }
 
-function countLines(path: string): number {
+function decodeLog(raw: string | null, file: string): HistoryEntry[] {
+  if (raw === null) return [];
+  const entries: HistoryEntry[] = [];
+  for (const [i, line] of raw.split("\n").entries()) {
+    if (!line.trim()) continue;
+    try {
+      entries.push(entrySchema.parse(JSON.parse(line)));
+    } catch {
+      throw new Error(`Invalid history entry at ${file}:${i + 1}`);
+    }
+  }
+  return entries;
+}
+
+const changeSchema = z.object({ previous: z.string().nullable(), content: z.string() }).strict();
+const pendingSchema = z
+  .object({ head: changeSchema, log: changeSchema, backup: changeSchema.optional() })
+  .strict();
+
+function digest(raw: string | null) {
+  return raw === null ? null : createHash("sha256").update(raw).digest("hex");
+}
+
+function recover(paths: Paths, raw: string): void {
+  let changes: z.infer<typeof pendingSchema>;
   try {
-    const size = statSync(path).size;
-    if (size === 0) return 0;
-    return readFileSync(path, "utf-8").split("\n").filter(Boolean).length;
+    changes = pendingSchema.parse(JSON.parse(raw));
   } catch {
-    return 0;
+    throw new Error("Invalid pending history update. Inspect history-pending.json.");
+  }
+  decodeHead(changes.head.content);
+  decodeLog(changes.log.content, HISTORY_FILE);
+  if (changes.backup) decodeLog(changes.backup.content, HISTORY_BACKUP);
+  const writes = new Map<string, string>();
+  for (const key of ["backup", "log", "head"] as const) {
+    const change = changes[key];
+    if (!change) continue;
+    const current = readState(paths[key]);
+    if (current === change.content) continue;
+    if (digest(current) !== change.previous)
+      throw new Error("History changed outside the pending update");
+    writes.set(paths[key], change.content);
+  }
+  for (const [path, content] of writes) replaceState(path, content);
+  if (readState(paths.pending) !== raw) throw new Error("Pending history update changed");
+  unlinkSync(paths.pending);
+}
+
+function withHistoryLock<T>(paths: Paths, operation: () => T): T {
+  const lock = new PulseLock(paths.dir, { registerSignals: false });
+  try {
+    lock.acquire();
+  } catch (error) {
+    if (error instanceof LockAcquireError)
+      throw new Error(
+        "History lock unavailable. Check for an active Pulse writer or a stale lock.",
+        { cause: error },
+      );
+    throw error;
+  }
+  try {
+    return operation();
+  } finally {
+    lock.release();
   }
 }
 
@@ -111,7 +158,7 @@ function firstLine(text: string): string | null {
 }
 
 function classify(result: JobResult): HistoryStatus | null {
-  if (result.status === "passed") return result.attempts > 1 ? "fixed" : "passed";
+  if (result.status === "passed") return result.filesModified ? "fixed" : "passed";
   if (result.status === "escalated" || result.status === "failed") return "escalated";
   return null; // skipped, not_run -> not recorded
 }
@@ -141,6 +188,8 @@ function entryFromResult(
 
 function streakMatches(prev: HistoryEntry, next: HistoryEntry): boolean {
   return (
+    prev.agent === next.agent &&
+    prev.branch === next.branch &&
     prev.status === next.status &&
     prev.attempts === next.attempts &&
     prev.errorFirstLine === next.errorFirstLine
@@ -150,14 +199,47 @@ function streakMatches(prev: HistoryEntry, next: HistoryEntry): boolean {
 interface RecordContext {
   repoRoot: string;
   agent: string;
-  snap: GitSnapshot;
+  snap: Pick<GitSnapshot, "branch">;
   commitSha: string | null;
   now?: () => Date;
 }
 
 export function recordRun(report: RunReport, ctx: RecordContext): void {
   const paths = historyPaths(ctx.repoRoot);
-  const head = readHead(paths.head);
+  checkStateDirectory(paths.dir, true);
+  withHistoryLock(paths, () => updateHistory(paths, report, ctx));
+}
+
+function updateHistory(paths: Paths, report: RunReport, ctx: RecordContext) {
+  const pending = readState(paths.pending);
+  if (pending !== null) recover(paths, pending);
+  const initial = readState(paths.head);
+  const head = decodeHead(initial);
+  const log = readState(paths.log);
+  const backup = readState(paths.backup);
+  const previous = decodeLog(log, HISTORY_FILE);
+  decodeLog(backup, HISTORY_BACKUP);
+  const finalized = advanceStreaks(head, report, ctx);
+  const content = `${JSON.stringify(head, null, 2)}\n`;
+  decodeHead(content);
+  if (!finalized.length) {
+    replaceState(paths.head, content);
+    return;
+  }
+  // Publish a replayable after-image before touching either side of a streak transition.
+  const combined = `${[...previous, ...finalized].map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+  const rotate = previous.length + finalized.length >= ROTATE_LINE_THRESHOLD;
+  const journal = JSON.stringify({
+    head: { previous: digest(initial), content },
+    log: { previous: digest(log), content: rotate ? "" : combined },
+    backup: rotate ? { previous: digest(backup), content: combined } : undefined,
+  });
+  replaceState(paths.pending, journal);
+  recover(paths, journal);
+}
+
+function advanceStreaks(head: HeadFile, report: RunReport, ctx: RecordContext) {
+  const finalized: HistoryEntry[] = [];
   const nowIso = (ctx.now ? ctx.now() : new Date()).toISOString();
 
   for (const result of report.jobs) {
@@ -173,12 +255,12 @@ export function recordRun(report: RunReport, ctx: RecordContext): void {
       // commitSha may have appeared on a later run of the same streak; preserve latest
       if (next.commitSha) prev.commitSha = next.commitSha;
     } else {
-      if (prev) appendEntry(paths.log, paths.backup, prev);
+      if (prev) finalized.push(prev);
       head.jobs[result.name] = next;
     }
   }
 
-  writeHead(paths.head, head);
+  return finalized;
 }
 
 interface ReadOptions {
@@ -191,26 +273,20 @@ interface HistoryView {
   ongoing: HistoryEntry[];
 }
 
-function parseLogFile(file: string): HistoryEntry[] {
-  if (!existsSync(file)) return [];
-  const entries: HistoryEntry[] = [];
-  for (const line of readFileSync(file, "utf-8").split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line) as HistoryEntry;
-      if (parsed.v === HISTORY_SCHEMA_VERSION) entries.push(parsed);
-    } catch {
-      // Skip corrupt lines silently
-    }
-  }
-  return entries;
-}
-
 export function readHistory(repoRoot: string, opts: ReadOptions = {}): HistoryView {
   const paths = historyPaths(repoRoot);
-  const head = readHead(paths.head);
+  if (!checkStateDirectory(paths.dir)) return { ongoing: [], finalized: [] };
+  return withHistoryLock(paths, () => readLocked(paths, opts));
+}
 
-  const finalized = [...parseLogFile(paths.backup), ...parseLogFile(paths.log)];
+function readLocked(paths: Paths, opts: ReadOptions): HistoryView {
+  if (readState(paths.pending) !== null)
+    throw new Error("Incomplete history update. The next recording will recover it.");
+  const head = decodeHead(readState(paths.head));
+  const finalized = [
+    ...decodeLog(readState(paths.backup), HISTORY_BACKUP),
+    ...decodeLog(readState(paths.log), HISTORY_FILE),
+  ];
   let ongoing = Object.values(head.jobs);
 
   let filtered = finalized;

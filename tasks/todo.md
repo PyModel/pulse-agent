@@ -1,0 +1,52 @@
+# Consolidate Pulse
+
+The owner approved local consolidation, implementation and verification. No GitHub destination or PR was supplied. The original Pulse and Shepherd directories lacked Git metadata. The initial local commit preserves the Pulse source. The two source directories used for imports were left in place.
+
+## Acceptance
+
+- [x] Preserve the original Pulse snapshot on local `main` at `60ee2a114eb67db686fd95406220b5d71cc60409`. Develop on `feat/consolidate-pulse`.
+- [x] Provide one CLI and one agent workflow for local CI, GitHub reads, bounded waits, policy checks, reproducible local repairs and authorized follow-up.
+- [x] Reject false success, stale or ambiguous evidence, unknown lock owners and unexpected edits. Exercise failures, cancellation, recovery and cleanup.
+- [x] Run all three local suites, stress checks, build, installed-package checks, independent review and source inventory.
+- [x] Document migration, coverage limits and rollback in [the operating guide](../docs/consolidation.md).
+- [ ] Live proof requires a trusted target PR, policy and authorized operation. No publication, live model repair, comment resolution or merge was attempted.
+
+## Inventory
+
+The Shepherd 3.4.1 snapshot has 3,309 source files including 241 fixture directories and 82 case rows. Its upstream Git revision is unavailable. The SHA-256 of the sorted file manifest is `406059da7e97ab3607aace831b7f3201402bfe2a27a527a182d8940b5ec48656`. Each manifest line contains the file SHA-256, two spaces, the relative path and a newline. The comparison excludes Finder metadata and Python bytecode.
+
+All files matched except intentional changes to `src/api.status.test.mts`, `src/commands/iterate/helpers.mts`, `src/github/batch-page.mts` and `src/types/iterate.mts`. The added `.npmignore` makes the compiled runtime available in the package. Autonomous PR 1.0.0 comes from Skills revision `d88b3a90661ef33a2d418966f78fdea7a8fffd6c`. All 12 source files are present. Only the gate and its tests changed. The parent MIT license is included.
+
+## Repairs and evidence
+
+| ID | Reproduced problem | Repair and regression evidence |
+| --- | --- | --- |
+| F1 | Missing selectors, all-skipped jobs, invalid classifications and stale passes could conceal incomplete work. | Filter and runner tests enforce selected jobs, explicit failures and rerunning the suite after edits. |
+| F2 | Guards and unsupported script entries could disappear during local execution. | Parser tests reject conditional GitHub commands, manual and partial GitLab scripts, omitted variables and services, guarded Bitbucket stages and mixed pipes. |
+| F3 | Timeout, cancellation, callback errors and background children could outlive their run. | Executor and driver tests cover aborts, subprocess errors, output bounds and cleanup. Process stress checks both PIDs after each cancellation. |
+| F4 | Watch changes during execution, lock replacement and interrupted state writes could lose work or misreport results. | Lifecycle and history tests cover changed files, lock identity, serialization, unsafe links, corrupt records, recovery and accurate fix labels. |
+| F5 | Implicit publication, unscoped staging and changes during hooks could publish an unverified tree. | Git tests use isolated repositories, exact file identities, post-commit tree and parent checks, and an explicit push target. |
+| F6 | Stale check rollups and a skipped duplicate of a required check could appear green. | Shepherd pins paginated rollups. Provider tests exercise actual status code with offline responses and reject omitted or conflicting checks. |
+| F7 | Aliases could count one approver twice. A failed post-repair read could replay a fix. | Python identity tests and steward tests enforce unique approvals and a single repair attempt. |
+| F8 | A checkout with a matching commit from another origin could accept a repair. | The CLI suite checks repository identity, stale heads, dirty trees, local verification and policy target mismatch. |
+| F9 | Diagnostic file handling, generated output and package contents needed validation. | Doctor and generation tests check temporary file ownership and malformed output. A package smoke test caught the missing engine. Manifest checks now require it. |
+
+Independent review confirmed fixes for the first seven review findings, then reproduced a missing job selector. A second review confirmed the selector and origin fixes and identified remaining GitLab fields. Three additional regression cases failed before that repair and passed afterward.
+
+## Verification record
+
+The candidate is the source tree committed with this record. The last change after the full run restored local validation guidance in the skill. The final package and its links were retested after that documentation change.
+
+| Gate | Result |
+| --- | --- |
+| Original local suites | PASS for 249 Pulse and 72 gate tests. First Shepherd run failed five tests. With Git initialized and four workers, 11,361 passed and 26 skipped on case-insensitive storage. No test timeout was raised. |
+| `bun install --frozen-lockfile --ignore-scripts` and `bun run verify` | PASS including lint, typecheck, build, package contents, 403 Pulse tests, 73 Python gate tests and 11,387 Shepherd tests. Two upstream Codecov whole-report cases skipped by design. Case-sensitive temporary storage enabled the other 24 tests. |
+| `bun run test:stress` and steward tests | PASS for 1,000 cancellations, 2,000 PIDs confirmed gone and 10,000 seeded readiness histories. |
+| Shepherd `pnpm run lint`, `pnpm run format:check`, `pnpm run typecheck` | PASS. Knip reported seven configuration hints. |
+| `npm pack`, isolated `npm install --ignore-scripts`, installed CLI | PASS. Loaded the status API, evaluated the offline example, ran four CLI integration cases with simulated external tools and checked guide links. |
+| `git diff --cached --check` | FAIL for two byte-identical upstream evaluation assets under `vendor/pr-shepherd/evals/tokens/`. Preserved the original report and log for reproducibility. PASS for all other paths. |
+| Live GitHub, real model edits, interactive terminal and exhaustive fault testing | NOT_RUN. The local tests do not establish live acceptance or universal reliability. |
+
+Ten warm CLI invocations of the same single echo job yielded median wall times of 56.2 ms before and 49.6 ms after. Median maximum resident sizes were 63,242,240 and 56,107,008 bytes. Median CPU times were 70 and 55 ms. This sample does not predict remote latency, API consumption or repository-scale performance.
+
+Temporary installations and the detached case-sensitive test image were moved to Trash. The next action for live validation is to identify the target repository, PR, trusted policy and applicable authority. Preserve the local branch pending a verified publication destination.

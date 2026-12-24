@@ -1,0 +1,30 @@
+{
+  "description": "Same failing check as fixture 71, but the one investigation TRIAGE already ran for this head and check set (the check-follow-up marker matches), so the unchanged check now escalates check-follow-up-unavailable with the post-investigation suggestion.",
+  "batchData": {
+    "checks": [
+      {
+        "name": "CI / tests",
+        "status": "COMPLETED",
+        "conclusion": "FAILURE",
+        "event": "pull_request",
+        "detailsUrl": "https://github.com/owner/repo/actions/runs/800",
+        "runId": "800",
+        "runAttempt": 2,
+        "workflowName": "CI",
+        "jobName": "tests"
+      }
+    ]
+  },
+  "readyDelayState": {
+    "isReady": false,
+    "shouldCancel": false,
+    "remainingSeconds": 600
+  },
+  "expectedExitCode": 13,
+  "checkFollowUp": {
+    "headSha": "abc123",
+    "checks": [
+      "CI / tests#800#2"
+    ]
+  }
+}

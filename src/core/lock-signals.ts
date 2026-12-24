@@ -1,39 +1,32 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 const releasers = new Set<() => void>();
-let installed = false;
+const handlers = {
+  SIGINT: () => process.exit(130),
+  SIGTERM: () => process.exit(143),
+  SIGHUP: () => process.exit(129),
+};
 
 function runAll(): void {
-  for (const fn of releasers) {
+  for (const release of releasers) {
     try {
-      fn();
-    } catch {
-      // swallow
+      release();
+    } catch (err) {
+      console.error("Pulse lock release failed:", err);
+      process.exitCode ||= 1;
     }
   }
 }
 
-function install(): void {
-  if (installed) return;
-  installed = true;
-  process.on("exit", runAll);
-  const onSignal = (sig: NodeJS.Signals) => {
-    runAll();
-    process.exit(sig === "SIGINT" ? 130 : sig === "SIGTERM" ? 143 : 129);
-  };
-  process.on("SIGINT", () => onSignal("SIGINT"));
-  process.on("SIGTERM", () => onSignal("SIGTERM"));
-  process.on("SIGHUP", () => onSignal("SIGHUP"));
-  process.on("uncaughtException", (err) => {
-    runAll();
-    throw err;
-  });
-}
-
 export function registerRelease(fn: () => void): () => void {
+  if (!releasers.size) {
+    process.on("exit", runAll);
+    for (const [name, handler] of Object.entries(handlers)) process.on(name, handler);
+  }
   releasers.add(fn);
-  install();
   return () => {
-    releasers.delete(fn);
+    if (!releasers.delete(fn) || releasers.size) return;
+    process.off("exit", runAll);
+    for (const [name, handler] of Object.entries(handlers)) process.off(name, handler);
   };
 }

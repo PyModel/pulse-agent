@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import {
-  constants,
-  accessSync,
-  existsSync,
-  mkdirSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { constants, accessSync, existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { detectPlatform } from "../core/ci-detect.js";
 import { parseCIConfig } from "../core/ci-parser.js";
-import { which } from "../util.js";
+import { runProcess } from "../core/executor.js";
+import { redact, which } from "../util.js";
 
 interface DoctorOptions {
   repo: string;
@@ -72,16 +65,26 @@ function checkRuntime(): CheckResult {
   };
 }
 
-function checkGitRepo(repoRoot: string): CheckResult {
-  const gitDir = join(repoRoot, ".git");
-  if (existsSync(gitDir)) {
-    return { name: "Git repository", status: "pass", message: ".git found" };
+async function checkGitRepo(repoRoot: string): Promise<CheckResult> {
+  const name = "Git repository";
+  try {
+    const git = await runProcess("git", ["rev-parse", "--show-toplevel"], {
+      cwd: repoRoot,
+      timeoutMs: 5000,
+    });
+    if (git.timedOut) return { name, status: "fail", message: "Git check timed out" };
+    if (git.exitCode !== 0)
+      return {
+        name,
+        status: "fail",
+        message: `Unable to verify Git repository (exit ${git.exitCode})`,
+      };
+    if (realpathSync(git.stdout.trimEnd()) !== realpathSync(repoRoot))
+      return { name, status: "fail", message: "Expected repository root" };
+    return { name, status: "pass", message: "Git worktree verified" };
+  } catch (error) {
+    return { name, status: "fail", message: redact(String(error)) };
   }
-  return {
-    name: "Git repository",
-    status: "fail",
-    message: "Not a git repository. Run `git init` first",
-  };
 }
 
 function checkCIConfig(repoRoot: string): CheckResult {
@@ -151,30 +154,14 @@ function checkJobsParseable(repoRoot: string, ciStatus: CheckStatus): CheckResul
 function checkWritePermissions(repoRoot: string): CheckResult {
   const cacheDir = join(repoRoot, ".pulse");
   try {
-    if (existsSync(cacheDir)) {
-      const s = statSync(cacheDir);
-      if (!s.isDirectory()) {
-        return {
-          name: "Write permissions",
-          status: "fail",
-          message: ".pulse exists but is not a directory",
-        };
-      }
-      accessSync(cacheDir, constants.W_OK);
-      return { name: "Write permissions", status: "pass", message: ".pulse/ writable" };
-    }
-    mkdirSync(cacheDir, { recursive: true });
-    const probe = join(cacheDir, ".doctor-probe");
-    try {
-      writeFileSync(probe, "");
-    } finally {
-      try {
-        rmSync(probe, { force: true });
-      } catch {
-        // ignore
-      }
-    }
-    return { name: "Write permissions", status: "pass", message: ".pulse/ writable" };
+    const info = lstatSync(cacheDir, { throwIfNoEntry: false });
+    if (info && !info.isDirectory()) throw new Error(".pulse must be a directory, not a link");
+    accessSync(info ? cacheDir : repoRoot, constants.W_OK | constants.X_OK);
+    return {
+      name: "Write permissions",
+      status: "pass",
+      message: info ? ".pulse/ writable" : "Repository directory writable",
+    };
   } catch (err) {
     return {
       name: "Write permissions",
@@ -184,9 +171,9 @@ function checkWritePermissions(repoRoot: string): CheckResult {
   }
 }
 
-function runChecks(repoRoot: string): CheckResult[] {
+async function runChecks(repoRoot: string): Promise<CheckResult[]> {
   const runtime = checkRuntime();
-  const git = checkGitRepo(repoRoot);
+  const git = await checkGitRepo(repoRoot);
   const ci = checkCIConfig(repoRoot);
   const agents = checkAgents();
   const jobs = checkJobsParseable(repoRoot, ci.status);
@@ -251,7 +238,7 @@ export async function runDoctorCommand(opts: DoctorOptions): Promise<number> {
     return 2;
   }
 
-  const results = runChecks(repoRoot);
+  const results = await runChecks(repoRoot);
 
   if (opts.output === "json") {
     process.stdout.write(`${JSON.stringify({ checks: results }, null, 2)}\n`);

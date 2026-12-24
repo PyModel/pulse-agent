@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { execa } from "execa";
 import { which } from "../util.js";
+import { runProcess } from "./executor.js";
 import type { CIJob } from "./models.js";
+import { checkStateDirectory, readState, replaceState } from "./state.js";
 
 const CACHE_DIR = ".pulse";
 const CACHE_FILE = "jobs.json";
@@ -28,15 +28,17 @@ function jobNamesHash(names: string[]): string {
 
 export function loadCache(repoRoot: string, jobNames: string[]): Record<string, string> | null {
   const path = cachePath(repoRoot);
-  if (!existsSync(path)) return null;
+  const cached = readState(path);
+  if (cached === null) return null;
 
   let data: Record<string, unknown>;
   try {
-    data = JSON.parse(readFileSync(path, "utf-8"));
+    data = JSON.parse(cached);
   } catch {
     return null;
   }
 
+  if (!data || typeof data !== "object") return null;
   if (data.hash !== jobNamesHash(jobNames)) return null;
 
   const classifications = data.jobs;
@@ -47,7 +49,7 @@ export function loadCache(repoRoot: string, jobNames: string[]): Record<string, 
   const classSet = new Set(Object.keys(result));
   if (jobSet.size !== classSet.size || [...jobSet].some((n) => !classSet.has(n))) return null;
 
-  return result;
+  return parseClassification(JSON.stringify(result), jobNames);
 }
 
 export function saveCache(
@@ -56,8 +58,8 @@ export function saveCache(
   classifications: Record<string, string>,
 ): void {
   const dir = join(repoRoot, CACHE_DIR);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(
+  checkStateDirectory(dir, true);
+  replaceState(
     cachePath(repoRoot),
     `${JSON.stringify({ hash: jobNamesHash(jobNames), jobs: classifications }, null, 2)}\n`,
   );
@@ -74,55 +76,52 @@ Jobs:
 Reply with ONLY a JSON object mapping each job name to "verify" or "infra". No markdown fences, no explanation. Example:
 {{"lint": "verify", "test:unit": "verify", "deploy:prod": "infra"}}`;
 
+export function readOnlyArgs(agent: string, prompt: string) {
+  return agent === "claude"
+    ? [
+        "-p",
+        prompt,
+        "--restricted",
+        "--strict-mcp-config",
+        "--tools",
+        "",
+        "--output-format",
+        "text",
+      ]
+    : [
+        "exec",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--sandbox",
+        "read-only",
+        "--web-search",
+        "disabled",
+        "-c",
+        'approval_policy="never"',
+        "--",
+        prompt,
+      ];
+}
+
 export async function classifyWithLLM(
   jobNames: string[],
   agent = "claude",
   repoRoot?: string,
+  signal?: AbortSignal,
 ): Promise<Record<string, string> | null> {
   const jobList = jobNames.map((n) => `- ${n}`).join("\n");
   const prompt = CLASSIFY_PROMPT.replace("{job_list}", jobList);
 
-  let output: string | null = null;
-  if (agent === "claude") output = await callClaude(prompt, repoRoot);
-  else if (agent === "codex") output = await callCodex(prompt, repoRoot);
-  else return null;
-
-  if (output === null) return null;
-  return parseClassification(output, jobNames);
-}
-
-async function callClaude(prompt: string, repoRoot?: string): Promise<string | null> {
-  const binary = "claude";
-  if (!which(binary)) return null;
-
-  try {
-    const result = await execa(binary, ["-p", prompt, "--output-format", "text"], {
-      cwd: repoRoot,
-      timeout: 30_000,
-      reject: false,
-    });
-    if (result.exitCode !== 0) return null;
-    return result.stdout.trim();
-  } catch {
-    return null;
-  }
-}
-
-async function callCodex(prompt: string, repoRoot?: string): Promise<string | null> {
-  const binary = "codex";
-  if (!which(binary)) return null;
-
-  try {
-    const result = await execa(binary, ["exec", prompt], {
-      cwd: repoRoot,
-      timeout: 30_000,
-      reject: false,
-    });
-    if (result.exitCode !== 0) return null;
-    return result.stdout.trim();
-  } catch {
-    return null;
-  }
+  if (!["claude", "codex"].includes(agent) || !which(agent)) return null;
+  const args = readOnlyArgs(agent, prompt);
+  const result = await runProcess(agent, args, {
+    cwd: repoRoot ?? process.cwd(),
+    signal,
+    timeoutMs: 30_000,
+  });
+  signal?.throwIfAborted();
+  if (result.exitCode !== 0) throw new Error(`Classifier failed: ${agent} exit ${result.exitCode}`);
+  return parseClassification(result.stdout, jobNames);
 }
 
 export function parseClassification(
@@ -152,10 +151,12 @@ export function parseClassification(
   if (typeof data !== "object" || data === null) return null;
 
   const parsed = data as Record<string, unknown>;
-  const result: Record<string, string> = {};
+  if (Array.isArray(parsed) || Object.keys(parsed).length !== new Set(jobNames).size) return null;
+  const result: Record<string, string> = Object.create(null);
   for (const name of jobNames) {
     const val = parsed[name];
-    result[name] = val === "verify" || val === "infra" ? val : "verify";
+    if (val !== "verify" && val !== "infra") return null;
+    result[name] = val;
   }
 
   return result;
@@ -172,15 +173,24 @@ function matchesAllowlist(jobName: string, allowlist: string[]): boolean {
   return false;
 }
 
+export function requireSelection(jobs: CIJob[], only: string[] | null) {
+  const missing = only?.filter(
+    (selector) => !jobs.some((job) => !job.skipReason && matchesAllowlist(job.name, [selector])),
+  );
+  if (missing?.length) throw new Error(`Requested jobs missing or blocked: ${missing.join(", ")}`);
+  if (!jobs.some((job) => !job.skipReason)) throw new Error("No runnable CI jobs");
+}
+
 export function applyFilter(
   jobs: CIJob[],
   cfg: FilterConfig,
   classifications: Record<string, string> | null = null,
 ): CIJob[] {
-  return jobs.map((job) => ({
-    ...job,
-    skipReason: computeSkipReason(job.name, cfg, classifications),
-  }));
+  return jobs.map((job) => {
+    const filtered = computeSkipReason(job.name, cfg, classifications);
+    if (!filtered && job.skipReason) throw new Error(`${job.name}: ${job.skipReason}`);
+    return { ...job, skipReason: filtered ?? job.skipReason };
+  });
 }
 
 function computeSkipReason(
@@ -192,11 +202,14 @@ function computeSkipReason(
     return `not in --jobs allowlist ${JSON.stringify(cfg.only)}`;
   }
   if (cfg.only === null && classifications) {
-    const label = classifications[name] ?? "verify";
+    const label = classifications[name];
+    if (label !== "verify" && label !== "infra") return "missing classification";
     if (label === "infra") return "infrastructure job (classified by LLM)";
   }
   if (cfg.exclude && cfg.exclude.length > 0 && matchesAllowlist(name, cfg.exclude)) {
     return `in exclude list ${JSON.stringify(cfg.exclude)}`;
   }
+  if (/^(?:deploy|publish|release|docker[-_:](?:build|push)|pages|upload|pulse)/i.test(name.trim()))
+    return "infrastructure job (protected)";
   return null;
 }

@@ -35,12 +35,12 @@ describe("RunReport", () => {
       expect(report.overallStatus).toBe("failed");
     });
 
-    it("returns passed when all jobs are skipped", () => {
+    it("returns failed when all jobs are skipped", () => {
       const report = new RunReport([
         result({ name: "deploy", status: "skipped" }),
         result({ name: "sync", status: "skipped" }),
       ]);
-      expect(report.overallStatus).toBe("passed");
+      expect(report.overallStatus).toBe("failed");
     });
 
     it("ignores skipped jobs when determining status", () => {

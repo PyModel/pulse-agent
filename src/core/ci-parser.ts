@@ -86,6 +86,45 @@ function normalizeScript(raw: unknown): string[] {
   });
 }
 
+function completeScript(raw: unknown): boolean {
+  const command = (v: unknown) => typeof v === "string" && v.trim().length > 0;
+  if (!Array.isArray(raw)) return command(raw);
+  return raw.every((v) => (Array.isArray(v) ? v.every(command) : command(v)));
+}
+
+function guardedField(block: Record<string, unknown>, fields: string[]) {
+  const key = fields.find((key) => Object.hasOwn(block, key));
+  return key ? `Unsupported CI field: ${key}` : null;
+}
+
+function gitlabLimitation(doc: Record<string, unknown>, block: Record<string, unknown>) {
+  const defaults = asRecord(doc.default) ?? {};
+  const global =
+    guardedField(doc, ["workflow", "include", "after_script", "variables", "services"]) ??
+    guardedField(defaults, ["before_script", "after_script", "services", "hooks"]);
+  if (global) return global;
+  const setup = Object.hasOwn(block, "before_script") ? block.before_script : doc.before_script;
+  if (setup !== undefined && !completeScript(setup)) return "Unsupported GitLab before_script";
+  if (!completeScript(block.script) || !normalizeScript(block.script).length)
+    return "Unsupported GitLab script";
+  return guardedField(block, [
+    "run",
+    "variables",
+    "rules",
+    "only",
+    "except",
+    "when",
+    "environment",
+    "trigger",
+    "extends",
+    "after_script",
+    "services",
+    "hooks",
+    "needs",
+    "parallel",
+  ]);
+}
+
 // ── GitLab CI ────────────────────────────────────────────────────────────
 
 function resolveGitlabStages(doc: Record<string, unknown>): string[] {
@@ -121,11 +160,12 @@ function buildGitlabJob(
   block: Record<string, unknown>,
   path: string,
   defaultImage: string | null,
-  topBeforeScript: string[],
+  doc: Record<string, unknown>,
 ): CIJob {
   const jobImage = extractImage(block.image) ?? defaultImage;
-  const beforeScript = normalizeScript(block.before_script);
-  const before = beforeScript.length > 0 ? beforeScript : topBeforeScript;
+  const before = normalizeScript(
+    Object.hasOwn(block, "before_script") ? block.before_script : doc.before_script,
+  );
   let script = normalizeScript(block.script);
   if (script.length === 0) script = normalizeScript(block.run);
   const stage = typeof block.stage === "string" ? block.stage : "test";
@@ -135,7 +175,7 @@ function buildGitlabJob(
     script: [...before, ...script],
     image: jobImage,
     sourceFile: path.split("/").pop() ?? "",
-    skipReason: null,
+    skipReason: gitlabLimitation(doc, block),
   };
 }
 
@@ -158,12 +198,11 @@ function parseGitlabCI(path: string): CIJob[] {
 
   const stagesOrder = resolveGitlabStages(doc);
   const defaultImage = resolveGitlabDefaultImage(doc);
-  const topBeforeScript = normalizeScript(doc.before_script);
   const rawJobs = extractGitlabRawJobs(doc);
 
   const byStage = new Map<string, CIJob[]>();
   for (const [name, block] of rawJobs) {
-    const job = buildGitlabJob(name, block, path, defaultImage, topBeforeScript);
+    const job = buildGitlabJob(name, block, path, defaultImage, doc);
     if (!stagesOrder.includes(job.stage)) stagesOrder.push(job.stage);
     if (!byStage.has(job.stage)) byStage.set(job.stage, []);
     byStage.get(job.stage)?.push(job);
@@ -199,6 +238,54 @@ function extractGithubImage(def: Record<string, unknown>): string | null {
   return null;
 }
 
+const unsupported = (field: string) => `Unsupported GitHub Actions field: ${field}`;
+function githubLimitation(
+  doc: Record<string, unknown>,
+  job: Record<string, unknown>,
+): string | null {
+  for (const block of [doc, job]) {
+    for (const key of [
+      "defaults",
+      "env",
+      "if",
+      "environment",
+      "strategy",
+      "services",
+      "container",
+      "needs",
+      "continue-on-error",
+      "timeout-minutes",
+    ]) {
+      if (Object.hasOwn(block, key)) return unsupported(key);
+    }
+  }
+  if (!Array.isArray(job.steps)) return unsupported("steps");
+  for (const step of job.steps) {
+    const reason = unsupportedStep(step);
+    if (reason) return reason;
+  }
+  return null;
+}
+function unsupportedStep(step: unknown) {
+  const fields = asRecord(step);
+  if (!fields) return unsupported("step");
+  for (const key of ["if", "working-directory", "env", "continue-on-error", "timeout-minutes"]) {
+    if (Object.hasOwn(fields, key)) return unsupported(key);
+  }
+  if ("shell" in fields && fields.shell !== "bash") return unsupported("shell");
+  if ("uses" in fields) {
+    if (
+      typeof fields.uses !== "string" ||
+      !/^actions\/checkout@/.test(fields.uses) ||
+      "with" in fields ||
+      "run" in fields
+    )
+      return unsupported("uses");
+  } else if (typeof fields.run !== "string" || fields.run.includes("${{"))
+    return unsupported("run");
+  return null;
+}
+
 function parseGithubWorkflow(path: string): CIJob[] {
   const data = loadYaml(path);
   if (typeof data !== "object" || data === null) return [];
@@ -222,7 +309,7 @@ function parseGithubWorkflow(path: string): CIJob[] {
       script,
       image: extractGithubImage(def),
       sourceFile: filename,
-      skipReason: null,
+      skipReason: githubLimitation(doc, def),
     });
   }
 
@@ -287,9 +374,10 @@ function pushBitbucketStep(
   stageLabel: string,
   step: Record<string, unknown>,
   fallbackIdx: number,
+  guard: string | null,
 ): void {
   const script = normalizeScript(step.script);
-  if (script.length === 0) return;
+  if (!Object.hasOwn(step, "script")) return;
 
   const name = typeof step.name === "string" ? step.name : `step-${fallbackIdx}`;
   let unique = name;
@@ -305,7 +393,10 @@ function pushBitbucketStep(
     script,
     image: extractImage(step.image) ?? ctx.defaultImage,
     sourceFile: ctx.filename,
-    skipReason: null,
+    skipReason:
+      guard ??
+      guardedField(step, BITBUCKET_GUARDS) ??
+      (completeScript(step.script) && script.length ? null : "Unsupported Bitbucket script"),
   });
 }
 
@@ -323,6 +414,16 @@ function collectEntrySteps(
   return { label: stageLabel, steps: [] };
 }
 
+const BITBUCKET_GUARDS = [
+  "condition",
+  "trigger",
+  "deployment",
+  "environment",
+  "after-script",
+  "services",
+  "runs-on",
+];
+
 function walkPipelineList(ctx: BitbucketContext, stageLabel: string, list: unknown): void {
   if (!Array.isArray(list)) return;
   let idx = 0;
@@ -330,8 +431,9 @@ function walkPipelineList(ctx: BitbucketContext, stageLabel: string, list: unkno
     const rec = asRecord(entry);
     if (!rec) continue;
     const { label, steps } = collectEntrySteps(rec, stageLabel);
+    const guard = guardedField(asRecord(rec.stage ?? rec.parallel) ?? {}, BITBUCKET_GUARDS);
     for (const step of steps) {
-      pushBitbucketStep(ctx, label, step, idx++);
+      pushBitbucketStep(ctx, label, step, idx++, guard);
     }
   }
 }

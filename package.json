@@ -1,7 +1,7 @@
 {
   "name": "pulse-agent",
   "version": "0.1.0",
-  "description": "Skill-first local CI runner -- run your CI jobs locally and fix failures with AI",
+  "description": "Local CI, verified repairs and pull request readiness",
   "type": "module",
   "bin": {
     "pulse": "dist/cli.js"
@@ -14,16 +14,36 @@
       "types": "./dist/index.d.ts"
     }
   },
-  "files": ["dist"],
+  "files": [
+    "dist",
+    "vendor/pr-shepherd/bin",
+    "vendor/pr-shepherd/package.json",
+    "vendor/pr-shepherd/LICENSE",
+    "vendor/pr-shepherd/pr-shepherd.schema.json",
+    "vendor/autonomous-pr/scripts/gate.py",
+    "vendor/autonomous-pr/LICENSE",
+    "vendor/autonomous-pr/assets",
+    "vendor/autonomous-pr/references",
+    "skills/pulse",
+    "docs",
+    "CONTRIBUTING.md",
+    "vendor/pr-shepherd/plugins",
+    "vendor/pr-shepherd/docs",
+    "vendor/autonomous-pr/SKILL.md"
+  ],
   "scripts": {
-    "build": "tsup",
+    "build": "cd vendor/pr-shepherd && pnpm run build && cd ../.. && tsup",
     "dev": "tsup --watch",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "lint": "biome check .",
+    "lint": "node scripts/size.mjs && biome check .",
     "format": "biome format --write .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "setup:pr": "cd vendor/pr-shepherd && pnpm install --ignore-scripts --frozen-lockfile && pnpm run build",
+    "test:pr": "node scripts/test-pr.mjs",
+    "verify": "bun run setup:pr && bun run lint && bun run typecheck && bun run test && bun run test:stress && bun run build && node scripts/check-package.mjs && bun run test:pr",
+    "test:stress": "bun tests/core/process-stress.ts"
   },
   "keywords": [
     "ci",
@@ -41,14 +61,20 @@
   ],
   "license": "MIT",
   "engines": {
-    "bun": ">=1.0.0"
+    "bun": ">=1.0.0",
+    "node": ">=24"
   },
   "dependencies": {
     "@opentui/core": "^0.1.98",
     "commander": "^13.0.0",
     "execa": "^9.0.0",
     "js-yaml": "^4.1.0",
-    "zod": "^3.24.0"
+    "zod": "4.6.7",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "hook-harness": "0.10.1",
+    "picomatch": "4.0.7",
+    "undici": "8.14.1",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.0",

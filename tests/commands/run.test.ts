@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { execSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -33,7 +33,43 @@ describe("runRunCommand", () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  it("returns 0 when no CI config found", async () => {
+  it("refuses headless work when another repair owns the repository", async () => {
+    writeFileSync(join(tmp, ".gitlab-ci.yml"), "unit:\n  script: ['touch ran']\n");
+    writeFileSync(join(tmp, ".pulse.lock"), String(process.pid));
+    expect(
+      await runRunCommand({
+        agent: "codex",
+        repo: tmp,
+        jobs: "unit",
+        output: "json",
+        watch: false,
+        debounce: 0,
+        dryRun: false,
+        failFast: false,
+      }),
+    ).toBe(2);
+    expect(existsSync(join(tmp, "ran"))).toBe(false);
+    expect(existsSync(join(tmp, ".pulse.lock"))).toBe(true);
+  });
+
+  it("does not claim a partial selection passed", async () => {
+    writeFileSync(join(tmp, ".gitlab-ci.yml"), "lint:\n  script: ['touch ran']\n");
+    await expect(
+      runRunCommand({
+        agent: "codex",
+        repo: tmp,
+        jobs: "lint,test",
+        output: "json",
+        watch: false,
+        debounce: 0,
+        dryRun: false,
+        failFast: false,
+      }),
+    ).rejects.toThrow("test");
+    expect(existsSync(join(tmp, "ran"))).toBe(false);
+  });
+
+  it("returns 2 when no CI config found", async () => {
     const code = await runRunCommand({
       agent: "claude",
       repo: tmp,
@@ -41,11 +77,12 @@ describe("runRunCommand", () => {
       output: "text",
       dryRun: false,
       failFast: false,
-      push: true,
+      push: false,
       watch: false,
       debounce: 3.0,
     });
-    expect(code).toBe(0);
+    expect(code).toBe(2);
+    expect(existsSync(join(tmp, ".gitignore"))).toBe(false);
   });
 
   it("dry-run lists jobs without executing", async () => {

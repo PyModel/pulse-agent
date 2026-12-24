@@ -4,6 +4,7 @@ import { Command } from "commander";
 import { runDoctorCommand } from "./commands/doctor.js";
 import { runGenerateCommand } from "./commands/generate.js";
 import { runHistoryCommand } from "./commands/history.js";
+import { registerPr } from "./commands/pr.js";
 import { runRunCommand } from "./commands/run.js";
 import { VERSION } from "./version.js";
 
@@ -11,8 +12,10 @@ const program = new Command();
 
 program
   .name("pulse")
-  .description("Run your CI jobs locally. Fix failures with AI.")
+  .description("Run local CI, repair failures and check PR readiness.")
   .version(VERSION);
+
+registerPr(program);
 
 program
   .command("run")
@@ -28,7 +31,7 @@ program
     },
   )
   .option("--repo <path>", "Repository root path", ".")
-  .option("--max-attempts <n>", "Maximum fix attempts per job", (v) => Number.parseInt(v, 10), 3)
+  .option("--max-attempts <n>", "Maximum runs per job including verification", (v) => Number(v), 3)
   .option("--output <format>", "Output format", "text")
   .option("--dry-run", "List runnable jobs without executing them", false)
   .option(
@@ -37,12 +40,19 @@ program
     false,
   )
   .option("--jobs <list>", "Comma-separated allowlist of job names to run")
-  .option("--no-push", "Commit fixes locally but skip pushing to remote")
+  .option("--commit", "Commit verified fixes locally", false)
+  .option(
+    "--fix-path <paths...>",
+    "Exact repository-relative files authorized for automatic commit or push",
+  )
+  .option("--push", "Push verified fixes after a successful run")
+  .option("--watch-fix", "Enable local fixes in watch mode", false)
+  .option("--no-push", "Disable pushing fixes")
   .option("--watch", "Watch mode: re-run on file changes", false)
   .option(
     "--debounce <seconds>",
     "Seconds of quiet before re-running in watch mode",
-    (v) => Number.parseFloat(v),
+    (v) => Number(v),
     30,
   )
   .action(async (agent, opts, cmd) => {
@@ -59,7 +69,10 @@ program
       failFast: opts.failFast,
       jobs: opts.jobs,
       push: fromCli("push", opts.push),
+      commit: opts.commit,
+      fixPaths: opts.fixPath,
       watch: opts.watch,
+      watchFix: opts.watchFix,
       debounce: opts.debounce,
     });
     process.exit(code);

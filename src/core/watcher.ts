@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
+  closeSync,
+  fstatSync,
+  ftruncateSync,
+  linkSync,
+  lstatSync,
+  openSync,
   readFileSync,
   readdirSync,
-  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { join, relative } from "node:path";
 import { registerRelease } from "./lock-signals.js";
@@ -88,22 +94,24 @@ function scanDirectory(
   snap: Map<string, [number, number]>,
   stack: string[],
 ): void {
-  let entries: string[];
-  try {
-    entries = readdirSync(dir);
-  } catch {
-    return;
-  }
+  const entries = watchEntries(dir, repoRoot);
   for (const name of entries) {
+    if (isIgnoredPart(name) && !isTrackedFile(name)) continue;
     const full = join(dir, name);
-    try {
-      const st = statSync(full);
-      if (st.isDirectory()) {
-        if (!isIgnoredPart(name)) stack.push(full);
-      } else if (st.isFile() && isTrackedFile(name)) {
-        snap.set(relative(repoRoot, full), [st.mtimeMs, st.size]);
-      }
-    } catch {}
+    const st = lstatSync(full, { throwIfNoEntry: false });
+    if (!st) continue;
+    if (st.isDirectory() && !isIgnoredPart(name)) stack.push(full);
+    else if (st.isFile() && isTrackedFile(name))
+      snap.set(relative(repoRoot, full), [st.mtimeMs, st.size]);
+  }
+}
+
+function watchEntries(dir: string, repoRoot: string) {
+  try {
+    return readdirSync(dir);
+  } catch (error) {
+    if (dir === repoRoot || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return [];
   }
 }
 
@@ -140,8 +148,19 @@ function snapshotsEqual(
   return true;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(new AbortedError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+  });
 }
 
 export class AbortedError extends Error {
@@ -155,10 +174,21 @@ export async function waitForChangeThenIdle(
   repoRoot: string,
   config?: Partial<WatchConfig>,
   signal?: AbortSignal,
+  beforeRun?: ReturnType<typeof fileSnapshot>,
 ): Promise<void> {
   const cfg = { ...DEFAULT_WATCH_CONFIG, ...config };
-  const baseline = fileSnapshot(repoRoot);
-  let current = baseline;
+  if (signal?.aborted) throw new AbortedError();
+  if (
+    !Number.isFinite(cfg.pollInterval) ||
+    cfg.pollInterval < 0.001 ||
+    cfg.pollInterval * 1000 > 2147483647 ||
+    !Number.isFinite(cfg.debounceSeconds) ||
+    cfg.debounceSeconds < 0
+  ) {
+    throw new RangeError("Invalid watch interval or debounce");
+  }
+  let current = fileSnapshot(repoRoot);
+  const baseline = beforeRun ?? current;
 
   const checkAbort = () => {
     if (signal?.aborted) throw new AbortedError();
@@ -167,16 +197,17 @@ export async function waitForChangeThenIdle(
   // Phase 1: wait for any change
   while (snapshotsEqual(current, baseline)) {
     checkAbort();
-    await sleep(cfg.pollInterval * 1000);
+    await sleep(cfg.pollInterval * 1000, signal);
     checkAbort();
     current = fileSnapshot(repoRoot);
   }
 
   // Phase 2: wait for quiet
+  if (!cfg.debounceSeconds) return;
   let lastChangeTs = performance.now();
   while (true) {
     checkAbort();
-    await sleep(cfg.pollInterval * 1000);
+    await sleep(cfg.pollInterval * 1000, signal);
     checkAbort();
     const newSnap = fileSnapshot(repoRoot);
     if (!snapshotsEqual(newSnap, current)) {
@@ -195,14 +226,7 @@ export async function waitForChangeThenIdle(
 // ============================================================================
 
 const HEARTBEAT_INTERVAL_MS = 5_000;
-const HEARTBEAT_STALE_MS = 30_000;
-const TERM_GRACE_MS = 2_000;
-const KILL_GRACE_MS = 1_000;
-const LEGACY_STALE_AGE_MS = 600_000;
 const LOCKFILE_NAME = ".pulse.lock";
-const LOCKFILE_TMP = ".pulse.lock.tmp";
-const PULSE_CMDLINE_RE = /(?:^|[\/\s])(?:node|bun)\b.*\bpulse\b|(?:^|[\/\s])pulse(?:\s|$)/;
-
 export class LockAcquireError extends Error {
   constructor(message: string) {
     super(message);
@@ -216,6 +240,7 @@ export interface LockfileV1 {
   cmdline: string;
   startedAt: number;
   heartbeatAt: number;
+  owner?: string;
 }
 
 type ParsedLockfile =
@@ -239,6 +264,7 @@ export interface PulseLockOptions {
   killGraceMs?: number;
   legacyStaleAgeMs?: number;
   registerSignals?: boolean;
+  onError?: (error: Error) => void;
 }
 
 function pidAlive(pid: number): boolean {
@@ -248,47 +274,9 @@ function pidAlive(pid: number): boolean {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ESRCH") return false;
-    // EPERM => process exists but we can't signal it. The decision layer
-    // still must verify cmdline before treating this as a live peer.
     if (code === "EPERM") return true;
-    return false;
+    throw err;
   }
-}
-
-function probeCmdline(pid: number): string | null {
-  try {
-    const raw = readFileSync(`/proc/${pid}/cmdline`, "utf-8");
-    const joined = raw.replace(/\0+$/, "").replace(/\0/g, " ").trim();
-    if (joined.length > 0) return joined;
-  } catch {
-    // fall through to ps
-  }
-  try {
-    const out = execFileSync("ps", ["-p", String(pid), "-o", "command="], {
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const trimmed = out.trim();
-    if (trimmed.length > 0) return trimmed;
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
-function defaultSignaler(pid: number, sig: NodeJS.Signals | 0): void {
-  try {
-    process.kill(pid, sig);
-  } catch {
-    // swallow; caller interprets via pidAlive polling
-  }
-}
-
-function sleepSyncMs(ms: number): void {
-  if (ms <= 0) return;
-  const buf = new SharedArrayBuffer(4);
-  const view = new Int32Array(buf);
-  Atomics.wait(view, 0, 0, ms);
 }
 
 export function parseLockfile(path: string): ParsedLockfile {
@@ -304,7 +292,9 @@ export function parseLockfile(path: string): ParsedLockfile {
         obj &&
         typeof obj === "object" &&
         obj.version === 1 &&
-        typeof obj.pid === "number" &&
+        Number.isInteger(obj.pid) &&
+        obj.pid > 0 &&
+        obj.pid <= 2147483647 &&
         typeof obj.cmdline === "string" &&
         typeof obj.startedAt === "number" &&
         typeof obj.heartbeatAt === "number"
@@ -318,14 +308,8 @@ export function parseLockfile(path: string): ParsedLockfile {
   }
   // Legacy plain integer.
   const n = Number.parseInt(trimmed, 10);
-  if (Number.isFinite(n) && String(n) === trimmed) {
-    let mtime = 0;
-    try {
-      mtime = statSync(path).mtimeMs;
-    } catch {
-      // best effort; treat as very old
-    }
-    return { kind: "legacy", pid: n, mtime };
+  if (n > 0 && n <= 2147483647 && String(n) === trimmed) {
+    return { kind: "legacy", pid: n, mtime: statSync(path).mtimeMs };
   }
   return { kind: "malformed" };
 }
@@ -340,212 +324,189 @@ interface DecideDeps {
 
 export function decide(
   parsed: ParsedLockfile,
-  deps: DecideDeps,
-): "reclaim" | "terminate" | "block" {
-  if (parsed.kind === "malformed" || parsed.kind === "empty") return "reclaim";
-
-  if (parsed.kind === "legacy") {
-    if (!deps.pidAlive(parsed.pid)) return "reclaim";
-    const cmd = deps.probeCmdline(parsed.pid);
-    if (cmd !== null && !PULSE_CMDLINE_RE.test(cmd)) return "reclaim";
-    if (deps.now() - parsed.mtime > deps.legacyStaleAgeMs) return "reclaim";
-    return "block";
-  }
-
-  // v1
-  const d = parsed.data;
-  if (!deps.pidAlive(d.pid)) return "reclaim";
-  const cmd = deps.probeCmdline(d.pid);
-  if (cmd !== null) {
-    if (!PULSE_CMDLINE_RE.test(cmd) && cmd !== d.cmdline) return "reclaim";
-  }
-  if (deps.now() - d.heartbeatAt > deps.heartbeatStaleMs) return "terminate";
-  return "block";
+  deps: Pick<DecideDeps, "pidAlive"> & Partial<DecideDeps>,
+): "reclaim" | "block" {
+  // Staleness, command lines and PIDs cannot prove ownership of a live process.
+  if (parsed.kind === "empty" || parsed.kind === "malformed") return "block";
+  const pid = parsed.kind === "legacy" ? parsed.pid : parsed.data.pid;
+  return deps.pidAlive(pid) ? "block" : "reclaim";
 }
 
-interface TerminateDeps {
-  pidAlive: PidChecker;
-  signal: Signaler;
-  termGraceMs: number;
-  killGraceMs: number;
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
-function terminateHung(pid: number, deps: TerminateDeps): void {
-  deps.signal(pid, "SIGTERM");
-  let waited = 0;
-  while (waited < deps.termGraceMs) {
-    if (!deps.pidAlive(pid)) return;
-    sleepSyncMs(200);
-    waited += 200;
-  }
-  deps.signal(pid, "SIGKILL");
-  waited = 0;
-  while (waited < deps.killGraceMs) {
-    if (!deps.pidAlive(pid)) return;
-    sleepSyncMs(200);
-    waited += 200;
-  }
-  throw new LockAcquireError(buildTerminationFailedMessage(pid));
-}
-
-function buildBlockMessage(pid: number): string {
-  return `Another Pulse watch is already running (pid ${pid}).`;
-}
-
-function buildTerminationFailedMessage(pid: number): string {
-  return `Could not terminate hung Pulse (pid ${pid}) after SIGTERM+SIGKILL. Check process ownership and system state.`;
-}
-
-function safeUnlink(path: string): void {
-  try {
-    unlinkSync(path);
-  } catch {
-    // ignore
-  }
+function sameFile(path: string, expected: { dev: number; ino: number }): boolean {
+  const actual = lstatSync(path, { throwIfNoEntry: false });
+  return !!actual && actual.isFile() && actual.dev === expected.dev && actual.ino === expected.ino;
 }
 
 export class PulseLock {
   private readonly path: string;
-  private readonly tmpPath: string;
-  private readonly opts: Required<Omit<PulseLockOptions, "registerSignals">> & {
-    registerSignals: boolean;
-  };
-  private heartbeatTimer: NodeJS.Timeout | null = null;
-  private released = false;
+  private fd: number | null = null;
   private lastState: LockfileV1 | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
   private unregisterSignals: (() => void) | null = null;
+  private readonly now: () => number;
+  private failure: Error | null = null;
 
-  constructor(repoRoot: string, opts: PulseLockOptions = {}) {
+  constructor(
+    repoRoot: string,
+    private readonly opts: PulseLockOptions = {},
+  ) {
     this.path = join(repoRoot, LOCKFILE_NAME);
-    this.tmpPath = join(repoRoot, LOCKFILE_TMP);
-    this.opts = {
-      now: opts.now ?? Date.now,
-      pidAlive: opts.pidAlive ?? pidAlive,
-      probeCmdline: opts.probeCmdline ?? probeCmdline,
-      signal: opts.signal ?? defaultSignaler,
-      heartbeatIntervalMs: opts.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS,
-      heartbeatStaleMs: opts.heartbeatStaleMs ?? HEARTBEAT_STALE_MS,
-      termGraceMs: opts.termGraceMs ?? TERM_GRACE_MS,
-      killGraceMs: opts.killGraceMs ?? KILL_GRACE_MS,
-      legacyStaleAgeMs: opts.legacyStaleAgeMs ?? LEGACY_STALE_AGE_MS,
-      registerSignals: opts.registerSignals ?? true,
-    };
+    this.now = opts.now ?? Date.now;
   }
 
   acquire(): void {
-    const maxIterations = 16;
-    for (let i = 0; i < maxIterations; i++) {
-      try {
-        this.writeFresh();
-        this.released = false;
-        this.startHeartbeat();
-        if (this.opts.registerSignals) {
-          this.unregisterSignals = registerRelease(() => this.release());
-        }
-        return;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== "EEXIST") throw err;
-      }
-
-      let parsed: ParsedLockfile;
-      try {
-        parsed = parseLockfile(this.path);
-      } catch {
-        // File vanished between EEXIST and read; loop and try to create again.
-        continue;
-      }
-
-      const decision = decide(parsed, {
-        now: this.opts.now,
-        pidAlive: this.opts.pidAlive,
-        probeCmdline: this.opts.probeCmdline,
-        heartbeatStaleMs: this.opts.heartbeatStaleMs,
-        legacyStaleAgeMs: this.opts.legacyStaleAgeMs,
-      });
-
-      if (decision === "reclaim") {
-        safeUnlink(this.path);
-        continue;
-      }
-      if (decision === "terminate") {
-        const holderPid = parsed.kind === "v1" ? parsed.data.pid : 0;
-        terminateHung(holderPid, {
-          pidAlive: this.opts.pidAlive,
-          signal: this.opts.signal,
-          termGraceMs: this.opts.termGraceMs,
-          killGraceMs: this.opts.killGraceMs,
-        });
-        safeUnlink(this.path);
-        continue;
-      }
-      // block
-      const holderPid =
-        parsed.kind === "v1" ? parsed.data.pid : parsed.kind === "legacy" ? parsed.pid : 0;
-      throw new LockAcquireError(buildBlockMessage(holderPid));
-    }
-    throw new LockAcquireError("Pulse could not acquire the watch lock after repeated attempts.");
-  }
-
-  release(): void {
-    if (this.released) return;
-    this.released = true;
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
-    try {
-      const parsed = parseLockfile(this.path);
-      if (parsed.kind === "v1" && parsed.data.pid === process.pid) {
-        safeUnlink(this.path);
-      } else if (parsed.kind === "legacy" && parsed.pid === process.pid) {
-        safeUnlink(this.path);
-      }
-    } catch {
-      // file gone or unreadable; nothing to do
-    }
-    if (this.unregisterSignals) {
-      try {
-        this.unregisterSignals();
-      } catch {
-        // ignore
-      }
-      this.unregisterSignals = null;
-    }
-  }
-
-  private writeFresh(): void {
-    const cmdline = this.opts.probeCmdline(process.pid) ?? process.argv.join(" ");
-    const now = this.opts.now();
-    const body: LockfileV1 = {
-      version: 1,
+    if (this.fd !== null) throw new LockAcquireError("Pulse lock already held");
+    const owner = randomUUID();
+    const tmp = `${this.path}.${owner}`;
+    const now = this.now();
+    const body = {
+      version: 1 as const,
       pid: process.pid,
-      cmdline,
+      owner,
+      cmdline: "pulse run --watch",
       startedAt: now,
       heartbeatAt: now,
     };
-    writeFileSync(this.path, JSON.stringify(body), { flag: "wx" });
-    this.lastState = body;
+    const fd = openSync(tmp, "wx+", 0o600);
+    try {
+      try {
+        writeFileSync(fd, JSON.stringify(body));
+        this.publish(tmp);
+        this.fd = fd;
+        this.lastState = body;
+        this.failure = null;
+      } finally {
+        if (sameFile(tmp, fstatSync(fd))) unlinkSync(tmp);
+      }
+      if (this.opts.registerSignals !== false)
+        this.unregisterSignals = registerRelease(() => this.release());
+      this.heartbeatTimer = setInterval(
+        () => this.tick(),
+        this.opts.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS,
+      );
+      this.heartbeatTimer.unref();
+    } catch (error) {
+      if (this.fd === null) closeSync(fd);
+      else this.release();
+      throw error;
+    }
   }
 
-  private startHeartbeat(): void {
-    const tick = () => {
-      if (this.released || !this.lastState) return;
-      const body: LockfileV1 = {
-        ...this.lastState,
-        heartbeatAt: this.opts.now(),
-      };
+  private publish(tmp: string): void {
+    for (let attempt = 0; attempt < 16; attempt++) {
       try {
-        writeFileSync(this.tmpPath, JSON.stringify(body));
-        renameSync(this.tmpPath, this.path);
-        this.lastState = body;
-      } catch {
-        // next tick retries
+        // Publish a complete record without overwriting another contender.
+        linkSync(tmp, this.path);
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
-    };
-    this.heartbeatTimer = setInterval(tick, this.opts.heartbeatIntervalMs);
-    if (typeof this.heartbeatTimer.unref === "function") {
-      this.heartbeatTimer.unref();
+      this.recover(tmp);
+    }
+    throw new LockAcquireError("Watch lock contention");
+  }
+
+  private recover(tmp: string): void {
+    const stat = lstatSync(this.path, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (!stat.isFile()) throw new LockAcquireError("Unsafe watch lock type");
+    let parsed: ParsedLockfile;
+    try {
+      parsed = parseLockfile(this.path);
+    } catch (error) {
+      if (isMissing(error)) return;
+      throw error;
+    }
+    if (decide(parsed, { pidAlive: this.opts.pidAlive ?? pidAlive }) === "block") {
+      const pid =
+        parsed.kind === "v1" ? parsed.data.pid : parsed.kind === "legacy" ? parsed.pid : null;
+      throw new LockAcquireError(
+        pid
+          ? `Another Pulse watch is already running (pid ${pid}).`
+          : "Unknown lock owner. Inspect the watch lock before retrying.",
+      );
+    }
+    this.removeStale(tmp, stat, parsed);
+  }
+
+  private removeStale(
+    tmp: string,
+    stat: { dev: number; ino: number },
+    parsed: ParsedLockfile,
+  ): void {
+    // Only one contender may remove this stale inode. A replacement has its own identity.
+    const guard = `${this.path}.reclaim.${stat.dev}.${stat.ino}`;
+    try {
+      linkSync(tmp, guard);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST")
+        throw new LockAcquireError(
+          "Watch lock recovery in progress. Inspect the recovery guard if it persists.",
+        );
+      throw error;
+    }
+    try {
+      if (
+        sameFile(this.path, stat) &&
+        JSON.stringify(parseLockfile(this.path)) === JSON.stringify(parsed)
+      )
+        unlinkSync(this.path);
+    } finally {
+      if (sameFile(guard, lstatSync(tmp))) unlinkSync(guard);
+    }
+  }
+
+  private ownsLock(): boolean {
+    if (this.fd === null || !this.lastState || !sameFile(this.path, fstatSync(this.fd)))
+      return false;
+    const parsed = parseLockfile(this.path);
+    return (
+      parsed.kind === "v1" &&
+      parsed.data.owner === this.lastState.owner &&
+      parsed.data.pid === process.pid
+    );
+  }
+
+  assertHeld(): void {
+    if (this.failure) throw this.failure;
+    if (!this.ownsLock()) throw new LockAcquireError("Watch lock ownership lost");
+  }
+
+  private tick(): void {
+    if (this.fd === null || !this.lastState) return;
+    try {
+      this.assertHeld();
+      const body = { ...this.lastState, heartbeatAt: this.now() };
+      const bytes = Buffer.from(JSON.stringify(body));
+      if (writeSync(this.fd, bytes, 0, bytes.length, 0) !== bytes.length)
+        throw new Error("Partial heartbeat write");
+      ftruncateSync(this.fd, bytes.length);
+      this.lastState = body;
+    } catch (error) {
+      if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+      this.failure = error instanceof Error ? error : new Error(String(error));
+      if (this.opts.onError) this.opts.onError(this.failure);
+      else console.error("Pulse watch heartbeat failed:", this.failure.message);
+    }
+  }
+
+  release(): void {
+    if (this.fd === null) return;
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+    this.unregisterSignals?.();
+    this.unregisterSignals = null;
+    try {
+      if (this.ownsLock()) unlinkSync(this.path);
+    } finally {
+      const fd = this.fd;
+      this.fd = null;
+      this.lastState = null;
+      closeSync(fd);
     }
   }
 }
