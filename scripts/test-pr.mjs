@@ -1,12 +1,14 @@
 import { spawnSync } from "node:child_process";
 import { lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 
 // Some upstream fixtures intentionally retain state for subsequent commands.
 // Isolate the entire suite, including any state left by a failed test.
 const dir = mkdtempSync(join(realpathSync(tmpdir()), "pulse-tests-"));
 const original = lstatSync(dir);
+// Leave CPU headroom for subprocesses and the local HTTP fixtures.
+const workers = Math.max(1, Math.min(8, Math.floor(availableParallelism() / 2)));
 function run(cmd, args, cwd) {
   const result = spawnSync(cmd, args, {
     cwd,
@@ -22,7 +24,7 @@ try {
   run("python3", ["-B", "-m", "unittest", "discover", "-s", "tests"], "vendor/autonomous-pr");
   run(
     process.execPath,
-    ["node_modules/vitest/vitest.mjs", "run", "--maxWorkers=4"],
+    ["node_modules/vitest/vitest.mjs", "run", `--maxWorkers=${workers}`],
     "vendor/pr-shepherd",
   );
 } catch (error) {

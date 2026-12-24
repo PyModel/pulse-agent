@@ -50,3 +50,13 @@ The candidate is the source tree committed with this record. The last change aft
 Ten warm CLI invocations of the same single echo job yielded median wall times of 56.2 ms before and 49.6 ms after. Median maximum resident sizes were 63,242,240 and 56,107,008 bytes. Median CPU times were 70 and 55 ms. This sample does not predict remote latency, API consumption or repository-scale performance.
 
 Temporary installations and the detached case-sensitive test image were moved to Trash. The next action for live validation is to identify the target repository, PR, trusted policy and applicable authority. Preserve the local branch pending a verified publication destination.
+
+## Default verification speed and integration
+
+The worktree was clean at `4ffc924` before this follow-up. The owner authorized merging the consolidated fixes into local `main`. The source snapshot has no remote. Only the two local task commits are in the merge range.
+
+On an 18-core host, two consecutive runs of `/usr/bin/time -p bun run verify` on the same case-sensitive temporary volume took 76.30 s and 52.06 s. The second run reduced elapsed time by 31.8%. This is a paired observation on this host. Compare the same hardware, storage and checks when retuning.
+
+- Build Shepherd once during setup on every verification run. Build the Pulse bundle after the tests. Standalone `bun run build` still rebuilds both engines.
+- Allocate half of available CPU parallelism to Shepherd workers, with a minimum of one and a maximum of eight. Retain subprocess headroom, worker isolation and all original deadlines.
+- PASS for both runs. Compared all 994 Vitest file names and per-file counts, the Python suite, process stress totals and package counts. Each run had 11,863 passes and the same two upstream skips. Standalone build and package checks passed again. No cached test result replaces a check.

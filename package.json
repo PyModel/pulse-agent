@@ -32,7 +32,8 @@
     "vendor/autonomous-pr/SKILL.md"
   ],
   "scripts": {
-    "build": "cd vendor/pr-shepherd && pnpm run build && cd ../.. && tsup",
+    "build": "cd vendor/pr-shepherd && pnpm run build && cd ../.. && bun run build:pulse",
+    "build:pulse": "tsup",
     "dev": "tsup --watch",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -42,7 +43,7 @@
     "typecheck": "tsc --noEmit",
     "setup:pr": "cd vendor/pr-shepherd && pnpm install --ignore-scripts --frozen-lockfile && pnpm run build",
     "test:pr": "node scripts/test-pr.mjs",
-    "verify": "bun run setup:pr && bun run lint && bun run typecheck && bun run test && bun run test:stress && bun run build && node scripts/check-package.mjs && bun run test:pr",
+    "verify": "bun run setup:pr && bun run lint && bun run typecheck && bun run test && bun run test:stress && bun run build:pulse && node scripts/check-package.mjs && bun run test:pr",
     "test:stress": "bun tests/core/process-stress.ts"
   },
   "keywords": [
