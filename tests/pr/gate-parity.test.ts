@@ -586,4 +586,45 @@ print(json.dumps(out))
       expect(ts, `Mismatch on differential vector #${i}`).toEqual(py);
     }
   });
+
+  it("matches Python gate.py on symlink-plus-parent traversal and null bytes", () => {
+    const base = mkdtempSync(join(tmpdir(), "pulse-symlink-parity-"));
+    const repo = join(base, "repo");
+    const outside = join(base, "outside");
+    try {
+      mkdirSync(join(repo, "sub", "deep", "leaf"), { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(repo, "POLICY.md"), "# root policy\n");
+      writeFileSync(join(repo, "sub", "deep", "POLICY.md"), "# deep policy\n");
+      writeFileSync(join(outside, "secret.txt"), "secret\n");
+      symlinkSync(outside, join(repo, "escape"));
+      symlinkSync(join("sub", "deep", "leaf"), join(repo, "shortcut"));
+
+      // Escape symlink followed by '..' must fail closed identically to Python os.path.realpath
+      const pyEscape = spawnSync(
+        "python3",
+        ["-I", "-B", GATE_PY, "policy-chain", "--root", repo, "escape/../secret.txt"],
+        { encoding: "utf8" },
+      );
+      expect(pyEscape.status).toBe(2);
+      expect(() => policyChain(repo, ["escape/../secret.txt"])).toThrow(/outside/);
+
+      // Internal symlink followed by '..' must resolve sub/deep/POLICY.md identically to Python
+      const pyShortcut = spawnSync(
+        "python3",
+        ["-I", "-B", GATE_PY, "policy-chain", "--root", repo, "shortcut/../file.ts"],
+        { encoding: "utf8" },
+      );
+      expect(pyShortcut.status, pyShortcut.stderr).toBe(0);
+      const pyChain = JSON.parse(pyShortcut.stdout).paths["shortcut/../file.ts"];
+      const tsChain = policyChain(repo, ["shortcut/../file.ts"]).paths["shortcut/../file.ts"];
+      expect(tsChain).toEqual(["sub/deep/POLICY.md", "POLICY.md"]);
+      expect(tsChain).toEqual(pyChain);
+
+      // Null byte paths fail closed
+      expect(() => policyChain(repo, ["a\0b.ts"])).toThrow(/null byte/);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });

@@ -177,7 +177,19 @@ it("does not let job selection admit publication jobs", () => {
     "pages",
     "pulse",
     "upload",
+    "ci.yml:deploy",
+    "release.yml:publish",
   ]) {
     expect(applyFilter([job(name)], { only: [name] })[0]?.skipReason).toBeTruthy();
   }
+});
+
+it("matches workflow-qualified jobs against unqualified exclude rules without misclassifying workflow filenames", () => {
+  const jobs = [job("ci.yml:build"), job("release.yml:build")];
+  const excluded = applyFilter(jobs, { only: null, exclude: ["build"] });
+  expect(excluded.every((j) => j.skipReason?.includes("exclude"))).toBe(true);
+
+  const selected = applyFilter(jobs, { only: ["release.yml:build"] });
+  expect(selected[0]?.skipReason).toContain("allowlist");
+  expect(selected[1]?.skipReason).toBeNull();
 });

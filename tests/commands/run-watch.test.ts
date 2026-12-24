@@ -104,3 +104,27 @@ it("runs watch jobs once without a fixer by default", async () => {
   expect(mock.markDone.mock.calls[0]?.[0]?.jobs[0]?.attempts).toBe(1);
   expect(mock.markDone.mock.calls[0]?.[2]).toBe(false);
 });
+it("skips history recording when interactive Ctrl+C aborts an in-flight run", async () => {
+  let abortRun: (() => void) | null = null;
+  mock.setOnAbort.mockImplementation((fn: (() => void) | null) => {
+    abortRun = fn;
+  });
+  vi.spyOn(Runner.prototype, "run").mockImplementationOnce(async (_jobs, _dryRun, signal) => {
+    abortRun?.();
+    expect(signal?.aborted).toBe(true);
+    return new RunReport([
+      {
+        name: "lint",
+        status: "not_run",
+        attempts: 1,
+        driver: null,
+        errorLog: "",
+        skipReason: "aborted",
+        filesModified: false,
+      },
+    ]);
+  });
+  expect(await run()).toBe(130);
+  expect(mock.markDone).toHaveBeenCalledTimes(1);
+  expect(existsSync(join(root, ".pulse", "history-head.json"))).toBe(false);
+});

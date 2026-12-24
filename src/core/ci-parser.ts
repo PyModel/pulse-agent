@@ -41,7 +41,31 @@ export function parseCIConfig(repoRoot: string, platform: CIPlatform = "unknown"
   if (platform === "bitbucket" || platform === "unknown") {
     collectBitbucket(repoRoot, jobs);
   }
-  return jobs;
+  return disambiguateDuplicateJobs(jobs);
+}
+
+function disambiguateDuplicateJobs(jobs: CIJob[]): CIJob[] {
+  const counts = new Map<string, number>();
+  for (const job of jobs) {
+    counts.set(job.name, (counts.get(job.name) ?? 0) + 1);
+  }
+  if ([...counts.values()].every((c) => c === 1)) return jobs;
+
+  const used = new Set<string>();
+  for (const job of jobs) {
+    if (counts.get(job.name) === 1) used.add(job.name);
+  }
+  return jobs.map((job) => {
+    if ((counts.get(job.name) ?? 0) <= 1) return job;
+    const base = job.sourceFile ? `${job.sourceFile}:${job.name}` : job.name;
+    let unique = base;
+    let suffix = 2;
+    while (used.has(unique)) {
+      unique = `${base}-${suffix++}`;
+    }
+    used.add(unique);
+    return { ...job, name: unique };
+  });
 }
 
 function collectGitlab(repoRoot: string, jobs: CIJob[]): void {

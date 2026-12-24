@@ -282,4 +282,64 @@ echo 'lint: {script: ["echo ok"]}'
     expect(() => parseAgentCmd('my-cli "unterminated')).toThrow(/Unterminated/);
     expect(() => parseAgentCmd("--bad-binary")).toThrow(/Invalid binary/);
   });
+
+  it("supports custom .pulse.yml agent in --dry-run (without executing it) and trusted read_only_args classification", async () => {
+    const marker = join(cwd, "ran-classify.log");
+    const bin = join(cwd, "my-custom-cli");
+    writeFileSync(
+      bin,
+      `#!/bin/sh
+set -eu
+echo "$*" >> "${marker}"
+echo '{"unit":"verify"}'
+`,
+      { mode: 0o700 },
+    );
+    writeFileSync(
+      join(cwd, ".pulse.yml"),
+      `agent: my-custom
+agents:
+  my-custom:
+    binary: "${bin}"
+    fix_args: ["fix", "{prompt}"]
+    read_only_args: ["classify", "{prompt}"]
+    prompt_mode: arg
+`,
+    );
+    writeFileSync(join(cwd, "answer.txt"), "fixed\n");
+    git("add", ".");
+    git("commit", "-qm", "configure custom agent");
+
+    // 1. --dry-run --jobs unit succeeds without executing custom binary
+    const dryRes = spawnSync(
+      "bun",
+      [CLI, "run", "--repo", cwd, "--dry-run", "--jobs", "unit", "--output", "json"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    expect(dryRes.status, dryRes.stderr).toBe(0);
+    const dryParsed = JSON.parse(dryRes.stdout);
+    expect(dryParsed.agent).toBe("my-custom");
+    expect(dryParsed.runnable_count).toBe(1);
+    expect(readFileSync(join(cwd, "answer.txt"), "utf8")).toBe("fixed\n");
+    expect(() => readFileSync(marker, "utf8")).toThrow();
+
+    // 2. --dry-run without --jobs refuses to execute repo-defined agent binary for LLM classification
+    const dryClassifyRes = spawnSync(
+      "bun",
+      [CLI, "run", "--repo", cwd, "--dry-run", "--output", "json"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    expect(dryClassifyRes.status).toBe(1);
+    expect(() => readFileSync(marker, "utf8")).toThrow();
+
+    // 3. Trusted pulse run uses custom agent's read_only_args for job classification
+    const runRes = spawnSync(
+      "bun",
+      [CLI, "run", "--repo", cwd, "--max-attempts", "1", "--output", "json"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    expect(runRes.status, runRes.stderr).toBe(0);
+    expect(readFileSync(marker, "utf8")).toContain("classify ");
+    expect(JSON.parse(runRes.stdout).overall_status).toBe("passed");
+  });
 });

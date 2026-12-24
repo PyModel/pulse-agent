@@ -12,10 +12,13 @@ const ENV_SIGNALS: [string, CIPlatform][] = [
 ];
 
 export function detectPlatform(repoRoot?: string): CIPlatform {
+  if (repoRoot !== undefined) {
+    const fromFiles = detectFromFiles(repoRoot);
+    if (fromFiles !== "unknown") return fromFiles;
+  }
   for (const [envVar, platform] of ENV_SIGNALS) {
     if (process.env[envVar]) return platform;
   }
-  if (repoRoot !== undefined) return detectFromFiles(repoRoot);
   return "unknown";
 }
 

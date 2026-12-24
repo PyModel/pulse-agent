@@ -282,6 +282,49 @@ describe("Runner", () => {
       expect(exec.calls.get("lint")).toBe(1);
       expect(exec.calls.get("test")).toBe(1);
     });
+
+    it("marks cancelled siblings aborted and emits jobFinished when driver refuses to apply a fix", async () => {
+      const exec = new StubExecutor();
+      exec.results.set("fast-fail", [execResult({ log: "boom", exitCode: 1 })]);
+      exec.results.set("slow-sibling", [execResult()]);
+      exec.delaysMs.set("slow-sibling", 200);
+      const drv = new StubDriver();
+      drv.outcomes = [{ applied: false, reason: "cannot fix", driverLog: "" }];
+      const finished: Array<{
+        name: string;
+        status: string;
+        attempts: number;
+        skipReason: string | null;
+      }> = [];
+      const r = new Runner("/tmp", drv, { maxAttempts: 2, failFast: true }, exec, {
+        jobStarted() {},
+        jobLogUpdate() {},
+        jobFinished(name, res) {
+          finished.push({
+            name,
+            status: res.status,
+            attempts: res.attempts,
+            skipReason: res.skipReason,
+          });
+        },
+        driverStarted() {},
+        driverLogUpdate() {},
+      });
+      const report = await r.run([job("fast-fail"), job("slow-sibling")]);
+
+      expect(finished).toContainEqual({
+        name: "slow-sibling",
+        status: "not_run",
+        attempts: 1,
+        skipReason: "aborted",
+      });
+      expect(report.jobs[1]).toMatchObject({
+        name: "slow-sibling",
+        status: "not_run",
+        attempts: 1,
+        skipReason: "aborted",
+      });
+    });
   });
 
   describe("external abort signal", () => {

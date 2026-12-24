@@ -20,6 +20,11 @@ interface DoctorOptions {
   output: string;
 }
 
+export interface DoctorInspectOptions {
+  trustRepoAgents?: boolean;
+  signal?: AbortSignal;
+}
+
 type CheckStatus = "pass" | "fail" | "warn" | "skip";
 
 interface CheckResult {
@@ -77,13 +82,18 @@ function checkRuntime(): CheckResult {
   };
 }
 
-async function checkGitRepo(repoRoot: string): Promise<CheckResult> {
+async function checkGitRepo(repoRoot: string, signal?: AbortSignal): Promise<CheckResult> {
   const name = "Git repository";
+  signal?.throwIfAborted();
   try {
     const git = await runProcess("git", ["rev-parse", "--show-toplevel"], {
       cwd: repoRoot,
       timeoutMs: 5000,
+      signal,
     });
+    if (signal?.aborted || git.cancelled) {
+      throw signal?.reason instanceof Error ? signal.reason : new Error("Doctor check aborted");
+    }
     if (git.timedOut) return { name, status: "fail", message: "Git check timed out" };
     if (git.exitCode !== 0)
       return {
@@ -95,6 +105,7 @@ async function checkGitRepo(repoRoot: string): Promise<CheckResult> {
       return { name, status: "fail", message: "Expected repository root" };
     return { name, status: "pass", message: "Git worktree verified" };
   } catch (error) {
+    if (signal?.aborted) throw error;
     return { name, status: "fail", message: redact(String(error)) };
   }
 }
@@ -126,14 +137,17 @@ function checkCIConfig(repoRoot: string): CheckResult {
   return { name: "CI config", status: "pass", message: `${found[0]} detected` };
 }
 
-function inspectAgents(config: PulseConfig | null): {
+function inspectAgents(
+  config: PulseConfig | null,
+  trustRepoAgents = true,
+): {
   check: CheckResult;
   inventory: AgentInventory;
 } {
   const builtin = listBuiltinAgents();
-  const configured = listConfiguredAgents(config);
+  const configured = trustRepoAgents ? listConfiguredAgents(config) : builtin;
   const available = configured.filter((name) => {
-    const spec = resolveDriverSpec(name, config);
+    const spec = resolveDriverSpec(name, config, undefined, { trustRepoAgents });
     return spec ? which(spec.binary) : false;
   });
   const check: CheckResult =
@@ -214,12 +228,18 @@ function inspectPulseConfig(repoRoot: string): {
 
 async function runChecks(
   repoRoot: string,
+  options: DoctorInspectOptions = {},
 ): Promise<{ results: CheckResult[]; agents: AgentInventory }> {
+  options.signal?.throwIfAborted();
   const { config, check: configCheck } = inspectPulseConfig(repoRoot);
   const runtime = checkRuntime();
-  const git = await checkGitRepo(repoRoot);
+  const git = await checkGitRepo(repoRoot, options.signal);
+  options.signal?.throwIfAborted();
   const ci = checkCIConfig(repoRoot);
-  const { check: agentCheck, inventory: agents } = inspectAgents(config);
+  const { check: agentCheck, inventory: agents } = inspectAgents(
+    config,
+    options.trustRepoAgents ?? true,
+  );
   const jobs = checkJobsParseable(repoRoot, ci.status);
   const perms = checkWritePermissions(repoRoot);
   const results = configCheck
@@ -280,8 +300,9 @@ function printHuman(results: CheckResult[]): void {
 
 export async function inspectDoctor(
   repoRoot: string,
+  options: DoctorInspectOptions = {},
 ): Promise<{ ok: boolean; checks: CheckResult[]; agents: AgentInventory }> {
-  const { results, agents } = await runChecks(repoRoot);
+  const { results, agents } = await runChecks(repoRoot, options);
   return { ok: !results.some((r) => r.status === "fail"), checks: results, agents };
 }
 

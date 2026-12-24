@@ -63,7 +63,9 @@ export async function runPlainTextLoop(
   hooks: PlainRunHooks,
 ): Promise<number> {
   if (uncommitted) {
-    process.stderr.write("pulse: uncommitted changes present; automatic commit skipped\n");
+    console.error(
+      "pulse: uncommitted changes present in working tree; auto-commit will be skipped for this run",
+    );
   }
   const cb = createPlainCallback();
   let currentJobs = allJobs;

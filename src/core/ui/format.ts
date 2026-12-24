@@ -2,7 +2,9 @@
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { StyledText, bold, dim, fg, t } from "@opentui/core";
 import type { CommitPushReason } from "../models.js";
-import type { AppState, JobState } from "./state.js";
+import { type JobState, buildStatusText } from "./state.js";
+
+export { buildStatusText };
 
 export const cGreen = "#34D399";
 export const cRed = "#F87171";
@@ -79,6 +81,8 @@ function statusLabel(s: string): [string, string] {
       return ["  FIX", cPurple];
     case "skipped":
       return [" SKIP", ""];
+    case "not_run":
+      return [" ABORT", cOrange];
     case "pending":
       return [" WAIT", ""];
     default:
@@ -100,6 +104,8 @@ function buildStatusChunks(status: string, spinnerFrame: string): ReturnType<typ
       return [fg(cRed)("\u2717 "), fg(cRed)(padded)];
     case "skipped":
       return [dim(`\u00bb ${padded}`)];
+    case "not_run":
+      return [fg(cOrange)("! "), fg(cOrange)(padded)];
     default:
       return [dim(pad(label.trim(), 8))];
   }
@@ -133,16 +139,4 @@ export function commitSkipMessage(reason?: CommitPushReason): string | null {
     default:
       return null;
   }
-}
-
-export function buildStatusText(
-  isRunning: boolean,
-  isDone: boolean,
-  allPassed: boolean,
-  report: AppState["lastReport"],
-): string {
-  if (allPassed && report) return `PULSE - All ${report.passed} jobs passed`;
-  if (isDone && report) return `PULSE - ${report.failed} failed, ${report.passed} passed`;
-  if (isRunning) return "PULSE - Running";
-  return "PULSE";
 }

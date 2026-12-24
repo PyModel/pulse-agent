@@ -68,6 +68,8 @@ export interface AppState {
   lastReport: {
     passed: number;
     failed: number;
+    aborted: number;
+    overallStatus: RunReport["overallStatus"];
     fixed: string[];
     elapsed: number;
     commitSha: string | null;
@@ -167,11 +169,11 @@ export class TuiState {
     pushed: boolean,
     reason?: CommitPushReason,
   ) {
-    if (commitSha) this.pipelineStep = 5;
     const passed = report.jobs.filter((j) => j.status === "passed").length;
     const failed = report.jobs.filter(
       (j) => j.status === "escalated" || j.status === "failed",
     ).length;
+    const aborted = report.jobs.filter((j) => j.status === "not_run").length;
     const elapsed = (Date.now() - this.state.startTime) / 1000;
     this.pipelineStep = 6;
     this.state = {
@@ -179,7 +181,37 @@ export class TuiState {
       phase: "done",
       fixing: null,
       runCount: this.state.runCount + 1,
-      lastReport: { passed, failed, fixed: report.fixedJobs, elapsed, commitSha, pushed, reason },
+      lastReport: {
+        passed,
+        failed,
+        aborted,
+        overallStatus: report.overallStatus,
+        fixed: report.fixedJobs,
+        elapsed,
+        commitSha,
+        pushed,
+        reason,
+      },
     };
   }
+}
+
+export function buildStatusText(
+  isRunning: boolean,
+  isDone: boolean,
+  allPassed: boolean,
+  report: AppState["lastReport"],
+): string {
+  if (allPassed && report) return `PULSE - All ${report.passed} jobs passed`;
+  if (isDone && report) {
+    if (report.failed === 0 && report.aborted > 0) {
+      return `PULSE - Aborted (${report.passed} passed, ${report.aborted} not run)`;
+    }
+    if (report.aborted > 0) {
+      return `PULSE - ${report.failed} failed, ${report.aborted} aborted, ${report.passed} passed`;
+    }
+    return `PULSE - ${report.failed} failed, ${report.passed} passed`;
+  }
+  if (isRunning) return "PULSE - Running";
+  return "PULSE";
 }

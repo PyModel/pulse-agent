@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { runProcess } from "../core/executor.js";
 import type { FixContext, FixOutcome } from "../core/models.js";
@@ -62,43 +62,80 @@ export function editEnvironment(extraEnv?: Record<string, string>): NodeJS.Proce
   return { ...env, GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "" };
 }
 
-function hashGitControlState(gitDir: string): string {
-  const h = createHash("sha256");
-  const singleFiles = ["config", join("info", "exclude"), join("info", "attributes")];
-  for (const rel of singleFiles) {
-    const full = join(gitDir, rel);
-    h.update(`F:${rel}\0`);
-    try {
-      const st = lstatSync(full);
-      h.update(`${st.mode}:`);
-      if (st.isSymbolicLink()) h.update(`L:${readlinkSync(full)}`);
-      else if (st.isFile()) h.update(readFileSync(full));
-    } catch {
-      h.update("MISSING");
-    }
-    h.update("\0");
+function hashPathEntry(h: ReturnType<typeof createHash>, label: string, full: string): void {
+  h.update(`${label}\0`);
+  try {
+    const st = lstatSync(full);
+    h.update(`${st.mode}:`);
+    if (st.isSymbolicLink()) h.update(`L:${readlinkSync(full)}`);
+    else if (st.isFile()) h.update(readFileSync(full));
+    else if (st.isDirectory()) h.update("DIR");
+  } catch {
+    h.update("MISSING");
   }
-  const hooksDir = join(gitDir, "hooks");
-  h.update("HOOKS\0");
-  if (existsSync(hooksDir)) {
-    try {
-      const entries = readdirSync(hooksDir).sort();
-      for (const name of entries) {
-        const full = join(hooksDir, name);
-        h.update(`H:${name}\0`);
-        try {
-          const st = lstatSync(full);
-          h.update(`${st.mode}:`);
-          if (st.isSymbolicLink()) h.update(`L:${readlinkSync(full)}`);
-          else if (st.isFile()) h.update(readFileSync(full));
-        } catch {
-          h.update("UNREADABLE");
-        }
-        h.update("\0");
+  h.update("\0");
+}
+
+function hashDirectoryTree(
+  h: ReturnType<typeof createHash>,
+  dirPath: string,
+  prefix: string,
+  depth = 0,
+): void {
+  hashPathEntry(h, `${prefix}/`, dirPath);
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(dirPath);
+  } catch {
+    return;
+  }
+  if (!st.isDirectory() || depth >= 5) return;
+  try {
+    for (const name of readdirSync(dirPath).sort()) {
+      const full = join(dirPath, name);
+      const childPrefix = `${prefix}/${name}`;
+      let childStat: ReturnType<typeof lstatSync>;
+      try {
+        childStat = lstatSync(full);
+      } catch {
+        h.update(`H:${childPrefix}\0UNREADABLE\0`);
+        continue;
       }
-    } catch {
-      h.update("UNREADABLE_DIR\0");
+      if (childStat.isDirectory()) {
+        hashDirectoryTree(h, full, childPrefix, depth + 1);
+      } else {
+        hashPathEntry(h, `H:${childPrefix}`, full);
+      }
     }
+  } catch {
+    h.update(`UNREADABLE_DIR:${prefix}\0`);
+  }
+}
+
+function canonicalGitDir(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return resolve(dir);
+  }
+}
+
+function hashGitControlState(cwd: string, gitDirs: string[]): string {
+  const h = createHash("sha256");
+  hashPathEntry(h, "DOTGIT", join(cwd, ".git"));
+  const uniqueDirs = [...new Set(gitDirs.map(canonicalGitDir))].sort();
+  const singleFiles = [
+    "config",
+    "config.worktree",
+    join("info", "exclude"),
+    join("info", "attributes"),
+  ];
+  for (const gitDir of uniqueDirs) {
+    h.update(`GITDIR:${gitDir}\0`);
+    for (const rel of singleFiles) {
+      hashPathEntry(h, `F:${rel}`, join(gitDir, rel));
+    }
+    hashDirectoryTree(h, join(gitDir, "hooks"), "HOOKS");
   }
   return h.digest("hex");
 }
@@ -141,8 +178,10 @@ export async function invokeFixer(
   }
   async function snapshot() {
     const gitDirRaw = (await git("rev-parse", "--git-dir")).trim();
+    const gitCommonDirRaw = (await git("rev-parse", "--git-common-dir")).trim();
     const gitDir = resolve(cwd, gitDirRaw);
-    const gitControlState = hashGitControlState(gitDir);
+    const gitCommonDir = resolve(cwd, gitCommonDirRaw);
+    const gitControlState = hashGitControlState(cwd, [gitDir, gitCommonDir]);
     const head = await git("rev-parse", "--verify", "HEAD");
     const diff = await git("diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--");
     const files = await git("ls-files", "--others", "--exclude-standard", "-z");

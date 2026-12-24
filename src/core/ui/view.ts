@@ -224,11 +224,13 @@ export function updateRunView(
 
   const runnable = state.jobs.filter((j) => j.status !== "skipped");
   const skipped = state.jobs.filter((j) => j.status === "skipped");
-  const done = runnable.filter((j) => ["passed", "escalated", "failed"].includes(j.status)).length;
+  const done = runnable.filter((j) =>
+    ["passed", "escalated", "failed", "not_run"].includes(j.status),
+  ).length;
   const running = runnable.filter((j) => ["running", "fixing"].includes(j.status)).length;
   const isRunning = state.phase === "running";
   const isDone = state.phase === "done";
-  const allPassed = isDone && state.lastReport?.failed === 0;
+  const allPassed = isDone && state.lastReport?.overallStatus === "passed";
 
   const ms = Date.now() - state.startTime;
   const pct = isDone

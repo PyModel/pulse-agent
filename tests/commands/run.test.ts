@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runRunCommand } from "../../src/commands/run.js";
+import { RunReport } from "../../src/core/models.js";
+import { TuiState, buildStatusText } from "../../src/core/ui/state.js";
 
 function git(args: string, cwd: string) {
   execSync(`git ${args}`, {
@@ -199,5 +201,68 @@ lint:
       debounce: 3.0,
     });
     expect(code).toBe(2);
+  });
+
+  it("emits exactly one dirty-pre-run warning in non-TTY plain-text mode", () => {
+    git("init", tmp);
+    git("checkout -b main", tmp);
+    git("config user.email test@test.com", tmp);
+    git("config user.name test", tmp);
+    mkdirSync(join(tmp, ".github", "workflows"), { recursive: true });
+    writeFileSync(
+      join(tmp, ".github", "workflows", "ci.yml"),
+      "jobs:\n  lint:\n    steps:\n      - run: echo ok\n",
+    );
+    git("add .", tmp);
+    git("commit -m init", tmp);
+    writeFileSync(join(tmp, "dirty.txt"), "dirty\n");
+
+    const res = spawnSync(
+      "bun",
+      [resolve("src/cli.ts"), "run", "--repo", tmp, "--jobs", "lint", "--max-attempts", "1"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    const notices = res.stderr
+      .trim()
+      .split("\n")
+      .filter((line) => line.toLowerCase().includes("uncommitted changes"));
+    expect(notices).toHaveLength(1);
+  });
+
+  it("reports aborted TuiState runs accurately instead of showing all passed", () => {
+    const tui = new TuiState();
+    const report = new RunReport(
+      [
+        {
+          name: "job1",
+          status: "passed",
+          attempts: 1,
+          driver: null,
+          errorLog: "",
+          skipReason: null,
+          filesModified: false,
+        },
+        {
+          name: "job2",
+          status: "not_run",
+          attempts: 1,
+          driver: null,
+          errorLog: "",
+          skipReason: "aborted",
+          filesModified: false,
+        },
+      ],
+      "claude",
+    );
+    tui.markDone(report, null, false, "run_failed");
+    expect(tui.state.lastReport?.overallStatus).toBe("failed");
+    expect(tui.state.lastReport?.aborted).toBe(1);
+    const allPassed =
+      tui.state.phase === "done" && tui.state.lastReport?.overallStatus === "passed";
+    expect(allPassed).toBe(false);
+    expect(buildStatusText(false, true, allPassed, tui.state.lastReport)).toBe(
+      "PULSE - Aborted (1 passed, 1 not run)",
+    );
   });
 });

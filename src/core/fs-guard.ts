@@ -9,7 +9,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 export const DEFAULT_MAX_TEXT_BYTES = 4 * 1024 * 1024;
 const MAX_SYMLINK_HOPS = 40;
@@ -26,10 +26,12 @@ export function isPathInsideRoot(realRoot: string, candidate: string): boolean {
  * even when trailing path components do not exist on disk.
  */
 export function resolveRealPathLexical(rootDir: string, rawPath: string): string {
+  if (rawPath.includes("\0")) {
+    throw new Error("Invalid path containing null byte");
+  }
   const realRoot = realpathSync(rootDir);
-  const start = isAbsolute(rawPath) ? rawPath : join(realRoot, rawPath);
-  const stack: string[] = [];
-  const queue = start.split(sep).filter(Boolean);
+  const stack = isAbsolute(rawPath) ? [] : realRoot.split(sep).filter(Boolean);
+  const queue = rawPath.split(sep).filter(Boolean);
   let hops = 0;
 
   while (queue.length > 0) {

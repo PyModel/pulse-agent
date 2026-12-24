@@ -35,8 +35,15 @@ describe("detectPlatform", () => {
     expect(detectPlatform()).toBe("github");
   });
 
-  it("prefers env var over file detection", () => {
+  it("prefers repo file detection over ambient CI env vars", () => {
+    process.env.GITHUB_ACTIONS = "true";
+    writeFileSync(join(tmp, ".gitlab-ci.yml"), "stages: [test]");
+    expect(detectPlatform(tmp)).toBe("gitlab");
+  });
+
+  it("falls back to env var when repo has multiple or no CI configs", () => {
     process.env.GITLAB_CI = "true";
+    writeFileSync(join(tmp, ".gitlab-ci.yml"), "stages: [test]");
     mkdirSync(join(tmp, ".github", "workflows"), { recursive: true });
     expect(detectPlatform(tmp)).toBe("gitlab");
   });

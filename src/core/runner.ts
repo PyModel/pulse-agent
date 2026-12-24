@@ -175,6 +175,7 @@ export class Runner {
     }
     if (!outcome.applied) {
       this.escalateJobs(failed, attempt, results, outcome.reason);
+      this.markAborted(cancelled, attempt, results);
       return false;
     }
     for (const [job] of failed) this.appliedJobs.add(job.name);

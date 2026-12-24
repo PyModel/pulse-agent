@@ -120,6 +120,7 @@ describe("history.recordRun", () => {
       driver: null,
       errorLog: "",
       skipReason: "infra",
+      filesModified: false,
     };
     recordRun(mkReport(result), {
       repoRoot: tmp,

@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Proves 100% JSON/NDJSON schema conformance across every CLI subcommand,
 // self-contained integration export, and end-to-end MCP server conformance.
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -183,7 +192,9 @@ describe("100% CLI JSON/NDJSON Schema conformance & integrate", () => {
     const docInvalid = runCli(["doctor", "--repo", cwd, "--output", "json"]);
     expect(docInvalid.status).toBe(1);
     const docInvalidParsed = DoctorOutputSchema.parse(JSON.parse(docInvalid.stdout));
-    expect(docInvalidParsed.checks.some((c) => c.name === "Pulse config" && !c.passed)).toBe(true);
+    expect(
+      docInvalidParsed.checks.some((c) => c.name === "Pulse config" && c.status === "fail"),
+    ).toBe(true);
     rmSync(join(cwd, ".pulse.yml"), { force: true });
 
     // Checked-in SKILL.md also has zero broken relative vendor links
@@ -317,8 +328,10 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
 
       // Read self-contained skill resource
       const skillRes = await client.readResource({ uri: "pulse://skill" });
-      expect(skillRes.contents[0]?.text).toContain("pulse mcp");
-      expect(skillRes.contents[0]?.text).not.toContain("../../vendor/");
+      const firstSkill = skillRes.contents[0];
+      const skillText = firstSkill && "text" in firstSkill ? firstSkill.text : "";
+      expect(skillText).toContain("pulse mcp");
+      expect(skillText).not.toContain("../../vendor/");
 
       // 1. pulse_doctor
       const docRes = await client.callTool({
@@ -389,12 +402,14 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
       const setupJson = JSON.parse((setupRes.content as Array<{ text: string }>)[0]?.text ?? "{}");
       expect(setupJson.ready).toBe(false);
 
-      // 8. pulse_pr_status (validates input error cleanly without crashing)
+      // 8. pulse_pr_status (validates input error cleanly through observe() without crashing)
       const prBadRes = await client.callTool({
         name: "pulse_pr_status",
-        arguments: { repo: "invalid-repo-format", pr: 1 },
+        arguments: { repository: "invalid-repo-format", pr: 1 },
       });
       expect(prBadRes.isError).toBe(true);
+      const prBadText = (prBadRes.content as Array<{ text: string }>)[0]?.text ?? "";
+      expect(prBadText).toContain("Invalid repository or pull request number");
 
       // 9. pulse_run repair via brand-new mock CLI agent
       const mockAgent = join(cwd, "brand-new-agent");
@@ -450,5 +465,168 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
       await client.close().catch(() => {});
       await shutdownPulseMcpServer(server);
     }
+  });
+
+  it("handles missing contained outcomes ledger, untrusted doctor agents, and full child teardown on MCP shutdown", async () => {
+    const customBin = join(cwd, "repo-custom-agent");
+    writeFileSync(customBin, "#!/bin/sh\necho ok\n", { mode: 0o700 });
+    writeFileSync(
+      join(cwd, ".pulse.yml"),
+      `agent: repo-custom\nagents:\n  repo-custom:\n    binary: "${customBin}"\n    fix_args: ["{prompt}"]\n`,
+    );
+
+    const server = createPulseMcpServer({ allowedRoots: [cwd] });
+    const client = new Client({ name: "security-check", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      // S5: untrusted pulse_doctor omits repo-defined agents
+      const docRes = await client.callTool({ name: "pulse_doctor", arguments: { repo: cwd } });
+      const docJson = JSON.parse((docRes.content as Array<{ text: string }>)[0]?.text ?? "{}");
+      expect(docJson.agents.configured).not.toContain("repo-custom");
+      expect(docJson.agents.available).not.toContain("repo-custom");
+
+      // S4: missing contained outcomes ledger returns tripwire report instead of ENOENT
+      const healthMissing = await client.callTool({
+        name: "pulse_gate_health",
+        arguments: {
+          repo: cwd,
+          branch: "main",
+          since: "2020-01-01",
+          outcomes: "policy/outcomes.jsonl",
+        },
+      });
+      expect(healthMissing.isError).toBe(true);
+      const healthMissingJson = JSON.parse(
+        (healthMissing.content as Array<{ text: string }>)[0]?.text ?? "{}",
+      );
+      expect(healthMissingJson.tripwire).toBe(true);
+      expect(healthMissingJson.reasons.join("\n")).toContain("outcomes ledger");
+      expect(healthMissingJson.reasons.join("\n")).toContain("not found");
+
+      // S4 escape guard: nonexistent outcomes outside repo still rejected
+      const outsideBase = mkdtempSync(join(tmpdir(), "pulse-mcp-outside-"));
+      try {
+        symlinkSync(outsideBase, join(cwd, "outlink"));
+        const escaped1 = await client.callTool({
+          name: "pulse_gate_health",
+          arguments: { repo: cwd, outcomes: "../outside.jsonl" },
+        });
+        expect(escaped1.isError).toBe(true);
+        expect((escaped1.content as Array<{ text: string }>)[0]?.text ?? "").toContain("escapes");
+
+        const escaped2 = await client.callTool({
+          name: "pulse_gate_health",
+          arguments: { repo: cwd, outcomes: "outlink/missing.jsonl" },
+        });
+        expect(escaped2.isError).toBe(true);
+        expect((escaped2.content as Array<{ text: string }>)[0]?.text ?? "").toContain("escapes");
+      } finally {
+        rmSync(outsideBase, { recursive: true, force: true });
+      }
+
+      // S3: shutdown aborts and awaits in-flight pulse_doctor + SIGTERM-ignoring pulse_gate_policy_chain
+      const fakeBinDir = mkdtempSync(join(tmpdir(), "pulse-mcp-git-"));
+      const docPidFile = join(fakeBinDir, "doc.pid");
+      const gatePidFile = join(fakeBinDir, "gate.pid");
+      const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+      const origPath = process.env.PATH ?? "";
+      try {
+        const fakeGit = join(fakeBinDir, "git");
+        writeFileSync(
+          fakeGit,
+          `#!/bin/sh
+case "$*" in
+  *--show-toplevel*)
+    echo $$ > "${docPidFile}"
+    exec sleep 30
+    ;;
+  *ls-tree*)
+    trap "" TERM
+    echo $$ > "${gatePidFile}"
+    sleep 30
+    ;;
+esac
+exec "${realGit}" "$@"
+`,
+        );
+        chmodSync(fakeGit, 0o755);
+        process.env.PATH = `${fakeBinDir}:${origPath}`;
+
+        const inFlightDoc = client
+          .callTool({ name: "pulse_doctor", arguments: { repo: cwd } })
+          .catch(() => null);
+        const inFlightGate = client
+          .callTool({
+            name: "pulse_gate_policy_chain",
+            arguments: { root: cwd, paths: ["target.txt"], ref: "HEAD" },
+          })
+          .catch(() => null);
+
+        const waitDeadline = performance.now() + 3000;
+        while (
+          (!existsSync(docPidFile) || !existsSync(gatePidFile)) &&
+          performance.now() < waitDeadline
+        ) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const docPid = Number(readFileSync(docPidFile, "utf8").trim());
+        const gatePid = Number(readFileSync(gatePidFile, "utf8").trim());
+        expect(docPid).toBeGreaterThan(1);
+        expect(gatePid).toBeGreaterThan(1);
+
+        await shutdownPulseMcpServer(server);
+        await Promise.allSettled([inFlightDoc, inFlightGate]);
+
+        expect(() => process.kill(docPid, 0)).toThrow(/ESRCH/);
+        expect(() => process.kill(gatePid, 0)).toThrow(/ESRCH/);
+      } finally {
+        process.env.PATH = origPath;
+        rmSync(fakeBinDir, { recursive: true, force: true });
+      }
+    } finally {
+      await client.close().catch(() => {});
+      await shutdownPulseMcpServer(server);
+    }
+  });
+
+  it("emits SIGTERM exit_code 143 in NDJSON run_aborted matching process exit code", async () => {
+    writeFileSync(
+      join(cwd, ".github/workflows/sigterm.yml"),
+      "jobs:\n  hang:\n    steps:\n      - run: sleep 30\n",
+    );
+    const child = spawn(
+      "bun",
+      [CLI, "run", "--repo", cwd, "--jobs", "hang", "--max-attempts", "1", "--output", "ndjson"],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let sentTerm = false;
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+      if (!sentTerm && stdout.includes('"type":"job_start"')) {
+        sentTerm = true;
+        child.kill("SIGTERM");
+      }
+    });
+    const code = await new Promise<number | null>((res) => child.once("close", res));
+    expect(code).toBe(143);
+    const events = stdout
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => RunEventSchema.parse(JSON.parse(line)));
+    const aborted = events.find((e) => e.type === "run_aborted");
+    expect(aborted).toBeDefined();
+    if (aborted && aborted.type === "run_aborted") {
+      expect(aborted.exit_code).toBe(143);
+    }
+  });
+
+  it("does not mutate dist/ when importing tsup.config.ts and keeps dead gitignore helper removed", async () => {
+    const configMod = await import("../../tsup.config.js");
+    expect(Array.isArray(configMod.default)).toBe(true);
+    expect(existsSync(resolve("src/core/gitignore.ts"))).toBe(false);
   });
 });

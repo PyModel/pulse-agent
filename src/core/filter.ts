@@ -3,7 +3,11 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { editEnvironment } from "../drivers/process.js";
-import { type AgentRegistryConfig, resolveReadOnlyInvocation } from "../drivers/registry.js";
+import {
+  type AgentRegistryConfig,
+  type ResolveDriverOptions,
+  resolveReadOnlyInvocation,
+} from "../drivers/registry.js";
 import { which } from "../util.js";
 import { runProcess } from "./executor.js";
 import type { CIJob } from "./models.js";
@@ -84,10 +88,9 @@ export function readOnlyArgs(
   config?: AgentRegistryConfig | null,
   agentCmd?: string,
   repoRoot = process.cwd(),
+  options: ResolveDriverOptions = { trustRepoAgents: false },
 ): string[] {
-  const invocation = resolveReadOnlyInvocation(agent, prompt, repoRoot, config, agentCmd, {
-    trustRepoAgents: false,
-  });
+  const invocation = resolveReadOnlyInvocation(agent, prompt, repoRoot, config, agentCmd, options);
   if (!invocation) throw new Error(`Unknown agent: ${agent}`);
   return invocation.args;
 }
@@ -99,14 +102,13 @@ export async function classifyWithLLM(
   signal?: AbortSignal,
   config?: AgentRegistryConfig | null,
   agentCmd?: string,
+  options: ResolveDriverOptions = { trustRepoAgents: false },
 ): Promise<Record<string, string> | null> {
   const jobList = jobNames.map((n) => `- ${n}`).join("\n");
   const prompt = CLASSIFY_PROMPT.replace("{job_list}", jobList);
 
   const cwd = repoRoot ?? process.cwd();
-  const invocation = resolveReadOnlyInvocation(agent, prompt, cwd, config, agentCmd, {
-    trustRepoAgents: false,
-  });
+  const invocation = resolveReadOnlyInvocation(agent, prompt, cwd, config, agentCmd, options);
   if (!invocation || !which(invocation.binary)) return null;
   const result = await runProcess(invocation.binary, invocation.args, {
     cwd,
@@ -200,11 +202,21 @@ export function applyFilter(
   });
 }
 
+const WORKFLOW_PREFIX_RE = /^[^:]+\.ya?ml:(.+)$/i;
+const PROTECTED_JOB_RE =
+  /^(?:deploy|publish|release|docker[-_:](?:build|push)|pages|upload|pulse)/i;
+
+function unqualifiedJobName(name: string): string {
+  const match = WORKFLOW_PREFIX_RE.exec(name.trim());
+  return match?.[1] ?? name;
+}
+
 function computeSkipReason(
   name: string,
   cfg: FilterConfig,
   classifications: Record<string, string> | null,
 ): string | null {
+  const baseName = unqualifiedJobName(name);
   if (cfg.only !== null && !matchesAllowlist(name, cfg.only)) {
     return `not in --jobs allowlist ${JSON.stringify(cfg.only)}`;
   }
@@ -213,10 +225,14 @@ function computeSkipReason(
     if (label !== "verify" && label !== "infra") return "missing classification";
     if (label === "infra") return "infrastructure job (classified by LLM)";
   }
-  if (cfg.exclude && cfg.exclude.length > 0 && matchesAllowlist(name, cfg.exclude)) {
+  if (
+    cfg.exclude &&
+    cfg.exclude.length > 0 &&
+    (matchesAllowlist(name, cfg.exclude) ||
+      (baseName !== name && matchesAllowlist(baseName, cfg.exclude)))
+  ) {
     return `in exclude list ${JSON.stringify(cfg.exclude)}`;
   }
-  if (/^(?:deploy|publish|release|docker[-_:](?:build|push)|pages|upload|pulse)/i.test(name.trim()))
-    return "infrastructure job (protected)";
+  if (PROTECTED_JOB_RE.test(baseName.trim())) return "infrastructure job (protected)";
   return null;
 }

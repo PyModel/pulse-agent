@@ -1,4 +1,4 @@
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "tsup";
 
@@ -17,31 +17,22 @@ const shared = {
   },
 };
 
-export default defineConfig((options) => {
-  if (!options.watch) {
-    rmSync(fileURLToPath(new URL("./dist", import.meta.url)), {
-      recursive: true,
-      force: true,
-    });
-  }
-
-  return [
-    {
-      ...shared,
-      entry: {
-        cli: "src/cli.ts",
-      },
-      banner: {
-        js: "#!/usr/bin/env node",
-      },
+export default defineConfig([
+  {
+    ...shared,
+    entry: {
+      cli: "src/cli.ts",
     },
-    {
-      ...shared,
-      entry: {
-        index: "src/index.ts",
-        "shepherd-worker": "src/pr/shepherd-worker.ts",
-      },
-      dts: { entry: "src/index.ts" },
+    banner: {
+      js: "#!/usr/bin/env node",
     },
-  ];
-});
+  },
+  {
+    ...shared,
+    entry: {
+      index: "src/index.ts",
+      "shepherd-worker": "src/pr/shepherd-worker.ts",
+    },
+    dts: { entry: "src/index.ts" },
+  },
+]);

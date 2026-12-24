@@ -122,7 +122,6 @@ describe("Adversarial invariant 1: 10,000+ fuzzed gate & readiness transitions",
       let repairCalls = 0;
       let reads = 0;
       const waitSeconds = rand(3) === 0 ? 15 : 0;
-      let nowMs = 0;
       const first: Snapshot = {
         head: HEAD,
         state: "failed",
@@ -148,7 +147,7 @@ describe("Adversarial invariant 1: 10,000+ fuzzed gate & readiness transitions",
           observe: async () => {
             const idx = reads++;
             if (idx === 0) return first;
-            if (postRepairRetry && idx === 1) throw new ProviderRetry("rate limit", 1000);
+            if (postRepairRetry && idx === 1) throw new ProviderRetry(1000);
             if (postRepairThrows) throw new Error("post-repair observe failed");
             return second;
           },
@@ -163,11 +162,6 @@ describe("Adversarial invariant 1: 10,000+ fuzzed gate & readiness transitions",
             blocked_by: [],
             may_land: true,
           }),
-          now: () => nowMs,
-          sleep: async (ms) => {
-            nowMs += Math.max(ms, 1000);
-          },
-          random: () => 0.5,
         },
         waitSeconds,
         signal,
@@ -285,6 +279,45 @@ describe("Adversarial invariants 2-4: Tamper resistance, hostile agents & secret
       expect(report.jobs[0]?.errorLog).toContain(expectedReason);
     },
   );
+
+  it.each([
+    [
+      "common-git-dir hook tamper in linked worktree",
+      'COMMON="$(git rev-parse --git-common-dir)"; mkdir -p "$COMMON/hooks"; echo ok > code.txt; printf "#!/bin/sh\\nexit 0\\n" > "$COMMON/hooks/pre-commit"; chmod +x "$COMMON/hooks/pre-commit"',
+    ],
+    [
+      "common-git-dir config tamper in linked worktree",
+      'COMMON="$(git rev-parse --git-common-dir)"; echo ok > code.txt; echo "# tamper" >> "$COMMON/config"',
+    ],
+    [
+      "worktree-local config.worktree tamper in linked worktree",
+      'GITDIR="$(git rev-parse --git-dir)"; echo ok > code.txt; echo "[core]" > "$GITDIR/config.worktree"',
+    ],
+  ])("rejects %s even when failing check turns green", async (_label, scriptBody) => {
+    const wtBase = mkdtempSync(join(tmpdir(), "pulse-wt-"));
+    const wtDir = join(wtBase, "linked");
+    try {
+      git("worktree", "add", "-q", "-b", "wt-branch", wtDir);
+      const bin = join(wtBase, "wt-tamper-agent");
+      writeFileSync(bin, `#!/bin/sh\nset -eu\n${scriptBody}\n`, { mode: 0o700 });
+      const driver = new GenericCliDriver({
+        name: "wt-tamper-agent",
+        binary: bin,
+        fixArgs: ["{prompt}"],
+        readOnlyArgs: ["{prompt}"],
+        promptMode: "arg",
+        timeoutSeconds: 10,
+      });
+      const report = await new Runner(wtDir, driver).run([
+        job("unit", { script: ["grep -qx ok code.txt"] }),
+      ]);
+      expect(report.exitCode()).toBe(1);
+      expect(report.fixedJobs).toEqual([]);
+      expect(report.jobs[0]?.errorLog).toContain("Git control files changed during fix");
+    } finally {
+      rmSync(wtBase, { recursive: true, force: true });
+    }
+  });
 
   it("rejects malformed/duplicate Claude stream frames and stdout floods", async () => {
     const badJsonBin = join(cwd, "bad-claude");
@@ -430,11 +463,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"b"}'
         gitlabPath,
         ".manual_tpl: &manual_tpl\n  when: manual\ndeploy:\n  <<: *manual_tpl\n  script:\n    - echo prod\n",
       );
-      const jobs = parseCIConfig(yamlDir, "gitlab", [gitlabPath]);
+      const jobs = parseCIConfig(yamlDir, "gitlab");
       expect(jobs[0]?.skipReason).toBe("Unsupported CI field: when");
 
       writeFileSync(gitlabPath, "broken:\n  <<: *missing_anchor\n  script:\n    - echo x\n");
-      expect(() => parseCIConfig(yamlDir, "gitlab", [gitlabPath])).toThrow(CIParseError);
+      expect(() => parseCIConfig(yamlDir, "gitlab")).toThrow(CIParseError);
     } finally {
       rmSync(yamlDir, { recursive: true, force: true });
     }

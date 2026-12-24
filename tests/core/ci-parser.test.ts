@@ -325,6 +325,22 @@ jobs:
       const jobs = parseCIConfig(tmp);
       expect(jobs[0]?.image).toBe("node:20");
     });
+
+    it("disambiguates colliding job IDs across multiple workflow files while keeping unique jobs bare", () => {
+      mkdirSync(join(tmp, ".github", "workflows"), { recursive: true });
+      writeFileSync(
+        join(tmp, ".github", "workflows", "ci.yml"),
+        "jobs:\n  lint:\n    steps:\n      - run: echo lint\n  build:\n    steps:\n      - run: echo ci-build\n",
+      );
+      writeFileSync(
+        join(tmp, ".github", "workflows", "release.yml"),
+        "jobs:\n  build:\n    steps:\n      - run: echo rel-build\n",
+      );
+      const jobs = parseCIConfig(tmp, "github");
+      expect(jobs.map((j) => j.name)).toEqual(["lint", "ci.yml:build", "release.yml:build"]);
+      const selected = applyFilter(jobs, { only: ["lint"] });
+      expect(selected.filter((j) => !j.skipReason).map((j) => j.name)).toEqual(["lint"]);
+    });
   });
 
   describe("Bitbucket Pipelines", () => {

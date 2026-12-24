@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -8,7 +8,11 @@ import { detectPlatform } from "../core/ci-detect.js";
 import { parseCIConfig } from "../core/ci-parser.js";
 import { ConfigError, loadConfig } from "../core/config.js";
 import { applyFilter, previewFilter, requireSelection } from "../core/filter.js";
-import { assertContainedRegularFile, isPathInsideRoot } from "../core/fs-guard.js";
+import {
+  assertContainedRegularFile,
+  isPathInsideRoot,
+  resolveRealPathLexical,
+} from "../core/fs-guard.js";
 import { currentBranch } from "../core/git.js";
 import { readHistory, recordRun } from "../core/history.js";
 import { GateVerdictOutputSchema, PROTOCOL_SCHEMA_VERSION } from "../core/protocol.js";
@@ -43,6 +47,7 @@ interface McpRuntimeState {
   allowedRoots: string[] | null;
   allowAgentCmd: boolean;
   trustRepoAgents: boolean;
+  closing: boolean;
   activeControllers: Set<AbortController>;
   activeRuns: Set<Promise<unknown>>;
 }
@@ -125,6 +130,60 @@ function resolveAllowedFile(
   return real;
 }
 
+function resolveAllowedOptionalFile(
+  rawFile: string,
+  baseDir: string,
+  state: McpRuntimeState,
+): string {
+  const realBase = realpathSync(baseDir);
+  const resolved = resolveRealPathLexical(realBase, rawFile);
+  if (!isPathInsideRoot(realBase, resolved)) {
+    throw new Error(`Path escapes repository root: ${rawFile}`);
+  }
+  if (state.allowedRoots !== null) {
+    const allowed = state.allowedRoots.some((root) => isPathInsideRoot(root, resolved));
+    if (!allowed) {
+      throw new Error(`File path outside allowed MCP roots: ${resolved}`);
+    }
+  }
+  const st = lstatSync(resolved, { throwIfNoEntry: false });
+  if (st) {
+    return assertContainedRegularFile(realBase, resolved);
+  }
+  return resolved;
+}
+
+type ToolResponse = ReturnType<typeof jsonResult>;
+
+async function trackMcpTask(
+  state: McpRuntimeState,
+  extraSignal: AbortSignal | undefined,
+  work: (signal: AbortSignal, controller: AbortController) => Promise<ToolResponse>,
+): Promise<ToolResponse> {
+  if (state.closing) return errorResult(new Error("MCP server shutting down"));
+  const controller = new AbortController();
+  state.activeControllers.add(controller);
+  const signal = extraSignal
+    ? AbortSignal.any([extraSignal, controller.signal])
+    : controller.signal;
+  const taskPromise = (async () => {
+    try {
+      if (signal.aborted) return errorResult(new Error("Request aborted"));
+      return await work(signal, controller);
+    } catch (err) {
+      return errorResult(err);
+    } finally {
+      state.activeControllers.delete(controller);
+    }
+  })();
+  state.activeRuns.add(taskPromise);
+  try {
+    return await taskPromise;
+  } finally {
+    state.activeRuns.delete(taskPromise);
+  }
+}
+
 interface McpRunParams {
   repo?: string;
   jobs: string[];
@@ -139,10 +198,8 @@ async function runMcpLocalCi(
   state: McpRuntimeState,
   extraSignal?: AbortSignal,
 ) {
-  let lock: PulseLock | null = null;
-  const controller = new AbortController();
-  state.activeControllers.add(controller);
-  const runPromise = (async () => {
+  return trackMcpTask(state, extraSignal, async (signal, controller) => {
+    let lock: PulseLock | null = null;
     try {
       const repoRoot = resolveAllowedRepoDir(params.repo, state);
       if (params.agent_cmd && !state.allowAgentCmd) {
@@ -172,9 +229,6 @@ async function runMcpLocalCi(
         exclude: config?.jobs?.exclude ?? null,
       });
       requireSelection(selected, params.jobs);
-      const signal = extraSignal
-        ? AbortSignal.any([extraSignal, controller.signal])
-        : controller.signal;
       if (signal.aborted) return errorResult(new Error("Run aborted"));
       lock = new PulseLock(repoRoot, {
         registerSignals: false,
@@ -207,33 +261,32 @@ async function runMcpLocalCi(
         },
         report.overallStatus !== "passed",
       );
-    } catch (err) {
-      return errorResult(err);
     } finally {
       lock?.release();
-      state.activeControllers.delete(controller);
     }
-  })();
-
-  state.activeRuns.add(runPromise);
-  try {
-    return await runPromise;
-  } finally {
-    state.activeRuns.delete(runPromise);
-  }
+  });
 }
 
 export async function shutdownPulseMcpServer(server: McpServer): Promise<void> {
   const state = SERVER_STATE.get(server);
   if (state) {
+    state.closing = true;
     for (const controller of state.activeControllers) {
       controller.abort(new Error("MCP server shutting down"));
     }
-    if (state.activeRuns.size > 0) {
+    while (state.activeRuns.size > 0) {
       await Promise.allSettled([...state.activeRuns]);
     }
   }
   await server.close();
+  if (state) {
+    for (const controller of state.activeControllers) {
+      controller.abort(new Error("MCP server shutting down"));
+    }
+    while (state.activeRuns.size > 0) {
+      await Promise.allSettled([...state.activeRuns]);
+    }
+  }
 }
 
 export function createPulseMcpServer(options: PulseMcpServerOptions = {}): McpServer {
@@ -249,6 +302,7 @@ export function createPulseMcpServer(options: PulseMcpServerOptions = {}): McpSe
     allowedRoots: resolvedRoots,
     allowAgentCmd: options.allowAgentCmd === true,
     trustRepoAgents: options.trustRepoAgents === true,
+    closing: false,
     activeControllers: new Set(),
     activeRuns: new Set(),
   };
@@ -275,15 +329,15 @@ export function createPulseMcpServer(options: PulseMcpServerOptions = {}): McpSe
     {
       repo: z.string().optional().describe("Repository root path (defaults to cwd)"),
     },
-    async ({ repo }) => {
-      try {
+    async ({ repo }, extra) =>
+      trackMcpTask(state, extra.signal, async (signal) => {
         const repoRoot = resolveAllowedRepoDir(repo, state);
-        const report = await inspectDoctor(repoRoot);
+        const report = await inspectDoctor(repoRoot, {
+          trustRepoAgents: state.trustRepoAgents,
+          signal,
+        });
         return jsonResult(report, !report.ok);
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+      }),
   );
 
   server.tool(
@@ -408,9 +462,8 @@ export function createPulseMcpServer(options: PulseMcpServerOptions = {}): McpSe
         .describe("Bounded wait duration in seconds (default 0)"),
       gate_path: z.string().optional().describe("Trusted policy evidence JSON path"),
     },
-    async ({ repository, pr, wait_seconds, gate_path }, extra) => {
-      try {
-        const signal = extra.signal ?? new AbortController().signal;
+    async ({ repository, pr, wait_seconds, gate_path }, extra) =>
+      trackMcpTask(state, extra.signal, async (signal) => {
         const resolvedGatePath = gate_path ? resolveAllowedFile(gate_path, null, state) : undefined;
         const result = await steward(
           {
@@ -423,10 +476,7 @@ export function createPulseMcpServer(options: PulseMcpServerOptions = {}): McpSe
           signal,
         );
         return jsonResult({ repo: repository, pr, ...result }, result.status !== "ready");
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+      }),
   );
 
   server.tool(
@@ -457,14 +507,11 @@ export function createPulseMcpServer(options: PulseMcpServerOptions = {}): McpSe
       paths: z.array(z.string()).min(1).describe("Repository-relative paths"),
       ref: z.string().optional().describe("Optional git ref (e.g. origin/main)"),
     },
-    async ({ root, paths, ref }, extra) => {
-      try {
+    async ({ root, paths, ref }, extra) =>
+      trackMcpTask(state, extra.signal, async (signal) => {
         const repoRoot = resolveAllowedRepoDir(root, state);
-        return jsonResult(await policyChainAsync(repoRoot, paths, ref ?? null, extra.signal));
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+        return jsonResult(await policyChainAsync(repoRoot, paths, ref ?? null, signal));
+      }),
   );
 
   server.tool(
@@ -485,12 +532,12 @@ export function createPulseMcpServer(options: PulseMcpServerOptions = {}): McpSe
         .optional()
         .describe("Minimum merges before judging rate"),
     },
-    async (args, extra) => {
-      try {
+    async (args, extra) =>
+      trackMcpTask(state, extra.signal, async (signal) => {
         const repoRoot = resolveAllowedRepoDir(args.repo, state);
         let outcomes = args.outcomes;
         if (outcomes && !args.ref) {
-          outcomes = resolveAllowedFile(outcomes, repoRoot, state);
+          outcomes = resolveAllowedOptionalFile(outcomes, repoRoot, state);
         }
         const report = await healthAsync(
           {
@@ -503,13 +550,10 @@ export function createPulseMcpServer(options: PulseMcpServerOptions = {}): McpSe
             minMerges: args.min_merges ?? 1,
             ref: args.ref,
           },
-          extra.signal,
+          signal,
         );
         return jsonResult(report, report.tripwire);
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+      }),
   );
 
   server.tool(
@@ -520,20 +564,17 @@ export function createPulseMcpServer(options: PulseMcpServerOptions = {}): McpSe
       ref: z.string().optional().describe("Target ref (default origin/main)"),
       since: z.string().optional().describe("Lookback window (default 30 days ago)"),
     },
-    async ({ repo, ref, since }, extra) => {
-      try {
+    async ({ repo, ref, since }, extra) =>
+      trackMcpTask(state, extra.signal, async (signal) => {
         const repoRoot = resolveAllowedRepoDir(repo, state);
         const report = await setupAsync(
           repoRoot,
           ref ?? "origin/main",
           since ?? "30 days ago",
-          extra.signal,
+          signal,
         );
         return jsonResult(report, !report.ready);
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+      }),
   );
 
   return server;

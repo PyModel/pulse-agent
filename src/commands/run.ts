@@ -36,7 +36,7 @@ import {
   fileSnapshot,
   waitForChangeThenIdle,
 } from "../core/watcher.js";
-import { createDriver, listConfiguredAgents } from "../drivers/registry.js";
+import { createDriver, listConfiguredAgents, resolveDriverSpec } from "../drivers/registry.js";
 import type { AgentDriver } from "../drivers/types.js";
 import { redact } from "../util.js";
 
@@ -190,6 +190,7 @@ async function classifyJobs(
       signal,
       opts.config,
       opts.agentCmd,
+      { trustRepoAgents: !opts.dryRun },
     );
     if (!classifications)
       throw new Error("Job classification unavailable. Specify trusted local jobs with --jobs.");
@@ -314,9 +315,10 @@ async function runHeadless(
   allJobs: CIJob[],
   signal: AbortSignal,
   lock: PulseLock | null,
+  getSignalCode: () => number,
 ): Promise<number> {
   const jobs = await selectJobs(allJobs, opts, repoRoot, signal);
-  if (signal.aborted) return 130;
+  if (signal.aborted) return getSignalCode();
   if (opts.dryRun) {
     printDryRun(jobs, opts);
     return 0;
@@ -349,16 +351,17 @@ async function runHeadless(
     );
     const report = await runner.run(jobs, false, signal);
     if (signal.aborted) {
+      const exitCode = getSignalCode();
       if (startedStream) {
         emitNdjsonEvent({
           schema_version: PROTOCOL_SCHEMA_VERSION,
           type: "run_aborted",
           timestamp: new Date().toISOString(),
           agent: driver.name,
-          exit_code: 130,
+          exit_code: exitCode,
         });
       }
-      return 130;
+      return exitCode;
     }
     lock?.assertHeld();
     const result = autoCommitPush(repoRoot, snap, report, opts, evidence.verified);
@@ -521,7 +524,9 @@ async function runUiJobs(
     const result = runController.signal.aborted
       ? { sha: null, pushed: false, reason: "run_failed" as const }
       : autoCommitPush(repoRoot, snap, report, opts, evidence.verified);
-    recordRun(report, { repoRoot, agent: driver.name, snap: historySnap, commitSha: result.sha });
+    if (!runController.signal.aborted) {
+      recordRun(report, { repoRoot, agent: driver.name, snap: historySnap, commitSha: result.sha });
+    }
     ui.markDone(report, result.sha, result.pushed, result.reason);
     return runController.signal.aborted ? 130 : deliveryCode(report, result);
   } finally {
@@ -537,7 +542,7 @@ async function loadInteractiveUi(): Promise<typeof import("../core/ui/run-ui.js"
   // unmocked Node runs fall back cleanly.
   if (!process.versions.bun) {
     if (!process.env.VITEST) return null;
-  } else if (!process.stdout.isTTY && !process.env.VITEST) {
+  } else if (!process.stdout.isTTY) {
     return null;
   }
   try {
@@ -606,6 +611,27 @@ async function runTuiMode(
   }
 }
 
+function resolveRunDriver(
+  opts: ResolvedOptions,
+  fileConfig: PulseConfig | null,
+): AgentDriver | null {
+  if (opts.dryRun) {
+    const spec = resolveDriverSpec(opts.agent, fileConfig, opts.agentCmd, {
+      trustRepoAgents: true,
+    });
+    if (!spec) return null;
+    return {
+      name: spec.name,
+      onOutput: null,
+      async fix() {
+        return { applied: false, reason: "Dry run does not execute agents", driverLog: "" };
+      },
+    };
+  }
+  return createDriver(opts.agent, fileConfig, opts.agentCmd, {
+    trustRepoAgents: true,
+  });
+}
 export async function runRunCommand(rawOpts: RunOptions): Promise<number> {
   if (!["text", "json", "ndjson"].includes(rawOpts.output)) {
     emitCommandError("text", "Invalid maximum attempts, debounce interval or output format");
@@ -633,9 +659,7 @@ export async function runRunCommand(rawOpts: RunOptions): Promise<number> {
 
   let driver: AgentDriver | null;
   try {
-    driver = createDriver(opts.agent, fileConfig, opts.agentCmd, {
-      trustRepoAgents: !opts.dryRun,
-    });
+    driver = resolveRunDriver(opts, fileConfig);
   } catch (err) {
     emitCommandError(opts.output, err instanceof Error ? err.message : String(err));
     return 2;
@@ -668,8 +692,8 @@ async function runParsedJobs(
   }
   const allJobs = await parseJobs(repoRoot, opts.output);
   if (allJobs === 2) return 2;
-  if (uncommitted) printUncommittedNotice();
   if (!allJobs.length) {
+    if (uncommitted) printUncommittedNotice();
     if (opts.dryRun) {
       printDryRun([], opts);
       return 0;
@@ -727,8 +751,9 @@ async function runWithSignals(
   for (const [name, fn] of Object.entries(handlers)) process.on(name, fn);
   try {
     const headless = opts.dryRun || opts.output === "json" || opts.output === "ndjson";
+    const getSignalCode = () => signalCode ?? 130;
     const code = headless
-      ? await runHeadless(opts, repoRoot, driver, allJobs, controller.signal, lock)
+      ? await runHeadless(opts, repoRoot, driver, allJobs, controller.signal, lock, getSignalCode)
       : await runTuiMode(opts, repoRoot, driver, allJobs, uncommitted, controller, lock);
     const reason = controller.signal.reason;
     if (reason instanceof Error && reason.name !== "AbortError") throw reason;
