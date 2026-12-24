@@ -1,0 +1,27 @@
+# .pulse.yml -- optional config for `pulse run`.
+# All fields are optional. CLI flags override these values.
+# Drop this file at the repo root as `.pulse.yml` (or `.pulse.yaml`) to use it.
+
+# Default agent when `pulse run` is invoked.
+# One of: claude, codex
+agent: claude
+
+# Max fix attempts per job (overrides --max-attempts).
+max_attempts: 3
+
+# Auto-push after a successful fix. Set to false to keep fixes local only.
+# Equivalent to passing --no-push on the CLI.
+push: true
+
+# Job filtering. `include` is a prefix-match allowlist (equivalent to --jobs).
+# `exclude` is a prefix-match blocklist applied after the allowlist / classifier.
+# Matching uses `:`, `-`, `_` as segment separators, so `deploy` matches
+# `deploy:prod` but not `deployment`.
+jobs:
+  include: [lint, test, typecheck]
+  exclude: [deploy, publish]
+
+# How to decide which jobs are "verify" (runnable locally) vs "infra" (skip).
+# - llm: use the configured agent to classify (default, cached in .pulse/)
+# - none: run every job the parser finds (no skipping by classifier)
+classification: llm
