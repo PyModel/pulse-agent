@@ -16,8 +16,9 @@ interface RendererElements {
   renderer: CliRenderer;
 }
 
-const RENDERER_CONFIG: CliRendererConfig = {
+export const RENDERER_CONFIG: CliRendererConfig = {
   exitOnCtrlC: false,
+  exitSignals: [],
   screenMode: "alternate-screen",
   targetFps: 30,
   maxFps: 30,

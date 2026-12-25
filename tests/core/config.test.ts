@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -8,14 +8,16 @@ import { ConfigError, loadConfig } from "../../src/core/config.js";
 
 describe("loadConfig", () => {
   let tmp: string;
+  let outside: string;
 
   beforeEach(() => {
-    tmp = join(tmpdir(), `pulse-config-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-    mkdirSync(tmp, { recursive: true });
+    tmp = mkdtempSync(join(tmpdir(), "pulse-config-"));
+    outside = mkdtempSync(join(tmpdir(), "pulse-config-outside-"));
   });
 
   afterEach(() => {
     rmSync(tmp, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
   });
 
   it("returns null when no config file exists", () => {
@@ -72,13 +74,40 @@ classification: none
     expect(() => loadConfig(tmp)).toThrow(ConfigError);
   });
 
-  it("throws ConfigError on invalid max_attempts (zero)", () => {
+  it("throws ConfigError on invalid max_attempts (zero or > 20) (R25)", () => {
     writeFileSync(join(tmp, ".pulse.yml"), "max_attempts: 0\n");
     expect(() => loadConfig(tmp)).toThrow(ConfigError);
+
+    writeFileSync(join(tmp, ".pulse.yml"), "max_attempts: 21\n");
+    expect(() => loadConfig(tmp)).toThrow(ConfigError);
+
+    writeFileSync(join(tmp, ".pulse.yml"), "max_attempts: 20\n");
+    expect(loadConfig(tmp)).toEqual({ max_attempts: 20 });
+  });
+
+  it("accepts legacy push boolean for backward compatibility (R25)", () => {
+    writeFileSync(join(tmp, ".pulse.yml"), "push: true\n");
+    expect(loadConfig(tmp)).toEqual({ push: true });
   });
 
   it("throws ConfigError on invalid classification value", () => {
     writeFileSync(join(tmp, ".pulse.yml"), "classification: heuristic\n");
+    expect(() => loadConfig(tmp)).toThrow(ConfigError);
+  });
+
+  it("fails closed on dangling .pulse.yml and .pulse.yaml symlinks (R24)", () => {
+    symlinkSync(join(outside, "missing.yml"), join(tmp, ".pulse.yml"));
+    expect(() => loadConfig(tmp)).toThrow(ConfigError);
+
+    rmSync(join(tmp, ".pulse.yml"), { force: true });
+    symlinkSync(join(outside, "missing.yaml"), join(tmp, ".pulse.yaml"));
+    expect(() => loadConfig(tmp)).toThrow(ConfigError);
+  });
+
+  it("fails closed on escaping .pulse.yml symlink", () => {
+    const external = join(outside, "ext.yml");
+    writeFileSync(external, "agent: claude\n");
+    symlinkSync(external, join(tmp, ".pulse.yml"));
     expect(() => loadConfig(tmp)).toThrow(ConfigError);
   });
 });

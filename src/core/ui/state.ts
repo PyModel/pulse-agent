@@ -23,10 +23,14 @@ export class Spinner {
     return SPINNER_FRAMES[this.idx % SPINNER_FRAMES.length] ?? "";
   }
 
+  tick(): void {
+    this.idx = (this.idx + 1) % SPINNER_FRAMES.length;
+  }
+
   start(onTick: () => void): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      this.idx = (this.idx + 1) % SPINNER_FRAMES.length;
+      this.tick();
       onTick();
     }, 80);
   }
@@ -91,7 +95,7 @@ export class TuiState {
     this.state = {
       jobs: [],
       fixing: null,
-      startTime: Date.now(),
+      startTime: performance.now(),
       phase: "welcome",
       runCount: 0,
       lastReport: null,
@@ -113,18 +117,27 @@ export class TuiState {
         errorLog: "",
       })),
       fixing: null,
-      startTime: Date.now(),
+      startTime: performance.now(),
       phase: "running",
+      runCount: this.state.runCount + 1,
     };
     this.pipelineStep = 3;
   }
 
   jobStarted(name: string, attempt: number, maxAttempts: number) {
+    this.pipelineStep = 3;
     this.state = {
       ...this.state,
+      fixing: null,
       jobs: this.state.jobs.map((j) =>
         j.name === name
-          ? { ...j, status: "running", startTime: Date.now(), attempts: attempt, maxAttempts }
+          ? {
+              ...j,
+              status: "running",
+              startTime: performance.now(),
+              attempts: attempt,
+              maxAttempts,
+            }
           : j,
       ),
     };
@@ -139,7 +152,8 @@ export class TuiState {
               ...j,
               status: result.status,
               attempts: result.attempts,
-              duration: j.startTime ? (Date.now() - j.startTime) / 1000 : null,
+              duration:
+                j.startTime !== null ? Math.max(0, (performance.now() - j.startTime) / 1000) : null,
               errorLog: result.errorLog,
             }
           : j,
@@ -147,9 +161,21 @@ export class TuiState {
     };
   }
 
-  driverStarted(name: string, driverName: string) {
+  driverStarted(name: string, driverName: string, jobNames?: string[]) {
     this.pipelineStep = 4;
-    const names = new Set(name.split(",").map((n) => n.trim()));
+    let names: Set<string>;
+    if (jobNames && jobNames.length > 0) {
+      names = new Set(jobNames);
+    } else if (this.state.jobs.some((j) => j.name === name)) {
+      names = new Set([name]);
+    } else {
+      names = new Set(
+        name
+          .split(",")
+          .map((n) => n.trim())
+          .filter(Boolean),
+      );
+    }
     this.state = {
       ...this.state,
       fixing: { label: name, driver: driverName, log: "" },
@@ -174,13 +200,12 @@ export class TuiState {
       (j) => j.status === "escalated" || j.status === "failed",
     ).length;
     const aborted = report.jobs.filter((j) => j.status === "not_run").length;
-    const elapsed = (Date.now() - this.state.startTime) / 1000;
+    const elapsed = Math.max(0, (performance.now() - this.state.startTime) / 1000);
     this.pipelineStep = 6;
     this.state = {
       ...this.state,
       phase: "done",
       fixing: null,
-      runCount: this.state.runCount + 1,
       lastReport: {
         passed,
         failed,

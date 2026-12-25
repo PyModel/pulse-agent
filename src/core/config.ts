@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { existsSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
@@ -17,6 +17,7 @@ import { redact } from "../util.js";
 import { assertContainedRegularFile, readBoundedFile } from "./fs-guard.js";
 
 const MAX_CONFIG_BYTES = 256 * 1024;
+const MAX_ATTEMPTS_LIMIT = 20;
 
 const CustomAgentSchema = z
   .object({
@@ -34,7 +35,7 @@ const ConfigSchema = z
   .object({
     agent: z.string().regex(AGENT_NAME_PATTERN).optional(),
     agents: z.record(z.string().regex(AGENT_NAME_PATTERN), CustomAgentSchema).optional(),
-    max_attempts: z.number().int().positive().optional(),
+    max_attempts: z.number().int().min(1).max(MAX_ATTEMPTS_LIMIT).optional(),
     push: z.boolean().optional(),
     jobs: z
       .object({
@@ -84,7 +85,8 @@ const CONFIG_FILENAMES = [".pulse.yml", ".pulse.yaml"];
 export function loadConfig(repoRoot: string): PulseConfig | null {
   for (const name of CONFIG_FILENAMES) {
     const path = join(repoRoot, name);
-    if (!existsSync(path)) continue;
+    const st = lstatSync(path, { throwIfNoEntry: false });
+    if (!st) continue;
 
     let raw: string;
     try {

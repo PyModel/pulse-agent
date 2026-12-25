@@ -12,7 +12,7 @@ export class PulseUI {
   private spinner: Spinner;
   private view: ViewTree | null = null;
   private keypressHandler: ((event: { name?: string; ctrl?: boolean }) => void) | null = null;
-  private renderTimer: ReturnType<typeof setInterval> | null = null;
+  private activeTimer: ReturnType<typeof setInterval> | null = null;
   private agent: string;
   private repo: string;
   startedAt = 0;
@@ -25,12 +25,14 @@ export class PulseUI {
     this.tuiState = new TuiState();
     this.spinner = new Spinner();
     this.agent = agent;
-    this.repo = repo.split("/").slice(-2).join("/");
+    const trimmedRepo = repo.replace(/\/+$/, "");
+    this.repo = trimmedRepo ? trimmedRepo.split("/").slice(-2).join("/") : "/";
   }
 
   setLoading(msg: string, step?: number) {
     this.tuiState.loadingMsg = msg;
     if (step !== undefined) this.tuiState.pipelineStep = step;
+    this.startActiveTimer();
     this.refresh();
   }
 
@@ -45,15 +47,15 @@ export class PulseUI {
       this.view.welcomeBox.visible = false;
       this.view.runBox.visible = true;
     }
+    this.startActiveTimer();
     this.refresh();
   }
 
   async start() {
-    this.startedAt = Date.now();
+    this.startedAt = performance.now();
     this.view = await buildViewTree(this.agent, this.repo);
     this.view.renderer.start();
-    this.spinner.start(() => this.refresh());
-    this.renderTimer = setInterval(() => this.refresh(), 200);
+    this.startActiveTimer();
     this.refresh();
 
     const quit = () => {
@@ -86,17 +88,15 @@ export class PulseUI {
   }
 
   stop() {
-    this.spinner.stop();
-    if (this.renderTimer) {
-      clearInterval(this.renderTimer);
-      this.renderTimer = null;
-    }
+    this.stopActiveTimer();
     if (this.keypressHandler && this.view) {
       this.view.renderer.keyInput.off("keypress", this.keypressHandler);
       this.keypressHandler = null;
     }
     if (this.view) {
-      this.view.renderer.destroy();
+      if (!this.view.renderer.isDestroyed) {
+        this.view.renderer.destroy();
+      }
       this.view = null;
     }
   }
@@ -108,6 +108,7 @@ export class PulseUI {
     reason?: CommitPushReason,
   ) {
     this.tuiState.markDone(report, commitSha, pushed, reason);
+    this.stopActiveTimer();
     this.refresh();
   }
 
@@ -121,18 +122,31 @@ export class PulseUI {
         resolve("aborted");
         return;
       }
-      const onAbort = () => {
-        this.tuiState.onRerun = null;
-        this.tuiState.onQuit = null;
-        resolve("aborted");
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-      const finish = (action: "rerun" | "quit") => {
+      if (!process.stdin.isTTY && (process.stdin.readableEnded || process.stdin.destroyed)) {
+        resolve("quit");
+        return;
+      }
+      let settled = false;
+      const cleanup = () => {
         signal?.removeEventListener("abort", onAbort);
+        process.stdin.off("end", onStdinClose);
+        process.stdin.off("close", onStdinClose);
         this.tuiState.onRerun = null;
         this.tuiState.onQuit = null;
+      };
+      const finish = (action: "rerun" | "quit" | "aborted") => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve(action);
       };
+      const onAbort = () => finish("aborted");
+      const onStdinClose = () => finish("quit");
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (!process.stdin.isTTY) {
+        process.stdin.once("end", onStdinClose);
+        process.stdin.once("close", onStdinClose);
+      }
       this.tuiState.onRerun = () => finish("rerun");
       this.tuiState.onQuit = () => finish("quit");
     });
@@ -145,12 +159,16 @@ export class PulseUI {
         this.refresh();
       },
       jobLogUpdate: () => {},
+      jobAttemptFinished: (n, r) => {
+        this.tuiState.jobFinished(n, r);
+        this.refresh();
+      },
       jobFinished: (n, r) => {
         this.tuiState.jobFinished(n, r);
         this.refresh();
       },
-      driverStarted: (n, d) => {
-        this.tuiState.driverStarted(n, d);
+      driverStarted: (n, d, jobNames) => {
+        this.tuiState.driverStarted(n, d, jobNames);
         this.refresh();
       },
       driverLogUpdate: (n, l) => {
@@ -159,14 +177,40 @@ export class PulseUI {
     };
   }
 
-  private refresh(): void {
-    if (!this.view) return;
-    const state = this.tuiState.state;
-    if (state.phase === "welcome") {
-      updateWelcome(this.view, this.tuiState, this.spinner);
-    } else {
-      updateRunView(this.view, this.tuiState, this.agent, this.repo, this.spinner);
+  private startActiveTimer(): void {
+    if (!this.view || this.view.renderer.isDestroyed || this.activeTimer) return;
+    this.activeTimer = setInterval(() => {
+      if (!this.view || this.view.renderer.isDestroyed) {
+        this.stopActiveTimer();
+        return;
+      }
+      this.spinner.tick();
+      this.refresh();
+    }, 100);
+  }
+
+  private stopActiveTimer(): void {
+    this.spinner.stop();
+    if (this.activeTimer) {
+      clearInterval(this.activeTimer);
+      this.activeTimer = null;
     }
-    this.view.renderer.requestRender();
+  }
+
+  private refresh(): void {
+    if (!this.view || this.view.renderer.isDestroyed) return;
+    try {
+      const state = this.tuiState.state;
+      if (state.phase === "welcome") {
+        updateWelcome(this.view, this.tuiState, this.spinner);
+      } else {
+        updateRunView(this.view, this.tuiState, this.agent, this.repo, this.spinner);
+      }
+      if (!this.view.renderer.isDestroyed) {
+        this.view.renderer.requestRender();
+      }
+    } catch {
+      // Ignore late post-destroy render attempts during concurrent shutdown.
+    }
   }
 }
