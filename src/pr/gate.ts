@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: MIT
 import { resolve } from "node:path";
 import { z } from "zod";
-import { DEFAULT_MAX_TEXT_BYTES, readBoundedFile } from "../core/fs-guard.js";
+import {
+  DEFAULT_MAX_TEXT_BYTES,
+  readBoundedFile,
+  readContainedRepoFile,
+} from "../core/fs-guard.js";
 import { InputError, decide, fetchPrState, verifyPr } from "./gate-engine.js";
-import type { Gate, Target } from "./types.js";
+import { type Gate, type Target, resolveGitHubHost } from "./types.js";
+
+export interface CheckGateOptions {
+  root?: string;
+}
 
 const schema = z
   .object({
@@ -36,9 +44,12 @@ export async function checkGate(
   head: string,
   path: string,
   signal: AbortSignal,
+  options?: CheckGateOptions,
 ): Promise<Gate> {
   signal.throwIfAborted();
-  const raw = readBoundedFile(resolve(path), DEFAULT_MAX_TEXT_BYTES);
+  const raw = options?.root
+    ? readContainedRepoFile(options.root, path, DEFAULT_MAX_TEXT_BYTES)
+    : readBoundedFile(resolve(path), DEFAULT_MAX_TEXT_BYTES);
   let data: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -51,7 +62,12 @@ export async function checkGate(
     throw new InputError(["input: not JSON"]);
   }
   const decision = decide(data);
-  if (data.repo !== target.repo || data.pr !== target.pr || data.head_sha !== head) {
+  if (
+    typeof data.repo !== "string" ||
+    data.repo.toLowerCase() !== target.repo.toLowerCase() ||
+    data.pr !== target.pr ||
+    data.head_sha !== head
+  ) {
     throw new Error("gate target mismatch");
   }
   const approvals = data.approvals as Array<{ via?: string; sha: string }>;
@@ -61,10 +77,11 @@ export async function checkGate(
   if (decision.waived.length > 0) {
     throw new Error("waived signal");
   }
-  const state = await fetchPrState(".", target.pr, signal, {
+  const host = resolveGitHubHost(process.env);
+  const state = await fetchPrState(options?.root ?? ".", target.pr, signal, {
     ...process.env,
-    GH_REPO: `github.com/${target.repo}`,
-    GH_HOST: "github.com",
+    GH_REPO: `${host}/${target.repo}`,
+    GH_HOST: host,
     GH_PROMPT_DISABLED: "1",
   });
   signal.throwIfAborted();

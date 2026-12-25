@@ -12,8 +12,12 @@ import {
   decide,
   health,
   healthAsync,
+  landedChanges,
+  landedChangesAsync,
   policyChain,
   policyChainAsync,
+  readOutcomes,
+  roundHalfToEven1,
   setup,
   setupAsync,
   validate,
@@ -624,6 +628,286 @@ print(json.dumps(out))
       // Null byte paths fail closed
       expect(() => policyChain(repo, ["a\0b.ts"])).toThrow(/null byte/);
     } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("matches Python gate.py verify_pr on stale via:session + unverified head approval (R95)", () => {
+    const data = hit(example(), "policy");
+    // Stale session approval on OLD (without valid carry) + unverified approval on HEAD.
+    approve(data, "owner", OLD, { via: "session" });
+    approve(data, "owner", HEAD);
+
+    const states = [
+      { headRefOid: HEAD, isDraft: false, reviews: [] },
+      {
+        headRefOid: HEAD,
+        isDraft: false,
+        reviews: [{ author: { login: "owner" }, state: "APPROVED", commit: { oid: OLD } }],
+      },
+    ];
+
+    const pyScript = `
+import json, runpy, sys
+gate = runpy.run_path(sys.argv[1])
+payload = json.loads(sys.stdin.read())
+verdict = gate["decide"](payload["data"])
+out = [gate["verify_pr"](payload["data"], verdict, st) for st in payload["states"]]
+print(json.dumps(out))
+`;
+    const pyRun = spawnSync("python3", ["-I", "-B", "-c", pyScript, GATE_PY], {
+      input: JSON.stringify({ data, states }),
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(pyRun.status, pyRun.stderr).toBe(0);
+    const pyVerdicts = JSON.parse(pyRun.stdout) as Array<{
+      may_land: boolean;
+      session_approvals: string[];
+      blocked_by: string[];
+    }>;
+
+    const tsBase = decide(data);
+    for (let i = 0; i < states.length; i++) {
+      const tsVerdict = verifyPr(data, tsBase, states[i] ?? {});
+      const pyVerdict = pyVerdicts[i];
+      expect(tsVerdict.may_land).toBe(false);
+      expect(tsVerdict.session_approvals).toEqual([]);
+      expect(tsVerdict).toEqual(pyVerdict);
+    }
+  });
+
+  it("matches Python round(x, 1) exact IEEE-754 half-to-even rounding (R84)", () => {
+    const samples: number[] = [
+      (1 * 1000) / 20000,
+      1.15,
+      -1.15,
+      0.05,
+      0.15,
+      0.25,
+      0.35,
+      0.45,
+      0.55,
+      0.65,
+      0.75,
+      0.85,
+      0.95,
+      2.65,
+      0,
+      1000 / 3,
+      2000 / 3,
+    ];
+    for (let r = 1; r <= 15; r++) {
+      for (const m of [7, 13, 19, 20, 40, 200, 2000, 20000, 30000]) {
+        samples.push((r * 1000) / m);
+      }
+    }
+
+    const pyRun = spawnSync(
+      "python3",
+      [
+        "-I",
+        "-B",
+        "-c",
+        "import json, sys; xs = json.loads(sys.stdin.read()); print(json.dumps([round(x, 1) for x in xs]))",
+      ],
+      { input: JSON.stringify(samples), encoding: "utf8", timeout: 15_000 },
+    );
+    expect(pyRun.status, pyRun.stderr).toBe(0);
+    const expected = JSON.parse(pyRun.stdout) as number[];
+
+    expect(roundHalfToEven1((1 * 1000) / 20000)).toBe(0.1);
+    expect(roundHalfToEven1(1.15)).toBe(1.1);
+    for (let i = 0; i < samples.length; i++) {
+      expect(roundHalfToEven1(samples[i] ?? 0), `sample #${i}: ${samples[i]}`).toBe(expected[i]);
+    }
+  });
+
+  it("handles bare CR outcomes.jsonl identically to Python gate.py (R86)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pulse-cr-outcomes-"));
+    try {
+      const ledgerPath = join(dir, "outcomes.jsonl");
+      const row1 = JSON.stringify({
+        id: "O1",
+        kind: "incident",
+        status: "open",
+        class_at_merge: 0,
+      });
+      const row2 = JSON.stringify({
+        id: "O2",
+        kind: "revert",
+        status: "closed",
+        class_at_merge: 1,
+      });
+      writeFileSync(ledgerPath, `${row1}\r${row2}\r`, "utf8");
+
+      const pyRun = spawnSync(
+        "python3",
+        [
+          "-I",
+          "-B",
+          "-c",
+          "import json, runpy, sys; gate = runpy.run_path(sys.argv[1]); print(json.dumps(gate['read_outcomes'](sys.argv[2])))",
+          GATE_PY,
+          ledgerPath,
+        ],
+        { encoding: "utf8", timeout: 15_000 },
+      );
+      expect(pyRun.status, pyRun.stderr).toBe(0);
+      expect(readOutcomes(ledgerPath)).toEqual(JSON.parse(pyRun.stdout));
+
+      // Bare CR malformed line reports exact line number 2
+      writeFileSync(ledgerPath, `${row1}\r{bad json\r`, "utf8");
+      expect(() => readOutcomes(ledgerPath)).toThrow(/:2: not JSON/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles relative repo paths, nonexistent repo errors, batched merges, and >8 MiB output in async git helpers (R83, R85, EN12)", async () => {
+    const base = mkdtempSync(join(tmpdir(), "pulse-async-git-parity-"));
+    const repo = join(base, "sub", "repo");
+    mkdirSync(repo, { recursive: true });
+    const origCwd = process.cwd();
+    let day = 1;
+    const git = (...args: string[]) => {
+      const stamp = `2026-11-${String(day).padStart(2, "0")}T12:00:00+00:00`;
+      return execFileSync("git", ["-C", repo, ...args], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Gate Test",
+          GIT_AUTHOR_EMAIL: "gate-test@example.invalid",
+          GIT_COMMITTER_NAME: "Gate Test",
+          GIT_COMMITTER_EMAIL: "gate-test@example.invalid",
+          GIT_AUTHOR_DATE: stamp,
+          GIT_COMMITTER_DATE: stamp,
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_SYSTEM: "/dev/null",
+        },
+      }).trim();
+    };
+
+    try {
+      git("init", "-q", "-b", "main");
+      writeFileSync(join(repo, "a.txt"), "1\n");
+      git("add", ".");
+      git("commit", "-qm", "init");
+
+      // Multi-merge topology including a branch forked off a previously merged revert (EN12).
+      day += 1;
+      git("switch", "-q", "-c", "feat-a");
+      writeFileSync(join(repo, "a.txt"), "2\n");
+      git("commit", "-qam", "feat a");
+      const featSha = git("rev-parse", "HEAD");
+      git("switch", "-q", "main");
+      day += 1;
+      git("merge", "-q", "--no-ff", "feat-a", "-m", "Merge feat-a");
+
+      day += 1;
+      git("switch", "-q", "-c", "rev-a");
+      git("revert", "--no-edit", featSha);
+      const revCommit = git("rev-parse", "HEAD");
+      git("switch", "-q", "main");
+      day += 1;
+      git("merge", "-q", "--no-ff", "rev-a", "-m", "Merge rev-a");
+
+      // Branch forked from revCommit (already merged) adding a normal non-revert commit.
+      day += 1;
+      git("switch", "-q", "-c", "follow-up", revCommit);
+      writeFileSync(join(repo, "b.txt"), "ok\n");
+      git("add", "b.txt");
+      git("commit", "-qm", "follow-up after revert");
+      git("switch", "-q", "main");
+      day += 1;
+      git("merge", "-q", "--no-ff", "follow-up", "-m", "Merge follow-up");
+
+      // Verify batched TS sync/async landedChanges matches Python gate.py 1:1.
+      const pyLanded = spawnSync(
+        "python3",
+        [
+          "-I",
+          "-B",
+          "-c",
+          "import json, runpy, sys; gate = runpy.run_path(sys.argv[1]); print(json.dumps(gate['landed_changes'](sys.argv[2], 'main', '2026-11-01T00:00:00+00:00')))",
+          GATE_PY,
+          repo,
+        ],
+        { encoding: "utf8", timeout: 15_000 },
+      );
+      expect(pyLanded.status, pyLanded.stderr).toBe(0);
+      const expectedRows = JSON.parse(pyLanded.stdout);
+
+      // R83: Relative repo path works identically in sync and async!
+      process.chdir(base);
+      const syncRows = landedChanges("sub/repo", "main", "2026-11-01T00:00:00+00:00");
+      const asyncRows = await landedChangesAsync("sub/repo", "main", "2026-11-01T00:00:00+00:00");
+      expect(syncRows).toEqual(expectedRows);
+      expect(asyncRows).toEqual(expectedRows);
+      expect(asyncRows.filter((r) => r.revert)).toHaveLength(1);
+
+      // R83: Nonexistent repo path reports git error, NEVER "git: not found on PATH".
+      const missingErr = await landedChangesAsync(
+        join(base, "does-not-exist"),
+        "main",
+        "2026-11-01T00:00:00+00:00",
+      ).catch((e) => e);
+      expect(missingErr).toBeInstanceOf(InputError);
+      expect(missingErr.message).not.toContain("not found on PATH");
+      expect(missingErr.message).toMatch(/rev-parse|cannot change/i);
+
+      // R85: policyChainAsync handles >8 MiB git ls-tree output cleanly under the 16 MiB cap.
+      const blobSha = execFileSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], {
+        input: "# policy\n",
+        encoding: "utf8",
+      }).trim();
+      const leafEntries = Array.from({ length: 400 }, (_, i) => {
+        const name = `file-${String(i).padStart(4, "0")}-${"x".repeat(80)}.txt`;
+        return `100644 blob ${blobSha}\t${name}`;
+      }).join("\n");
+      const leafTree = execFileSync("git", ["-C", repo, "mktree"], {
+        input: `${leafEntries}\n`,
+        encoding: "utf8",
+      }).trim();
+      const rootEntries = [
+        `100644 blob ${blobSha}\tPOLICY.md`,
+        ...Array.from({ length: 240 }, (_, i) => {
+          const dirName = `dir-${String(i).padStart(4, "0")}-${"y".repeat(20)}`;
+          return `040000 tree ${leafTree}\t${dirName}`;
+        }),
+      ].join("\n");
+      const bigTree = execFileSync("git", ["-C", repo, "mktree"], {
+        input: `${rootEntries}\n`,
+        encoding: "utf8",
+      }).trim();
+      const bigCommit = execFileSync(
+        "git",
+        ["-C", repo, "commit-tree", bigTree, "-m", "large monorepo tree"],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Gate Test",
+            GIT_AUTHOR_EMAIL: "gate-test@example.invalid",
+            GIT_COMMITTER_NAME: "Gate Test",
+            GIT_COMMITTER_EMAIL: "gate-test@example.invalid",
+          },
+        },
+      ).trim();
+
+      // Verify git ls-tree output truly exceeds 8 MiB (old runProcess default).
+      const lsSize = execFileSync(
+        "git",
+        ["-C", repo, "ls-tree", "-r", "--name-only", "-z", bigCommit, "--"],
+        { maxBuffer: 16 * 1024 * 1024 },
+      ).byteLength;
+      expect(lsSize).toBeGreaterThan(8 * 1024 * 1024);
+      expect(lsSize).toBeLessThan(16 * 1024 * 1024);
+
+      const bigChain = await policyChainAsync(repo, ["dir-0000/file.txt"], bigCommit);
+      expect(bigChain.paths["dir-0000/file.txt"]).toEqual(["POLICY.md"]);
+    } finally {
+      process.chdir(origCwd);
       rmSync(base, { recursive: true, force: true });
     }
   });

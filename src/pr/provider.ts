@@ -2,8 +2,11 @@
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
+import { redact, stripTerminalControl } from "../util.js";
 import { capture, shepherd, shepherdWorker } from "./process.js";
-import type { Snapshot } from "./types.js";
+import { type Snapshot, isValidGitHubHost, isValidGitHubRepo, resolveGitHubHost } from "./types.js";
+
+export { isValidGitHubHost, isValidGitHubRepo, resolveGitHubHost };
 
 const count = z.number().int().nonnegative().safe();
 const oid = z.string().regex(/^[0-9a-f]{40}$/);
@@ -12,6 +15,11 @@ const name = z
   .min(1)
   .max(512)
   .refine((s) => !/\p{Cc}/u.test(s) && s.trim() === s);
+const checkName = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine((s) => !/\p{Cc}/u.test(s) && s.trim().length > 0);
 const ids = z.array(z.object({ id: z.string().regex(/^[a-zA-Z0-9_=-]+$/) })).optional();
 const review = z.object({
   threads: ids,
@@ -28,6 +36,8 @@ const providerError = z.object({
   errorCode: count,
   retryAfterSeconds: z.number().nonnegative().finite().optional(),
   resetAt: z.number().nonnegative().finite().optional(),
+  code: z.string().max(128).optional(),
+  message: z.string().max(1024).optional(),
 });
 const status = z.object({
   repo: name,
@@ -57,7 +67,7 @@ const status = z.object({
   summary: z.object({ passing: count, inProgress: count, queued: count }),
   checks: z.array(
     z.object({
-      name,
+      name: checkName,
       runId: z.string().nullable().optional(),
       scope: z.literal("merge_group").optional(),
       commitOid: oid.optional(),
@@ -74,15 +84,15 @@ const status = z.object({
       ]),
     }),
   ),
-  inProgressChecks: z.array(z.object({ name, status: name })).optional(),
-  unreportedRequiredChecks: z.array(name).optional(),
-  ignoredNames: z.array(name).optional(),
-  skippedNames: z.array(name).optional(),
-  filteredNames: z.array(name).optional(),
+  inProgressChecks: z.array(z.object({ name: checkName, status: name })).optional(),
+  unreportedRequiredChecks: z.array(checkName).optional(),
+  ignoredNames: z.array(checkName).optional(),
+  skippedNames: z.array(checkName).optional(),
+  filteredNames: z.array(checkName).optional(),
   branchProtection: z
     .object({
       requiresStatusChecks: z.boolean(),
-      requiredStatusCheckContexts: z.array(name),
+      requiredStatusCheckContexts: z.array(checkName),
     })
     .nullable(),
   mergeRequirements: z
@@ -92,7 +102,7 @@ const status = z.object({
         resolved: z.boolean().optional(),
         unresolvedCount: count.optional(),
       }),
-      requiredStatusChecks: z.object({ contexts: z.array(name) }).optional(),
+      requiredStatusChecks: z.object({ contexts: z.array(checkName) }).optional(),
       branchUpToDate: z.object({ current: z.boolean() }).optional(),
     })
     .optional(),
@@ -105,6 +115,27 @@ export class ProviderRetry extends Error {
   constructor(readonly retryAfterMs: number) {
     super("Temporary GitHub error or quota limit");
   }
+}
+
+function matchesExpectedRepo(returnedRepo: string, expectedRepo: string, host: string): boolean {
+  const parts = returnedRepo.split("/");
+  if (parts.length === 2) {
+    return (
+      isValidGitHubRepo(returnedRepo) && returnedRepo.toLowerCase() === expectedRepo.toLowerCase()
+    );
+  }
+  if (parts.length === 3) {
+    const [returnedHost, owner, namePart] = parts;
+    const repoSlug = `${owner}/${namePart}`;
+    return (
+      returnedHost !== undefined &&
+      isValidGitHubHost(returnedHost) &&
+      returnedHost.toLowerCase() === host.toLowerCase() &&
+      isValidGitHubRepo(repoSlug) &&
+      repoSlug.toLowerCase() === expectedRepo.toLowerCase()
+    );
+  }
+  return false;
 }
 
 function reviewReasons(result: Status): string[] {
@@ -145,13 +176,14 @@ function checkEvidence(result: Status) {
   if (result.branchProtection?.requiresStatusChecks && !required.size)
     problems.push("Required check list missing");
   const { seen, failures } = completedChecks(result, problems);
-  const omitted = [
-    ...(result.ignoredNames ?? []),
-    ...(result.skippedNames ?? []),
-    ...(result.filteredNames ?? []),
-  ];
-  for (const check of omitted) {
+  const inProgressNames = new Set((result.inProgressChecks ?? []).map((c) => c.name));
+  for (const check of [...(result.ignoredNames ?? []), ...(result.skippedNames ?? [])]) {
     if (required.has(check)) problems.push(`Required check skipped, ignored or filtered: ${check}`);
+  }
+  for (const check of result.filteredNames ?? []) {
+    if (required.has(check) && !seen.has(check) && !inProgressNames.has(check)) {
+      problems.push(`Required check skipped, ignored or filtered: ${check}`);
+    }
   }
   const missing = Array.from(required).filter((n) => !seen.has(n));
   return { problems, failures, missing };
@@ -247,17 +279,14 @@ function readinessProblems(result: Status, missing: string[], failures: string[]
 }
 
 export async function observe(repo: string, pr: number, signal: AbortSignal): Promise<Snapshot> {
-  if (
-    !/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/.test(repo) ||
-    !Number.isSafeInteger(pr) ||
-    pr < 1
-  )
+  if (!isValidGitHubRepo(repo) || !Number.isSafeInteger(pr) || pr < 1)
     throw new Error("Invalid repository or pull request number");
+  const host = resolveGitHubHost(process.env);
   signal.throwIfAborted();
   const api = pathToFileURL(join(dirname(shepherd), "api.mjs")).href;
   const raw = await capture("node", [shepherdWorker, api, `${repo}#${pr}`], signal, {
     ...process.env,
-    GH_HOST: "github.com",
+    GH_HOST: host,
     GH_PROMPT_DISABLED: "1",
   });
   signal.throwIfAborted();
@@ -269,18 +298,23 @@ export async function observe(repo: string, pr: number, signal: AbortSignal): Pr
   }
   const error = providerError.safeParse(value);
   if (error.success) {
-    const { errorCode, retryAfterSeconds, resetAt } = error.data;
+    const { errorCode, retryAfterSeconds, resetAt, code, message } = error.data;
     if (errorCode === 75)
       throw new ProviderRetry(
         Math.max((retryAfterSeconds ?? 0) * 1000, (resetAt ?? 0) * 1000 - Date.now()),
       );
     if (errorCode === 77) throw new Error("GitHub authorization failed");
-    throw new Error(`Shepherd read failed (code ${errorCode})`);
+    const detail = [code, message]
+      .filter((part): part is string => Boolean(part))
+      .map((part) => redact(stripTerminalControl(part)).replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .join(": ");
+    throw new Error(`Shepherd read failed (code ${errorCode})${detail ? `: ${detail}` : ""}`);
   }
   const result = status.safeParse(value);
   if (!result.success)
     throw new Error(`Invalid Shepherd data at ${result.error.issues[0]?.path.join(".")}`);
-  if (result.data.repo.toLowerCase() !== repo.toLowerCase() || result.data.pr !== pr)
+  if (!matchesExpectedRepo(result.data.repo, repo, host) || result.data.pr !== pr)
     throw new Error("Shepherd returned a different repository or PR");
   return classify(result.data);
 }

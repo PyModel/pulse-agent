@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { capture } from "../../src/pr/process.js";
-import { ProviderRetry, observe } from "../../src/pr/provider.js";
+import { ProviderRetry, isValidGitHubRepo, observe } from "../../src/pr/provider.js";
 
 vi.mock("../../src/pr/process.js", () => ({
   capture: vi.fn(),
@@ -193,6 +193,99 @@ describe("Shepherd snapshots", () => {
   it("does not retry authorization errors or expose their body", async () => {
     vi.mocked(capture).mockResolvedValueOnce(JSON.stringify({ errorCode: 77, body: "private" }));
     await expect(observe(ref, 5, signal)).rejects.toThrow(/authorization/i);
+  });
+  it("allows dual-trigger filteredNames when check completed or is in progress (R87)", async () => {
+    const dualGreen = await read({ filteredNames: ["unit"] });
+    expect(dualGreen.state).toBe("green");
+
+    const dualPending = await read({
+      status: "IN_PROGRESS",
+      action: "wait",
+      summary: { passing: 0, queued: 0, inProgress: 1 },
+      checks: [],
+      inProgressChecks: [{ name: "unit", status: "IN_PROGRESS" }],
+      filteredNames: ["unit"],
+    });
+    expect(dualPending.state).toBe("pending");
+
+    const dualFailed = await read({
+      status: "FAILING",
+      action: "triage",
+      mergeStatus: "UNSTABLE",
+      summary: { passing: 0, queued: 0, inProgress: 0 },
+      checks: [{ name: "unit", runId: "99", conclusion: "FAILURE" }],
+      filteredNames: ["unit"],
+    });
+    expect(dualFailed.state).toBe("failed");
+    expect(dualFailed.failedChecks).toEqual(["unit"]);
+
+    const missingFiltered = await read({
+      mergeRequirements: {
+        ...requirements,
+        requiredStatusChecks: { contexts: ["unit", "integration"] },
+      },
+      filteredNames: ["integration"],
+    });
+    expect(missingFiltered.state).toBe("blocked");
+  });
+  it("rejects dot and dot-dot repository segments via isValidGitHubRepo (R88)", async () => {
+    expect(isValidGitHubRepo("owner/repo")).toBe(true);
+    expect(isValidGitHubRepo("org/.github")).toBe(true);
+    expect(isValidGitHubRepo("owner/.")).toBe(false);
+    expect(isValidGitHubRepo("owner/..")).toBe(false);
+    expect(isValidGitHubRepo("../repo")).toBe(false);
+    expect(isValidGitHubRepo("./repo")).toBe(false);
+    expect(isValidGitHubRepo("owner/repo/extra")).toBe(false);
+
+    await expect(observe("owner/..", 5, signal)).rejects.toThrow(/Invalid repository/i);
+    await expect(observe("owner/.", 5, signal)).rejects.toThrow(/Invalid repository/i);
+    expect(capture).not.toHaveBeenCalled();
+  });
+  it("accepts GitHub check names with leading/trailing spaces but rejects whitespace-only or control chars (R104)", async () => {
+    const padded = " Build / Unit ";
+    const ok = await read({
+      mergeRequirements: {
+        ...requirements,
+        requiredStatusChecks: { contexts: [padded] },
+      },
+      checks: [{ name: padded, conclusion: "SUCCESS" }],
+    });
+    expect(ok.state).toBe("green");
+
+    await expect(read({ checks: [{ name: "   ", conclusion: "SUCCESS" }] })).rejects.toThrow();
+    await expect(read({ checks: [{ name: "unit\0", conclusion: "SUCCESS" }] })).rejects.toThrow();
+    await expect(read({ checks: [{ name: "unit\n", conclusion: "SUCCESS" }] })).rejects.toThrow();
+  });
+  it("forwards configured GH_HOST and validates host-qualified repository metadata (EN12)", async () => {
+    const prevHost = process.env.GH_HOST;
+    process.env.GH_HOST = "ghe.example.com";
+    try {
+      const ok = await read({ repo: "ghe.example.com/owner/example" });
+      expect(ok.state).toBe("green");
+      const env = vi.mocked(capture).mock.calls[0]?.[3];
+      expect(env?.GH_HOST).toBe("ghe.example.com");
+
+      await expect(read({ repo: "other.example.com/owner/example" })).rejects.toThrow(
+        /different repository/i,
+      );
+    } finally {
+      if (prevHost === undefined) Reflect.deleteProperty(process.env, "GH_HOST");
+      else process.env.GH_HOST = prevHost;
+    }
+  });
+  it("includes redacted diagnostic details for non-retry/non-auth provider failures (EN8)", async () => {
+    vi.mocked(capture).mockResolvedValueOnce(
+      JSON.stringify({
+        errorCode: 70,
+        code: "ECONNRESET",
+        message: "upstream failed Bearer secret_tok_123",
+      }),
+    );
+    const err = await observe(ref, 5, signal).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toContain("code 70");
+    expect(err.message).toContain("ECONNRESET");
+    expect(err.message).not.toContain("secret_tok_123");
   });
 });
 

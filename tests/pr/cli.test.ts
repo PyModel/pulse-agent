@@ -151,3 +151,55 @@ it("rejects a different origin even when both repositories have the same commit"
   expect(invoke(fix)).toMatchObject({ code: 2, output: { status: "error" } });
   expect(readFileSync(file("value.txt"), "utf8")).toBe("bad\n");
 });
+it("rejects invalid --wait strings, dot-segment repos, and preserves positional args with repeatable --files (R12, R13, R88)", () => {
+  const emptyWait = invoke(["--wait", ""]);
+  expect(emptyWait.code).toBe(2);
+  expect(emptyWait.output).toMatchObject({ status: "error" });
+
+  const sciWait = invoke(["--wait", "1e2"]);
+  expect(sciWait.code).toBe(2);
+  expect(sciWait.output).toMatchObject({ status: "error" });
+
+  const dotRepo = spawnSync("bun", [cli, "pr", "owner/..", "123"], {
+    cwd,
+    encoding: "utf8",
+    timeout: 4000,
+  });
+  expect(dotRepo.status).toBe(2);
+  expect(JSON.parse(dotRepo.stderr)).toMatchObject({ status: "error" });
+
+  // Repeatable --files placed before <repository> <number> does not swallow positional args
+  remote(false);
+  const beforePositional = spawnSync(
+    "bun",
+    [
+      cli,
+      "pr",
+      "--fix",
+      "codex",
+      "--check",
+      "unit",
+      "--job",
+      "ci.yml:unit",
+      "--files",
+      "value.txt",
+      "owner/demo",
+      "123",
+    ],
+    {
+      cwd,
+      encoding: "utf8",
+      timeout: 4000,
+      env: {
+        PATH: `${cwd}:${process.env.PATH}`,
+        HOME: cwd,
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+      },
+    },
+  );
+  expect(beforePositional.status, beforePositional.stderr).toBe(1);
+  expect(JSON.parse(beforePositional.stdout)).toMatchObject({
+    status: "local_candidate",
+    files: ["value.txt"],
+  });
+});

@@ -43,7 +43,7 @@ export class InputError extends Error {
 }
 
 export interface GateVerdict {
-  pr: number | null | undefined;
+  pr: number | string | null | undefined;
   head_sha: string;
   verdict: "0_HUMAN" | "1_HUMAN" | "2_HUMAN";
   class: number;
@@ -128,6 +128,9 @@ function checkFloors(floors: unknown, problems: string[]): void {
     if (typeof floor.hit !== "boolean") {
       problems.push(`floors[${kind}].hit: must be true or false`);
     }
+    if (floor.why !== undefined && typeof floor.why !== "string") {
+      problems.push(`floors[${kind}].why: must be a string`);
+    }
   }
   for (const kind of REQUIRED_FLOORS) {
     if (!seen.has(kind)) problems.push(`floors: built-in kind ${kind} has no answer`);
@@ -152,6 +155,9 @@ function checkClassifiers(classifiers: unknown, problems: string[]): void {
     const humans = answer.humans === undefined ? 1 : answer.humans;
     if (humans !== 1 && humans !== 2) {
       problems.push(`classifiers[${name}].humans: must be 1 or 2`);
+    }
+    if (answer.why !== undefined && typeof answer.why !== "string") {
+      problems.push(`classifiers[${name}].why: must be a string`);
     }
   }
 }
@@ -232,6 +238,17 @@ function checkBreakGlass(data: Record<string, unknown>, problems: string[]): voi
 export function validate(data: unknown): string[] {
   if (!isPlainObject(data)) return ["input: must be a JSON object"];
   const problems: string[] = [];
+  if (
+    data.pr !== undefined &&
+    data.pr !== null &&
+    !(typeof data.pr === "number" && Number.isSafeInteger(data.pr)) &&
+    !(typeof data.pr === "string" && data.pr.length > 0)
+  ) {
+    problems.push("pr: must be an integer, a non-empty string, or null");
+  }
+  if (data.why !== undefined && typeof data.why !== "string") {
+    problems.push("why: must be a string");
+  }
   const head = data.head_sha;
   if (!(typeof head === "string" && SHA_RE.test(head))) {
     problems.push("head_sha: must be a 40-hex commit SHA");
@@ -462,7 +479,7 @@ export function decide(data: unknown): GateVerdict {
     blocked.push(`break glass: ${glass.declared_by} has no approval that holds at this head`);
   }
   return {
-    pr: (input.pr === undefined ? null : input.pr) as number | null,
+    pr: (input.pr === undefined ? null : input.pr) as number | string | null,
     head_sha: head,
     verdict: `${cls}_HUMAN` as "0_HUMAN" | "1_HUMAN" | "2_HUMAN",
     class: cls,
@@ -612,6 +629,7 @@ export {
   policyChain,
   policyChainAsync,
   readOutcomes,
+  roundHalfToEven1,
   setup,
   setupAsync,
 } from "./gate-repo.js";

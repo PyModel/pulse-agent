@@ -24,6 +24,10 @@ import {
 
 const REVERTS_RE = /This reverts commit [0-9a-f]{7,40}/;
 const PLACEHOLDER_RE = /^(<[^>]*>|none|none yet|n\/a|tbd|todo|-)?$/i;
+const GIT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const LINE_SPLIT_RE = /\r\n|\r|\n/;
+const FLOAT64_BUF = new ArrayBuffer(8);
+const FLOAT64_VIEW = new DataView(FLOAT64_BUF);
 
 interface GitLogEntry {
   sha: string;
@@ -32,22 +36,39 @@ interface GitLogEntry {
   body: string;
 }
 
-/** Round to 1 decimal place using round-half-to-even (matching Python `round(x, 1)`). */
-function roundHalfToEven1(value: number): number {
-  const scaled = value * 10;
-  const floored = Math.floor(scaled);
-  const diff = scaled - floored;
-  if (Math.abs(diff - 0.5) < 1e-9) {
-    return (floored % 2 === 0 ? floored : floored + 1) / 10;
+function splitLines(text: string): string[] {
+  return text.split(LINE_SPLIT_RE);
+}
+
+/**
+ * Exact IEEE-754 binary64 round-half-to-even to 1 decimal place, matching Python `round(x, 1)`.
+ * Decomposes `value` into its exact dyadic rational `(-1)^s * m * 2^e` using `BigInt`.
+ */
+export function roundHalfToEven1(value: number): number {
+  if (!Number.isFinite(value) || value === 0) return value;
+  FLOAT64_VIEW.setFloat64(0, value, false);
+  const bits = FLOAT64_VIEW.getBigUint64(0, false);
+  const sign = bits >> 63n;
+  const expBits = Number((bits >> 52n) & 0x7ffn);
+  const fracBits = bits & 0x000f_ffff_ffff_ffffn;
+  const mantissa = expBits === 0 ? fracBits : (1n << 52n) | fracBits;
+  const exp = expBits === 0 ? -1074 : expBits - 1075;
+  if (exp >= 0) return value;
+  const num = mantissa * 10n;
+  const den = 1n << BigInt(-exp);
+  let q = num / den;
+  const remTwice = (num % den) << 1n;
+  if (remTwice > den || (remTwice === den && (q & 1n) === 1n)) {
+    q += 1n;
   }
-  return Math.round(scaled) / 10;
+  return Number(`${sign ? "-" : ""}${q}e-1`);
 }
 
 function runGitSync(repo: string, args: string[]) {
   const done = spawnSync("git", ["-C", repo, ...args], {
     encoding: "utf8",
     timeout: GIT_TIMEOUT_SECONDS * 1000,
-    maxBuffer: 16 * 1024 * 1024,
+    maxBuffer: GIT_MAX_OUTPUT_BYTES,
   });
   if (done.error) {
     const code = (done.error as NodeJS.ErrnoException).code;
@@ -66,8 +87,9 @@ async function runGitAsync(repo: string, args: string[], signal?: AbortSignal) {
   signal?.throwIfAborted();
   try {
     const res = await runProcess("git", ["-C", repo, ...args], {
-      cwd: repo,
+      cwd: process.cwd(),
       timeoutMs: GIT_TIMEOUT_SECONDS * 1000,
+      maxOutputBytes: GIT_MAX_OUTPUT_BYTES,
       signal,
     });
     if (res.cancelled) throw new InputError(["git operation aborted"]);
@@ -160,6 +182,77 @@ async function gitLogAsync(
   );
 }
 
+function collectFirstParentSpine(
+  newestMergeSha: string,
+  bySha: Map<string, GitLogEntry>,
+): { spine: GitLogEntry[]; covered: Set<string> } {
+  const spine: GitLogEntry[] = [];
+  const covered = new Set<string>();
+  let cur: string | undefined = newestMergeSha;
+  while (cur && !covered.has(cur)) {
+    const entry = bySha.get(cur);
+    if (!entry) break;
+    covered.add(cur);
+    spine.push(entry);
+    cur = entry.parents[0];
+  }
+  return { spine, covered };
+}
+
+function markBroughtInReverts(
+  startSha: string,
+  bySha: Map<string, GitLogEntry>,
+  ancestors: Set<string>,
+): boolean {
+  let hasRevert = false;
+  const stack: string[] = [startSha];
+  while (stack.length > 0) {
+    const sha = stack.pop();
+    if (!sha || ancestors.has(sha)) continue;
+    const node = bySha.get(sha);
+    if (!node) continue;
+    ancestors.add(sha);
+    if (isRevert(node.subject, node.body)) hasRevert = true;
+    for (const parent of node.parents) {
+      if (!ancestors.has(parent) && bySha.has(parent)) stack.push(parent);
+    }
+  }
+  return hasRevert;
+}
+
+function computeMergeReverts(
+  newestMergeSha: string,
+  batchEntries: GitLogEntry[],
+): { mergeReverts: Set<string>; covered: Set<string> } {
+  const bySha = new Map<string, GitLogEntry>();
+  for (const entry of batchEntries) bySha.set(entry.sha, entry);
+  const { spine, covered } = collectFirstParentSpine(newestMergeSha, bySha);
+  const ancestors = new Set<string>();
+  const mergeReverts = new Set<string>();
+  for (let i = spine.length - 1; i >= 0; i--) {
+    const commit = spine[i];
+    if (commit && markBroughtInReverts(commit.sha, bySha, ancestors)) {
+      mergeReverts.add(commit.sha);
+    }
+  }
+  return { mergeReverts, covered };
+}
+
+function buildLandedRows(
+  firstParents: GitLogEntry[],
+  mergeReverts: Set<string>,
+): Array<{ sha: string; subject: string; revert: boolean }> {
+  return firstParents.map(({ sha, subject, body }) => ({
+    sha,
+    subject,
+    revert: isRevert(subject, body) || mergeReverts.has(sha),
+  }));
+}
+
+function pendingMergeCommits(firstParents: GitLogEntry[]): GitLogEntry[] {
+  return firstParents.filter((c) => !isRevert(c.subject, c.body) && c.parents.length > 1);
+}
+
 export function landedChanges(
   repo: string,
   branch: string,
@@ -174,22 +267,23 @@ export function landedChanges(
     throw new InputError([`branch: ${branch} does not resolve to a commit in ${repo}`]);
   }
   const windowArgs = [`--since=${since}`, ...(until ? [`--until=${until}`] : [])];
-  const rows: Array<{ sha: string; subject: string; revert: boolean }> = [];
-  for (const { sha, parents, subject, body } of gitLog(
-    repo,
-    "--first-parent",
-    ...windowArgs,
-    branch,
-    "--",
-  )) {
-    let revert = isRevert(subject, body);
-    if (!revert && parents.length > 1) {
-      const broughtIn = gitLog(repo, `${parents[0]}..${sha}`, "--");
-      revert = broughtIn.some((c) => isRevert(c.subject, c.body));
-    }
-    rows.push({ sha, subject, revert });
+  const firstParents = gitLog(repo, "--first-parent", ...windowArgs, branch, "--");
+  const merges = pendingMergeCommits(firstParents);
+  if (!merges.length) return buildLandedRows(firstParents, new Set());
+
+  const newest = merges[0];
+  const oldest = merges[merges.length - 1];
+  const rangeStart = oldest?.parents[0];
+  if (!newest || !rangeStart) return buildLandedRows(firstParents, new Set());
+
+  const batch = gitLog(repo, `${rangeStart}..${newest.sha}`, "--");
+  const { mergeReverts, covered } = computeMergeReverts(newest.sha, batch);
+  for (const m of merges) {
+    if (covered.has(m.sha) || !m.parents[0]) continue;
+    const broughtIn = gitLog(repo, `${m.parents[0]}..${m.sha}`, "--");
+    if (broughtIn.some((c) => isRevert(c.subject, c.body))) mergeReverts.add(m.sha);
   }
-  return rows;
+  return buildLandedRows(firstParents, mergeReverts);
 }
 
 export async function landedChangesAsync(
@@ -217,16 +311,22 @@ export async function landedChangesAsync(
     ["--first-parent", ...windowArgs, branch, "--"],
     signal,
   );
-  const rows: Array<{ sha: string; subject: string; revert: boolean }> = [];
-  for (const { sha, parents, subject, body } of firstParents) {
-    let revert = isRevert(subject, body);
-    if (!revert && parents.length > 1) {
-      const broughtIn = await gitLogAsync(repo, [`${parents[0]}..${sha}`, "--"], signal);
-      revert = broughtIn.some((c) => isRevert(c.subject, c.body));
-    }
-    rows.push({ sha, subject, revert });
+  const merges = pendingMergeCommits(firstParents);
+  if (!merges.length) return buildLandedRows(firstParents, new Set());
+
+  const newest = merges[0];
+  const oldest = merges[merges.length - 1];
+  const rangeStart = oldest?.parents[0];
+  if (!newest || !rangeStart) return buildLandedRows(firstParents, new Set());
+
+  const batch = await gitLogAsync(repo, [`${rangeStart}..${newest.sha}`, "--"], signal);
+  const { mergeReverts, covered } = computeMergeReverts(newest.sha, batch);
+  for (const m of merges) {
+    if (covered.has(m.sha) || !m.parents[0]) continue;
+    const broughtIn = await gitLogAsync(repo, [`${m.parents[0]}..${m.sha}`, "--"], signal);
+    if (broughtIn.some((c) => isRevert(c.subject, c.body))) mergeReverts.add(m.sha);
   }
-  return rows;
+  return buildLandedRows(firstParents, mergeReverts);
 }
 
 function validateOutcomeRow(
@@ -294,7 +394,7 @@ export function readOutcomes(path?: string | null): OutcomeRow[] {
   } catch (err) {
     throw new InputError([`${path}: ${err instanceof Error ? err.message : String(err)}`]);
   }
-  return parseOutcomes(text.split(/\r?\n/), path);
+  return parseOutcomes(splitLines(text), path);
 }
 
 function isRecorded(sha: string, rows: OutcomeRow[]): boolean {
@@ -396,7 +496,7 @@ export function health(opts: HealthOptions) {
     const ledgerText = opts.outcomes ? showAtRef(opts.repo, opts.ref, opts.outcomes) : null;
     rows =
       ledgerText !== null
-        ? parseOutcomes(ledgerText.split(/\r?\n/), `${opts.ref}:${opts.outcomes}`)
+        ? parseOutcomes(splitLines(ledgerText), `${opts.ref}:${opts.outcomes}`)
         : [];
     ledgerFound = ledgerText !== null ? `${opts.ref}:${opts.outcomes}` : null;
   } else {
@@ -417,7 +517,7 @@ export async function healthAsync(opts: HealthOptions, signal?: AbortSignal) {
       : null;
     rows =
       ledgerText !== null
-        ? parseOutcomes(ledgerText.split(/\r?\n/), `${opts.ref}:${opts.outcomes}`)
+        ? parseOutcomes(splitLines(ledgerText), `${opts.ref}:${opts.outcomes}`)
         : [];
     ledgerFound = ledgerText !== null ? `${opts.ref}:${opts.outcomes}` : null;
   } else {
@@ -541,7 +641,7 @@ export async function policyChainAsync(
 function sectionLines(policy: string, section: string): string[] {
   let inside = false;
   const lines: string[] = [];
-  for (const line of policy.split(/\r?\n/)) {
+  for (const line of splitLines(policy)) {
     if (line.startsWith("## ")) {
       inside = line.slice(3).trim().toLowerCase() === section;
     } else if (inside) {
@@ -622,8 +722,7 @@ function buildSetupReport(
       `name the command or scanner for ${signal} under ## Signals; until then it reads not_run`,
     );
   }
-  const rows =
-    ledgerText !== null ? parseOutcomes(ledgerText.split(/\r?\n/), `${ref}:${ledger}`) : [];
+  const rows = ledgerText !== null ? parseOutcomes(splitLines(ledgerText), `${ref}:${ledger}`) : [];
   check(
     "ledger",
     ledgerText !== null,

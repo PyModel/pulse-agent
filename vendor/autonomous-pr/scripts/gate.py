@@ -210,6 +210,21 @@ def _change_class(data):
     return cls, reasons
 
 
+def _approval_holds(approval, head, cls):
+    """True when one approval counts at head for a change of class cls."""
+    if approval['sha'] == head:
+        return True
+    carry = approval.get('carry') or {}
+    return (
+        carry.get('within_comments') is True
+        and carry.get('adds_scope') is False
+        and carry.get('adds_risk') is False
+        and isinstance(approval.get('class_at_approval'), int)
+        and not isinstance(approval.get('class_at_approval'), bool)
+        and approval['class_at_approval'] >= cls
+    )
+
+
 def _count_humans(data, cls):
     """Listed humans whose approval holds at the head SHA, and those who must approve again."""
     head, listed = data['head_sha'], set(data['humans'])
@@ -218,16 +233,7 @@ def _count_humans(data, cls):
         who = approval['human']
         if who not in listed or who in counted:
             continue
-        carry = approval.get('carry') or {}
-        carried = (
-            carry.get('within_comments') is True
-            and carry.get('adds_scope') is False
-            and carry.get('adds_risk') is False
-            and isinstance(approval.get('class_at_approval'), int)
-            and not isinstance(approval.get('class_at_approval'), bool)
-            and approval['class_at_approval'] >= cls
-        )
-        if approval['sha'] == head or carried:
+        if _approval_holds(approval, head, cls):
             counted.append(who)
             if who in stale:
                 stale.remove(who)
@@ -354,7 +360,7 @@ def verify_pr(data, verdict, state):
             latest[((review.get('author') or {}).get('login') or '').lower()] = review
     session = []
     for who in verdict['humans_counted']:
-        mine = [a for a in data['approvals'] if a['human'] == who]
+        mine = [a for a in data['approvals'] if a['human'] == who and _approval_holds(a, head, verdict['class'])]
         if any(a.get('via') == 'session' for a in mine):
             session.append(who)
             continue

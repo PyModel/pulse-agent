@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { ProviderRetry } from "../../src/pr/provider.js";
 import { steward } from "../../src/pr/steward.js";
-import type { Snapshot } from "../../src/pr/types.js";
+import type { Snapshot, StewardProgressEvent } from "../../src/pr/types.js";
 
 const head = "a".repeat(40);
 const next = "b".repeat(40);
@@ -169,4 +169,155 @@ it("treats an event as a wakeup and reads fresh evidence", async () => {
   expect((await result).status).toBe("failed");
   expect(reads).toBe(2);
   expect(event).toHaveBeenCalledTimes(1);
+});
+
+it("honors a refreshed readyDelayMs extension instead of declaring ready prematurely (R91)", async () => {
+  vi.useFakeTimers();
+  let reads = 0;
+  const responses: Snapshot[] = [
+    { ...snapshot("green"), readyDelayMs: 10_000 },
+    // At t=10s, Shepherd still reports 5s remaining (refreshed delay on the same head).
+    { ...snapshot("green"), readyDelayMs: 5_000 },
+    snapshot("green"),
+    snapshot("green"),
+  ];
+  const result = steward(
+    {
+      observe: async () => responses[reads++] ?? snapshot("green"),
+      gate: async () => pass,
+    },
+    30,
+    signal,
+  );
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(reads).toBe(2);
+  await vi.advanceTimersByTimeAsync(4_999);
+  expect(reads).toBe(2);
+  await vi.advanceTimersByTimeAsync(1);
+  expect((await result).status).toBe("ready");
+  expect(reads).toBe(4);
+});
+
+it("returns changed when final confirmation observation re-introduces readyDelayMs (R91)", async () => {
+  vi.useFakeTimers();
+  let reads = 0;
+  const responses: Snapshot[] = [
+    { ...snapshot("green"), readyDelayMs: 10_000 },
+    snapshot("green"),
+    // Final confirmation read suddenly reports a new delay.
+    { ...snapshot("green"), readyDelayMs: 4_000 },
+  ];
+  const result = steward(
+    {
+      observe: async () => responses[reads++] ?? snapshot("green"),
+      gate: async () => pass,
+    },
+    30,
+    signal,
+  );
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect((await result).status).toBe("changed");
+});
+
+it("sleeps exact readyDelayMs or Retry-After instead of flooring with 60s backoff interval (R92)", async () => {
+  vi.useFakeTimers();
+  const randSpy = vi.spyOn(Math, "random").mockReturnValue(0.5);
+  try {
+    let reads = 0;
+    const result = steward(
+      {
+        observe: async () => {
+          const idx = reads++;
+          // Escalate backoff across 4 pending reads (5s -> 10s -> 20s -> 40s -> next interval is 60s).
+          if (idx < 4) return snapshot("pending");
+          if (idx === 4) return { ...snapshot("green"), readyDelayMs: 2_000 };
+          if (idx === 5) throw new ProviderRetry(1_500);
+          return snapshot("green");
+        },
+        gate: async () => pass,
+      },
+      300,
+      signal,
+    );
+    for (const ms of [5_000, 10_000, 20_000, 40_000]) {
+      await vi.advanceTimersByTimeAsync(ms);
+    }
+    expect(reads).toBe(5);
+    // Next wait must be exact 2000ms (NOT 60_000ms backoff!).
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(reads).toBe(5);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reads).toBe(6);
+    // Next wait from ProviderRetry(1500) must be exact 1500ms (NOT 60_000ms!).
+    await vi.advanceTimersByTimeAsync(1_499);
+    expect(reads).toBe(6);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await result).status).toBe("ready");
+    expect(reads).toBe(8);
+  } finally {
+    randSpy.mockRestore();
+  }
+});
+
+it("falls back to backoff interval when ProviderRetry has zero delay (R92)", async () => {
+  vi.useFakeTimers();
+  const randSpy = vi.spyOn(Math, "random").mockReturnValue(0.5);
+  try {
+    let reads = 0;
+    const result = steward(
+      {
+        observe: async () => {
+          if (!reads++) throw new ProviderRetry(0);
+          return snapshot("green");
+        },
+        gate: async () => pass,
+      },
+      30,
+      signal,
+    );
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(reads).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await result).status).toBe("ready");
+  } finally {
+    randSpy.mockRestore();
+  }
+});
+
+it("streams structured StewardProgressEvent callbacks via options and ops (EN12)", async () => {
+  vi.useFakeTimers();
+  const events: StewardProgressEvent[] = [];
+  let reads = 0;
+  const result = steward(
+    {
+      observe: async () => {
+        const idx = reads++;
+        if (idx === 0) return { ...snapshot("green"), readyDelayMs: 2_000 };
+        return snapshot("green");
+      },
+      gate: async () => pass,
+    },
+    30,
+    signal,
+    { onEvent: (event) => events.push(event) },
+  );
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect((await result).status).toBe("ready");
+  expect(events.map((e) => e.type)).toEqual(["wait_tick", "gate_check"]);
+  expect(events[0]).toMatchObject({ type: "wait_tick", attempt: 1, head, delayMs: 2000 });
+
+  // Also verify onEvent on Operations (StewardPorts) during repair_start
+  const repairEvents: StewardProgressEvent[] = [];
+  let rReads = 0;
+  const rOut = await steward(
+    {
+      observe: async () => snapshot(rReads++ ? "green" : "failed"),
+      repair: async () => ["a.ts"],
+      onEvent: (event) => repairEvents.push(event),
+    },
+    0,
+    signal,
+  );
+  expect(rOut.status).toBe("local_candidate");
+  expect(repairEvents).toEqual([{ type: "repair_start", head, failedChecks: ["unit"] }]);
 });
