@@ -1,10 +1,23 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  AbortedError,
   type CmdlineProbe,
   LockAcquireError,
   type LockfileV1,
@@ -14,6 +27,7 @@ import {
   type Signaler,
   decide,
   fileSnapshot,
+  fileSnapshotAsync,
   parseLockfile,
   shouldIgnore,
 } from "../../src/core/watcher.js";
@@ -715,7 +729,7 @@ describe("PulseLock acquire/release", () => {
     expect(body.pid).toBe(12345);
   });
 
-  it("heartbeat advances heartbeatAt on its owned inode", async () => {
+  it("heartbeat advances heartbeatAt on its owned inode with constant padded size (R68)", async () => {
     let t = 1_000_000;
     const lock = mkLock(
       tmp,
@@ -727,12 +741,150 @@ describe("PulseLock acquire/release", () => {
       { heartbeatIntervalMs: 10 },
     );
     lock.acquire();
+    const size1 = statSync(lockPath).size;
     const first = JSON.parse(readFileSync(lockPath, "utf-8"));
     expect(first.heartbeatAt).toBe(1_000_000);
-    t = 1_006_000;
+    expect(size1).toBe(512);
+    t = 1_006_000_000;
     await new Promise((resolve) => setTimeout(resolve, 50));
+    const size2 = statSync(lockPath).size;
     const second = JSON.parse(readFileSync(lockPath, "utf-8"));
     expect(second.heartbeatAt).toBeGreaterThan(first.heartbeatAt);
+    expect(size2).toBe(512);
     lock.release();
+  });
+
+  it("ignores .egg-info dirs, outside paths, and unreadable subdirs in sync & async snapshots (R64, R65, R69, EN5)", async () => {
+    expect(shouldIgnore("/repo/mypkg.egg-info/PKG-INFO", "/repo")).toBe(true);
+    expect(shouldIgnore("/repo/mypkg.egg-info", "/repo")).toBe(true);
+    expect(shouldIgnore("/outside/file.ts", "/repo")).toBe(true);
+    expect(shouldIgnore("/repo/../outside.ts", "/repo")).toBe(true);
+
+    mkdirSync(join(tmp, "demo.egg-info"), { recursive: true });
+    writeFileSync(join(tmp, "demo.egg-info", "PKG-INFO"), "meta");
+    writeFileSync(join(tmp, "keep.ts"), "export const x = 1;");
+
+    const lockedDir = join(tmp, "noaccess");
+    mkdirSync(lockedDir);
+    writeFileSync(join(lockedDir, "secret.ts"), "nope");
+    const nonRoot = process.getuid && process.getuid() !== 0;
+    if (nonRoot) chmodSync(lockedDir, 0o000);
+    try {
+      const syncSnap = fileSnapshot(tmp);
+      const asyncSnap = await fileSnapshotAsync(tmp);
+      expect(syncSnap.has("keep.ts")).toBe(true);
+      expect([...syncSnap.keys()].some((k) => k.includes(".egg-info"))).toBe(false);
+      expect([...asyncSnap.entries()]).toEqual([...syncSnap.entries()]);
+
+      const aborted = new AbortController();
+      aborted.abort();
+      await expect(fileSnapshotAsync(tmp, aborted.signal)).rejects.toBeInstanceOf(AbortedError);
+    } finally {
+      if (nonRoot) chmodSync(lockedDir, 0o700);
+    }
+  });
+
+  it("bounds parseLockfile, rejects symlinks/FIFOs, and tolerates concurrent unlink on release (R66)", () => {
+    writeFileSync(lockPath, "x".repeat(5000));
+    expect(parseLockfile(lockPath)).toEqual({ kind: "malformed" });
+
+    const realTarget = join(tmp, "target.txt");
+    writeFileSync(realTarget, "123");
+    rmSync(lockPath, { force: true });
+    symlinkSync(realTarget, lockPath);
+    expect(() => parseLockfile(lockPath)).toThrow();
+    rmSync(lockPath, { force: true });
+
+    const mk = spawnSync("mkfifo", [lockPath], { stdio: "ignore" });
+    if (mk.status === 0) {
+      const t0 = performance.now();
+      expect(() => parseLockfile(lockPath)).toThrow(LockAcquireError);
+      expect(performance.now() - t0).toBeLessThan(1000);
+      rmSync(lockPath, { force: true });
+    }
+
+    const lock = mkLock(tmp, {
+      now: () => 1_000_000,
+      pidAlive: () => false,
+      probeCmdline: () => PULSE_CMDLINE,
+    });
+    lock.acquire();
+    unlinkSync(lockPath);
+    expect(() => lock.release()).not.toThrow();
+  });
+
+  it("recovers abandoned dead-contender reclaim guards instead of deadlocking (R67)", () => {
+    writeV1(lockPath, {
+      version: 1,
+      pid: 42,
+      cmdline: PULSE_CMDLINE,
+      startedAt: 0,
+      heartbeatAt: 0,
+    });
+    const st = lstatSync(lockPath);
+    const guardPath = `${lockPath}.reclaim.${st.dev}.${st.ino}`;
+    writeV1(guardPath, {
+      version: 1,
+      pid: 777,
+      cmdline: PULSE_CMDLINE,
+      startedAt: 0,
+      heartbeatAt: 0,
+    });
+
+    // Live contender guard still blocks
+    const blocked = mkLock(tmp, {
+      now: () => 1_000_000,
+      pidAlive: (pid) => pid === 777,
+      probeCmdline: () => PULSE_CMDLINE,
+    });
+    expect(() => blocked.acquire()).toThrow(/recovery in progress/i);
+
+    // Dead contender guard is reclaimed cleanly
+    const recovered = mkLock(tmp, {
+      now: () => 1_000_000,
+      pidAlive: () => false,
+      probeCmdline: () => PULSE_CMDLINE,
+    });
+    expect(() => recovered.acquire()).not.toThrow();
+    expect(existsSync(guardPath)).toBe(false);
+    recovered.release();
+  });
+
+  it("reclaims restarted container lock with matching PID 1 when bootId differs and supports inStateDir (R39, R70, EN4)", () => {
+    writeV1(lockPath, {
+      version: 1,
+      pid: 1,
+      cmdline: PULSE_CMDLINE,
+      startedAt: 0,
+      heartbeatAt: 999_000,
+      bootId: "container-boot-old",
+    });
+    expect(
+      decide(parseLockfile(lockPath), {
+        pidAlive: () => true,
+        bootId: "container-boot-new",
+      }),
+    ).toBe("reclaim");
+
+    const lock = mkLock(
+      tmp,
+      {
+        now: () => 1_000_000,
+        pidAlive: () => true,
+        probeCmdline: () => PULSE_CMDLINE,
+      },
+      { bootId: () => "container-boot-new" },
+    );
+    expect(() => lock.acquire()).not.toThrow();
+    const written = JSON.parse(readFileSync(lockPath, "utf8"));
+    expect(written.bootId).toBe("container-boot-new");
+    lock.release();
+
+    // inStateDir auto-creates .pulse/ and places .pulse.lock inside it
+    const stateLock = new PulseLock(tmp, { inStateDir: true });
+    stateLock.acquire();
+    expect(existsSync(join(tmp, ".pulse", ".pulse.lock"))).toBe(true);
+    stateLock.release();
+    expect(existsSync(join(tmp, ".pulse", ".pulse.lock"))).toBe(false);
   });
 });

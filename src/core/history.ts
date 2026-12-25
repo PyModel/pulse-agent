@@ -4,8 +4,9 @@ import { createHash } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { stripTerminalControl } from "../util.js";
 import type { GitSnapshot, JobResult, RunReport } from "./models.js";
-import { checkStateDirectory, readState, replaceState } from "./state.js";
+import { checkStateDirectory, readState, replaceState, syncParentDir } from "./state.js";
 import { LockAcquireError, PulseLock } from "./watcher.js";
 
 const HISTORY_SCHEMA_VERSION = 1;
@@ -14,6 +15,8 @@ const HISTORY_DIR = ".pulse";
 const HISTORY_FILE = "history.jsonl";
 const HISTORY_BACKUP = "history.1.jsonl";
 const HEAD_FILE = "history-head.json";
+const MAX_READ_RETRIES = 4;
+const INCOMPLETE_HISTORY_ERROR = "Incomplete history update. The next recording will recover it.";
 
 export type HistoryStatus = "passed" | "fixed" | "escalated";
 
@@ -106,6 +109,18 @@ function digest(raw: string | null) {
   return raw === null ? null : createHash("sha256").update(raw).digest("hex");
 }
 
+function sleepSync(ms: number): void {
+  try {
+    const view = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(view, 0, 0, ms);
+  } catch {
+    const end = performance.now() + ms;
+    while (performance.now() < end) {
+      // Short bounded fallback when SharedArrayBuffer is unavailable.
+    }
+  }
+}
+
 function recover(paths: Paths, raw: string): void {
   let changes: z.infer<typeof pendingSchema>;
   try {
@@ -129,10 +144,11 @@ function recover(paths: Paths, raw: string): void {
   for (const [path, content] of writes) replaceState(path, content);
   if (readState(paths.pending) !== raw) throw new Error("Pending history update changed");
   unlinkSync(paths.pending);
+  syncParentDir(paths.pending);
 }
 
 function withHistoryLock<T>(paths: Paths, operation: () => T): T {
-  const lock = new PulseLock(paths.dir, { registerSignals: false });
+  const lock = new PulseLock(paths.dir, { lockName: "history.lock", registerSignals: false });
   try {
     lock.acquire();
   } catch (error) {
@@ -151,10 +167,10 @@ function withHistoryLock<T>(paths: Paths, operation: () => T): T {
 }
 
 function firstLine(text: string): string | null {
-  const t = text.trim();
-  if (!t) return null;
-  const head = t.split("\n", 1)[0] ?? "";
-  return head.slice(0, 200);
+  const cleaned = stripTerminalControl(text).trim();
+  if (!cleaned) return null;
+  const head = (cleaned.split("\n", 1)[0] ?? "").trim();
+  return head ? head.slice(0, 200) : null;
 }
 
 function classify(result: JobResult): HistoryStatus | null {
@@ -192,7 +208,8 @@ function streakMatches(prev: HistoryEntry, next: HistoryEntry): boolean {
     prev.branch === next.branch &&
     prev.status === next.status &&
     prev.attempts === next.attempts &&
-    prev.errorFirstLine === next.errorFirstLine
+    prev.errorFirstLine === next.errorFirstLine &&
+    prev.commitSha === next.commitSha
   );
 }
 
@@ -252,8 +269,6 @@ function advanceStreaks(head: HeadFile, report: RunReport, ctx: RecordContext) {
     if (prev && streakMatches(prev, next)) {
       prev.runs += 1;
       prev.lastAt = nowIso;
-      // commitSha may have appeared on a later run of the same streak; preserve latest
-      if (next.commitSha) prev.commitSha = next.commitSha;
     } else {
       if (prev) finalized.push(prev);
       head.jobs[result.name] = next;
@@ -273,20 +288,14 @@ interface HistoryView {
   ongoing: HistoryEntry[];
 }
 
-export function readHistory(repoRoot: string, opts: ReadOptions = {}): HistoryView {
-  const paths = historyPaths(repoRoot);
-  if (!checkStateDirectory(paths.dir)) return { ongoing: [], finalized: [] };
-  return withHistoryLock(paths, () => readLocked(paths, opts));
-}
-
-function readLocked(paths: Paths, opts: ReadOptions): HistoryView {
-  if (readState(paths.pending) !== null)
-    throw new Error("Incomplete history update. The next recording will recover it.");
-  const head = decodeHead(readState(paths.head));
-  const finalized = [
-    ...decodeLog(readState(paths.backup), HISTORY_BACKUP),
-    ...decodeLog(readState(paths.log), HISTORY_FILE),
-  ];
+function buildHistoryView(
+  headRaw: string | null,
+  backupRaw: string | null,
+  logRaw: string | null,
+  opts: ReadOptions,
+): HistoryView {
+  const head = decodeHead(headRaw);
+  const finalized = [...decodeLog(backupRaw, HISTORY_BACKUP), ...decodeLog(logRaw, HISTORY_FILE)];
   let ongoing = Object.values(head.jobs);
 
   let filtered = finalized;
@@ -302,4 +311,35 @@ function readLocked(paths: Paths, opts: ReadOptions): HistoryView {
 
   ongoing.sort((a, b) => a.job.localeCompare(b.job));
   return { finalized: filtered, ongoing };
+}
+
+function tryReadSnapshot(paths: Paths, opts: ReadOptions): HistoryView | "retry" {
+  if (readState(paths.pending) !== null) return "retry";
+  const headRaw = readState(paths.head);
+  const backupRaw = readState(paths.backup);
+  const logRaw = readState(paths.log);
+  if (readState(paths.pending) !== null || readState(paths.head) !== headRaw) {
+    return "retry";
+  }
+  return buildHistoryView(headRaw, backupRaw, logRaw, opts);
+}
+
+/** Lock-free atomic reader safe for read-only `.pulse/` directories and concurrent writers. */
+export function readHistory(repoRoot: string, opts: ReadOptions = {}): HistoryView {
+  const paths = historyPaths(repoRoot);
+  if (!checkStateDirectory(paths.dir)) return { ongoing: [], finalized: [] };
+  for (let attempt = 0; attempt < MAX_READ_RETRIES; attempt++) {
+    const canRetry = attempt + 1 < MAX_READ_RETRIES;
+    try {
+      const result = tryReadSnapshot(paths, opts);
+      if (result !== "retry") return result;
+      if (!canRetry) throw new Error(INCOMPLETE_HISTORY_ERROR);
+    } catch (error) {
+      const transient =
+        error instanceof Error && error.message === "Pulse state file changed while opening";
+      if (!canRetry || !transient) throw error;
+    }
+    sleepSync(5 * (attempt + 1));
+  }
+  throw new Error(INCOMPLETE_HISTORY_ERROR);
 }

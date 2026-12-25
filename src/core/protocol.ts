@@ -4,189 +4,240 @@ import { redact } from "../util.js";
 
 export const PROTOCOL_SCHEMA_VERSION = 1 as const;
 
-export const DoctorCheckSchema = z.object({
-  name: z.string(),
-  status: z.enum(["pass", "fail", "warn", "skip"]),
-  message: z.string(),
-});
+export const DoctorCheckSchema = z
+  .object({
+    name: z.string(),
+    status: z.enum(["pass", "fail", "warn", "skip"]),
+    message: z.string(),
+  })
+  .strict();
 
-export const DoctorOutputSchema = z.object({
-  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-  ok: z.boolean(),
-  checks: z.array(DoctorCheckSchema),
-  agents: z.object({
+export const DoctorAgentsSchema = z
+  .object({
     available: z.array(z.string()),
     configured: z.array(z.string()),
     builtin: z.array(z.string()),
-  }),
-});
+  })
+  .strict();
 
-export const DryRunJobSchema = z.object({
-  name: z.string(),
-  stage: z.string(),
-  script: z.array(z.string()),
-  source_file: z.string(),
-  skip_reason: z.string().nullable(),
-});
-
-export const RunDryRunOutputSchema = z.object({
-  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-  mode: z.literal("dry_run"),
-  agent: z.string(),
-  runnable_count: z.number().int().nonnegative(),
-  skipped_count: z.number().int().nonnegative(),
-  jobs: z.array(DryRunJobSchema),
-});
-
-export const RunJobResultSchema = z.object({
-  name: z.string(),
-  status: z.enum(["passed", "escalated", "skipped", "not_run", "failed"]),
-  attempts: z.number().int().nonnegative(),
-  driver: z.string().nullable(),
-  skip_reason: z.string().nullable(),
-  error_log: z.string(),
-  files_modified: z.boolean(),
-});
-
-export const RunDeliverySchema = z.object({
-  sha: z.string().nullable(),
-  pushed: z.boolean(),
-  reason: z.enum([
-    "ok",
-    "dirty_pre_run",
-    "run_failed",
-    "no_fixed_jobs",
-    "nothing_staged",
-    "commit_failed",
-    "push_failed",
-  ]),
-});
-
-export const RunOutputSchema = z.object({
-  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-  agent: z.string(),
-  overall_status: z.enum(["passed", "failed"]),
-  jobs: z.array(RunJobResultSchema),
-  delivery: RunDeliverySchema,
-});
-
-export const RunNoJobsOutputSchema = z.object({
-  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-  agent: z.string(),
-  overall_status: z.literal("failed"),
-  jobs: z.array(z.never()),
-  reason: z.string(),
-});
-
-export const RunEventSchema = z.discriminatedUnion("type", [
-  z.object({
+export const DoctorOutputSchema = z
+  .object({
     schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-    type: z.literal("dry_run"),
-    timestamp: z.string(),
+    ok: z.boolean(),
+    checks: z.array(DoctorCheckSchema),
+    agents: DoctorAgentsSchema,
+  })
+  .strict();
+
+export const DryRunJobSchema = z
+  .object({
+    name: z.string(),
+    stage: z.string(),
+    script: z.array(z.string()),
+    source_file: z.string(),
+    skip_reason: z.string().nullable(),
+  })
+  .strict();
+
+export const RunDryRunOutputSchema = z
+  .object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    mode: z.literal("dry_run"),
     agent: z.string(),
     runnable_count: z.number().int().nonnegative(),
     skipped_count: z.number().int().nonnegative(),
     jobs: z.array(DryRunJobSchema),
-  }),
-  z.object({
+  })
+  .strict();
+
+export const RunJobResultSchema = z
+  .object({
+    name: z.string(),
+    status: z.enum(["passed", "escalated", "skipped", "not_run", "failed"]),
+    attempts: z.number().int().nonnegative(),
+    driver: z.string().nullable(),
+    skip_reason: z.string().nullable(),
+    error_log: z.string(),
+    files_modified: z.boolean(),
+    duration_seconds: z.number().nonnegative().optional(),
+    exit_code: z.number().int().optional(),
+  })
+  .strict();
+
+export const RunDeliverySchema = z
+  .object({
+    sha: z.string().nullable(),
+    pushed: z.boolean(),
+    reason: z.enum([
+      "ok",
+      "dirty_pre_run",
+      "run_failed",
+      "no_fixed_jobs",
+      "nothing_staged",
+      "commit_failed",
+      "push_failed",
+    ]),
+  })
+  .strict();
+
+export const RunOutputSchema = z
+  .object({
     schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-    type: z.literal("no_jobs"),
-    timestamp: z.string(),
     agent: z.string(),
+    overall_status: z.enum(["passed", "failed"]),
+    jobs: z.array(RunJobResultSchema),
+    delivery: RunDeliverySchema,
+    duration_seconds: z.number().nonnegative().optional(),
+  })
+  .strict();
+
+export const RunNoJobsOutputSchema = z
+  .object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    agent: z.string(),
+    overall_status: z.literal("failed"),
+    jobs: z.array(z.never()),
     reason: z.string(),
-  }),
-  z.object({
-    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-    type: z.literal("run_start"),
-    timestamp: z.string(),
-    agent: z.string(),
-    jobs: z.array(z.string()),
-  }),
-  z.object({
-    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-    type: z.literal("job_start"),
-    timestamp: z.string(),
-    job: z.string(),
-    attempt: z.number().int().positive(),
-    max_attempts: z.number().int().positive(),
-  }),
-  z.object({
-    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-    type: z.literal("job_finish"),
-    timestamp: z.string(),
-    job: RunJobResultSchema,
-  }),
-  z.object({
-    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-    type: z.literal("driver_start"),
-    timestamp: z.string(),
-    job: z.string(),
-    driver: z.string(),
-  }),
-  z.object({
-    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-    type: z.literal("driver_output"),
-    timestamp: z.string(),
-    job: z.string(),
-    log: z.string(),
-  }),
-  z.object({
-    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-    type: z.literal("run_finish"),
-    timestamp: z.string(),
-    report: RunOutputSchema,
-  }),
-  z.object({
-    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-    type: z.literal("run_aborted"),
-    timestamp: z.string(),
-    agent: z.string(),
-    exit_code: z.number().int(),
-  }),
-  z.object({
-    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-    type: z.literal("run_error"),
-    timestamp: z.string(),
-    message: z.string(),
-  }),
+  })
+  .strict();
+
+export const RunEventSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+      type: z.literal("dry_run"),
+      timestamp: z.string(),
+      agent: z.string(),
+      runnable_count: z.number().int().nonnegative(),
+      skipped_count: z.number().int().nonnegative(),
+      jobs: z.array(DryRunJobSchema),
+    })
+    .strict(),
+  z
+    .object({
+      schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+      type: z.literal("no_jobs"),
+      timestamp: z.string(),
+      agent: z.string(),
+      reason: z.string(),
+    })
+    .strict(),
+  z
+    .object({
+      schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+      type: z.literal("run_start"),
+      timestamp: z.string(),
+      agent: z.string(),
+      jobs: z.array(z.string()),
+    })
+    .strict(),
+  z
+    .object({
+      schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+      type: z.literal("job_start"),
+      timestamp: z.string(),
+      job: z.string(),
+      attempt: z.number().int().positive(),
+      max_attempts: z.number().int().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+      type: z.literal("job_finish"),
+      timestamp: z.string(),
+      job: RunJobResultSchema,
+    })
+    .strict(),
+  z
+    .object({
+      schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+      type: z.literal("driver_start"),
+      timestamp: z.string(),
+      job: z.string(),
+      driver: z.string(),
+    })
+    .strict(),
+  z
+    .object({
+      schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+      type: z.literal("driver_output"),
+      timestamp: z.string(),
+      job: z.string(),
+      log: z.string(),
+    })
+    .strict(),
+  z
+    .object({
+      schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+      type: z.literal("run_finish"),
+      timestamp: z.string(),
+      report: RunOutputSchema,
+    })
+    .strict(),
+  z
+    .object({
+      schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+      type: z.literal("run_aborted"),
+      timestamp: z.string(),
+      agent: z.string(),
+      exit_code: z.number().int(),
+    })
+    .strict(),
+  z
+    .object({
+      schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+      type: z.literal("run_error"),
+      timestamp: z.string(),
+      message: z.string(),
+    })
+    .strict(),
 ]);
 
-export const GenerateDryRunOutputSchema = z.object({
-  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-  mode: z.literal("dry_run"),
-  languages: z.array(z.string()),
-  packageManager: z.string().nullable(),
-  frameworks: z.array(z.string()),
-  ciPlatform: z.string().nullable(),
-  hasTestJobs: z.boolean(),
-  existingCIFile: z.string().nullable(),
-});
+export const GenerateDryRunOutputSchema = z
+  .object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    mode: z.literal("dry_run"),
+    languages: z.array(z.string()),
+    packageManager: z.string().nullable(),
+    frameworks: z.array(z.string()),
+    ciPlatform: z.string().nullable(),
+    hasTestJobs: z.boolean(),
+    existingCIFile: z.string().nullable(),
+  })
+  .strict();
 
-export const GenerateOutputSchema = z.object({
-  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-  agent: z.string(),
-  generated: z.string(),
-});
+export const GenerateOutputSchema = z
+  .object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    agent: z.string(),
+    generated: z.string(),
+  })
+  .strict();
 
-export const HistoryEntryOutputSchema = z.object({
-  v: z.number().int().positive(),
-  job: z.string(),
-  status: z.enum(["passed", "fixed", "escalated"]),
-  agent: z.string().nullable(),
-  attempts: z.number().int().nonnegative(),
-  errorFirstLine: z.string().nullable(),
-  branch: z.string().nullable(),
-  commitSha: z.string().nullable(),
-  runs: z.number().int().positive(),
-  firstAt: z.string(),
-  lastAt: z.string(),
-});
+export const HistoryEntryOutputSchema = z
+  .object({
+    v: z.number().int().positive(),
+    job: z.string(),
+    status: z.enum(["passed", "fixed", "escalated"]),
+    agent: z.string().nullable(),
+    attempts: z.number().int().nonnegative(),
+    errorFirstLine: z.string().nullable(),
+    branch: z.string().nullable(),
+    commitSha: z.string().nullable(),
+    runs: z.number().int().positive(),
+    firstAt: z.string(),
+    lastAt: z.string(),
+  })
+  .strict();
 
-export const HistoryOutputSchema = z.object({
-  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-  finalized: z.array(HistoryEntryOutputSchema),
-  ongoing: z.array(HistoryEntryOutputSchema),
-});
+export const HistoryOutputSchema = z
+  .object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    finalized: z.array(HistoryEntryOutputSchema),
+    ongoing: z.array(HistoryEntryOutputSchema),
+  })
+  .strict();
 
 export const GateVerdictOutputSchema = z
   .object({
@@ -230,11 +281,13 @@ export const PrOutputSchema = z
   })
   .passthrough();
 
-export const ErrorOutputSchema = z.object({
-  schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-  status: z.literal("error"),
-  message: z.string(),
-});
+export const ErrorOutputSchema = z
+  .object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    status: z.literal("error"),
+    message: z.string(),
+  })
+  .strict();
 
 export type RunEvent = z.infer<typeof RunEventSchema>;
 

@@ -21,6 +21,10 @@ export interface CIJob {
   image: string | null;
   sourceFile: string;
   skipReason: string | null;
+  rawId?: string;
+  shellMode?: "per-step" | "single-shell";
+  workingDir?: string;
+  env?: Record<string, string>;
 }
 
 /** Input passed to an agent driver when requesting a fix. */
@@ -51,6 +55,8 @@ export interface JobResult {
   skipReason: string | null;
   /** True when the driver applied file edits for this job during the fix loop. */
   filesModified: boolean;
+  durationSeconds?: number;
+  exitCode?: number;
 }
 
 /** Output from executing a shell command locally. */
@@ -89,19 +95,29 @@ export function isCommittable(snap: GitSnapshot): boolean {
   return snap.clean && snap.branch !== null;
 }
 
-/** True when committable and not ahead of the remote tracking branch. */
+/** True when clean on a tracked non-default branch with finite unpushed commits. */
 export function isPushable(snap: GitSnapshot): boolean {
-  return isCommittable(snap) && !(snap.hasRemote && snap.ahead > 0);
+  return (
+    snap.clean &&
+    snap.hasRemote &&
+    !!snap.branch &&
+    snap.branch !== "main" &&
+    snap.branch !== "master" &&
+    Number.isFinite(snap.ahead) &&
+    snap.ahead > 0
+  );
 }
 
 /** Aggregated results from a full `pulse run` invocation. */
 export class RunReport {
   jobs: JobResult[];
   agent: string;
+  durationSeconds?: number;
 
-  constructor(jobs: JobResult[] = [], agent = "") {
+  constructor(jobs: JobResult[] = [], agent = "", durationSeconds?: number) {
     this.jobs = jobs;
     this.agent = agent;
+    if (durationSeconds !== undefined) this.durationSeconds = durationSeconds;
   }
 
   get fixedJobs(): string[] {
@@ -122,6 +138,7 @@ export class RunReport {
     return {
       agent: this.agent,
       overall_status: this.overallStatus,
+      ...(this.durationSeconds !== undefined ? { duration_seconds: this.durationSeconds } : {}),
       jobs: this.jobs.map((j) => ({
         name: j.name,
         status: j.status,
@@ -130,6 +147,8 @@ export class RunReport {
         skip_reason: j.skipReason,
         error_log: j.errorLog,
         files_modified: j.filesModified,
+        ...(j.durationSeconds !== undefined ? { duration_seconds: j.durationSeconds } : {}),
+        ...(j.exitCode !== undefined ? { exit_code: j.exitCode } : {}),
       })),
     };
   }

@@ -2,7 +2,21 @@
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { describe, expect, it } from "vitest";
 import { RunReport, isCommittable, isPushable } from "../../src/core/models.js";
-import type { GitSnapshot, JobResult } from "../../src/core/models.js";
+import type { CIJob, GitSnapshot, JobResult } from "../../src/core/models.js";
+import {
+  DoctorOutputSchema,
+  ErrorOutputSchema,
+  GateVerdictOutputSchema,
+  GenerateDryRunOutputSchema,
+  GenerateOutputSchema,
+  HistoryOutputSchema,
+  PROTOCOL_SCHEMA_VERSION,
+  PrOutputSchema,
+  RunDryRunOutputSchema,
+  RunEventSchema,
+  RunNoJobsOutputSchema,
+  RunOutputSchema,
+} from "../../src/core/protocol.js";
 
 function result(overrides: Partial<JobResult> = {}): JobResult {
   return {
@@ -125,18 +139,175 @@ describe("GitSnapshot helpers", () => {
     expect(isCommittable(snap)).toBe(false);
   });
 
-  it("pushable when committable and not ahead", () => {
-    const snap: GitSnapshot = { clean: true, branch: "main", hasRemote: true, ahead: 0 };
-    expect(isPushable(snap)).toBe(true);
+  it("pushable only when clean on tracked non-default branch with finite ahead > 0 (R102)", () => {
+    expect(isPushable({ clean: true, branch: "feat/fix", hasRemote: true, ahead: 1 })).toBe(true);
+    expect(isPushable({ clean: true, branch: "main", hasRemote: true, ahead: 1 })).toBe(false);
+    expect(isPushable({ clean: true, branch: "master", hasRemote: true, ahead: 2 })).toBe(false);
+    expect(isPushable({ clean: true, branch: "feat/fix", hasRemote: true, ahead: 0 })).toBe(false);
+    expect(
+      isPushable({
+        clean: true,
+        branch: "feat/fix",
+        hasRemote: true,
+        ahead: Number.POSITIVE_INFINITY,
+      }),
+    ).toBe(false);
+    expect(
+      isPushable({ clean: true, branch: "feat/fix", hasRemote: true, ahead: Number.NaN }),
+    ).toBe(false);
+    expect(isPushable({ clean: true, branch: "feat/fix", hasRemote: false, ahead: 1 })).toBe(false);
+    expect(isPushable({ clean: false, branch: "feat/fix", hasRemote: true, ahead: 1 })).toBe(false);
+    expect(isPushable({ clean: true, branch: null, hasRemote: true, ahead: 1 })).toBe(false);
   });
 
-  it("not pushable when ahead of remote", () => {
-    const snap: GitSnapshot = { clean: true, branch: "main", hasRemote: true, ahead: 2 };
-    expect(isPushable(snap)).toBe(false);
+  it("supports optional CIJob and RunReport telemetry fields (EN1, EN8)", () => {
+    const job: CIJob = {
+      name: "unit",
+      stage: "test",
+      script: ["bun test"],
+      image: null,
+      sourceFile: ".gitlab-ci.yml",
+      skipReason: null,
+      rawId: "unit_job",
+      shellMode: "single-shell",
+      workingDir: "packages/app",
+      env: { NODE_ENV: "test" },
+    };
+    expect(job.shellMode).toBe("single-shell");
+
+    const report = new RunReport(
+      [result({ name: "unit", durationSeconds: 1.5, exitCode: 0 })],
+      "claude",
+      2.0,
+    );
+    const dict = report.toDict();
+    expect(dict.duration_seconds).toBe(2.0);
+    const jobs = dict.jobs as Record<string, unknown>[];
+    expect(jobs[0]?.duration_seconds).toBe(1.5);
+    expect(jobs[0]?.exit_code).toBe(0);
+  });
+});
+
+describe("Protocol schemas strictness (R104, EN14)", () => {
+  it("rejects unknown extra fields on non-passthrough schemas", () => {
+    expect(() =>
+      DoctorOutputSchema.parse({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        ok: true,
+        checks: [],
+        agents: { available: [], configured: [], builtin: [] },
+        extra: 1,
+      }),
+    ).toThrow();
+    expect(() =>
+      RunDryRunOutputSchema.parse({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        mode: "dry_run",
+        agent: "claude",
+        runnable_count: 0,
+        skipped_count: 0,
+        jobs: [],
+        unexpected: true,
+      }),
+    ).toThrow();
+    expect(() =>
+      RunOutputSchema.parse({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        agent: "claude",
+        overall_status: "passed",
+        jobs: [],
+        delivery: { sha: null, pushed: false, reason: "ok" },
+        bogus: "x",
+      }),
+    ).toThrow();
+    expect(() =>
+      RunNoJobsOutputSchema.parse({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        agent: "claude",
+        overall_status: "failed",
+        jobs: [],
+        reason: "none",
+        extra: "nope",
+      }),
+    ).toThrow();
+    expect(() =>
+      RunEventSchema.parse({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        type: "run_error",
+        timestamp: new Date().toISOString(),
+        message: "err",
+        extra: 1,
+      }),
+    ).toThrow();
+    expect(() =>
+      GenerateDryRunOutputSchema.parse({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        mode: "dry_run",
+        languages: [],
+        packageManager: null,
+        frameworks: [],
+        ciPlatform: null,
+        hasTestJobs: false,
+        existingCIFile: null,
+        extra: 1,
+      }),
+    ).toThrow();
+    expect(() =>
+      GenerateOutputSchema.parse({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        agent: "claude",
+        generated: "jobs: {}",
+        extra: 1,
+      }),
+    ).toThrow();
+    expect(() =>
+      HistoryOutputSchema.parse({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        finalized: [],
+        ongoing: [],
+        extra: 1,
+      }),
+    ).toThrow();
+    expect(() =>
+      ErrorOutputSchema.parse({
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        status: "error",
+        message: "boom",
+        extra: 1,
+      }),
+    ).toThrow();
   });
 
-  it("pushable when no remote (new branch)", () => {
-    const snap: GitSnapshot = { clean: true, branch: "feat", hasRemote: false, ahead: 0 };
-    expect(isPushable(snap)).toBe(true);
+  it("keeps passthrough fields on GateVerdictOutputSchema and PrOutputSchema", () => {
+    const gate = GateVerdictOutputSchema.parse({
+      schema_version: PROTOCOL_SCHEMA_VERSION,
+      head_sha: "a".repeat(40),
+      verdict: "0_HUMAN",
+      class: 0,
+      humans_required: 0,
+      humans_available: 1,
+      seats_short: 0,
+      humans_counted: [],
+      reapproval_needed: [],
+      signals_required: [],
+      waived: [],
+      follow_up: [],
+      may_land: true,
+      blocked_by: [],
+      reasons: [],
+      policy_files: [],
+      inline_reads: [],
+      verified_pr: true,
+    });
+    expect(gate.verified_pr).toBe(true);
+
+    const pr = PrOutputSchema.parse({
+      schema_version: PROTOCOL_SCHEMA_VERSION,
+      repo: "org/repo",
+      pr: 1,
+      status: "ready",
+      extra_field: "kept",
+    });
+    expect(pr.extra_field).toBe("kept");
   });
 });

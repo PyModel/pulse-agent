@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { execSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -250,5 +250,118 @@ describe("git push", () => {
     git("commit -m followup", tmp);
     const result = push(tmp);
     expect(result.ok).toBe(true);
+  });
+});
+
+describe("git hardening regressions (R36, R37, R38, R39, R40, R41, EN15)", () => {
+  let tmp: string;
+
+  beforeEach(() => {
+    tmp = join(tmpdir(), `pulse-git-hard-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(tmp, { recursive: true });
+    git("init", tmp);
+    git("checkout -b main", tmp);
+    git("config user.email test@test.com", tmp);
+    git("config user.name test", tmp);
+    writeFileSync(join(tmp, "file.txt"), "initial\n");
+    git("add .", tmp);
+    git("commit -m init", tmp);
+  });
+
+  afterEach(() => {
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("resolves git toplevel accurately when invoked from a monorepo subdirectory (R36, EN15)", () => {
+    const pkgDir = join(tmp, "packages", "app");
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(join(pkgDir, "index.ts"), "export const a = 1;\n");
+    git("add .", tmp);
+    git("commit -m add-pkg", tmp);
+
+    const before = snapshot(pkgDir);
+    writeFileSync(join(pkgDir, "index.ts"), "export const a = 2;\n");
+    const verified = captureFiles(pkgDir, ["packages/app/index.ts"]);
+    const result = commit(pkgDir, ["app-test"], ["packages/app/index.ts"], before, verified);
+    expect(result.ok).toBe(true);
+    expect(result.sha.length).toBeGreaterThan(0);
+  });
+
+  it("handles .gitattributes text=auto CRLF files and core.fileMode=false cleanly (R37, EN15)", () => {
+    writeFileSync(join(tmp, ".gitattributes"), "* text=auto\n");
+    writeFileSync(join(tmp, "crlf.txt"), "line1\r\nline2\r\n");
+    git("add .gitattributes crlf.txt", tmp);
+    git("commit -m add-attrs", tmp);
+
+    const before = snapshot(tmp);
+    writeFileSync(join(tmp, "crlf.txt"), "line1\r\nupdated\r\n");
+    const verified = captureFiles(tmp, ["crlf.txt"]);
+    const res = commit(tmp, ["crlf"], ["crlf.txt"], before, verified);
+    expect(res.ok).toBe(true);
+
+    // core.fileMode=false preserves index mode bit instead of failing on disk chmod mismatch
+    git("config core.fileMode false", tmp);
+    const beforeMode = snapshot(tmp);
+    writeFileSync(join(tmp, "file.txt"), "mode-updated\n");
+    chmodSync(join(tmp, "file.txt"), 0o755);
+    const verifiedMode = captureFiles(tmp, ["file.txt"]);
+    const resMode = commit(tmp, ["mode"], ["file.txt"], beforeMode, verifiedMode);
+    expect(resMode.ok).toBe(true);
+  });
+
+  it("returns structured commit_failed instead of throwing on invalid or symlinked fix paths (R38)", () => {
+    writeFileSync(join(tmp, "file.txt"), "edited\n");
+    const badEscape = commit(tmp, ["test"], ["../outside.txt"]);
+    expect(badEscape.ok).toBe(false);
+    expect(badEscape.reason).toBe("commit_failed");
+
+    symlinkSync(join(tmp, "file.txt"), join(tmp, "link.txt"));
+    const badSym = commit(tmp, ["test"], ["link.txt"]);
+    expect(badSym.ok).toBe(false);
+    expect(badSym.reason).toBe("commit_failed");
+  });
+
+  it("checks negated .pulse/ exclusions in pulseStateIgnored (R39)", () => {
+    writeFileSync(join(tmp, ".gitignore"), ".pulse/*\n!.pulse/.pulse.lock\n/.pulse.lock\n");
+    expect(pulseStateIgnored(tmp)).toBe(false);
+
+    writeFileSync(join(tmp, ".gitignore"), ".pulse/*\n!.pulse/history-head.json\n.pulse.lock\n");
+    expect(pulseStateIgnored(tmp)).toBe(false);
+
+    writeFileSync(join(tmp, ".gitignore"), ".pulse/*\n.pulse.lock\n");
+    expect(pulseStateIgnored(tmp)).toBe(true);
+  });
+
+  it("ignores inherited hostile GIT_DIR/GIT_WORK_TREE env vars (R40)", () => {
+    const prevGitDir = process.env.GIT_DIR;
+    const prevWorkTree = process.env.GIT_WORK_TREE;
+    process.env.GIT_DIR = "/nonexistent/fake.git";
+    process.env.GIT_WORK_TREE = "/nonexistent/fake-wt";
+    try {
+      const snap = snapshot(tmp);
+      expect(snap.clean).toBe(true);
+      expect(snap.branch).toBe("main");
+    } finally {
+      if (prevGitDir === undefined) Reflect.deleteProperty(process.env, "GIT_DIR");
+      else process.env.GIT_DIR = prevGitDir;
+      if (prevWorkTree === undefined) Reflect.deleteProperty(process.env, "GIT_WORK_TREE");
+      else process.env.GIT_WORK_TREE = prevWorkTree;
+    }
+  });
+
+  it("avoids interactive GPG hang when commit.gpgsign=true is configured (R41)", () => {
+    const fakeGpg = join(tmp, "fake-gpg.sh");
+    writeFileSync(fakeGpg, "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+    git("config commit.gpgsign true", tmp);
+    git(`config gpg.program "${fakeGpg}"`, tmp);
+    writeFileSync(join(tmp, ".gitignore"), "fake-gpg.sh\n");
+    git("add .gitignore", tmp);
+    git("commit --no-gpg-sign -m ignore-fake-gpg", tmp);
+
+    const t0 = performance.now();
+    writeFileSync(join(tmp, "file.txt"), "fixed-without-gpg-hang\n");
+    const res = commit(tmp, ["test"], ["file.txt"]);
+    expect(res.ok).toBe(true);
+    expect(performance.now() - t0).toBeLessThan(5000);
   });
 });

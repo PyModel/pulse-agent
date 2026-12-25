@@ -2,18 +2,21 @@
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { spawn } from "node:child_process";
 import { redact } from "../util.js";
+import { assertContainedDirectory } from "./fs-guard.js";
 import type { CIJob, ExecResult } from "./models.js";
 
-interface ProcessOptions {
+export interface RunProcessOptions {
   cwd: string;
   timeoutMs: number;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
   stdin?: string;
   onStdout?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+  maxOutputBytes?: number;
 }
 
-interface ProcessResult {
+export interface RunProcessResult {
   stdout: string;
   stderr: string;
   exitCode: number;
@@ -21,7 +24,15 @@ interface ProcessResult {
   cancelled: boolean;
 }
 
+export interface RunJobOptions {
+  onLog?: (chunk: string) => void;
+}
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const MAX_JOB_LOG_BYTES = 1024 * 1024;
+const DRAIN_GRACE_MS = 250;
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const IGNORED_STDIN_ERRORS = new Set([
   "EPIPE",
   "ECONNRESET",
@@ -31,9 +42,20 @@ const IGNORED_STDIN_ERRORS = new Set([
 ]);
 
 function validateTimeout(ms: number) {
-  if (!Number.isFinite(ms) || ms <= 0 || ms > 2_147_483_647) {
+  if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_TIMEOUT_MS) {
     throw new RangeError("Timeout must fit a positive timer interval");
   }
+}
+
+function validateMaxOutputBytes(bytes: number) {
+  if (!Number.isInteger(bytes) || bytes <= 0) {
+    throw new RangeError("maxOutputBytes must be a positive integer");
+  }
+}
+
+function formatByteLimit(bytes: number): string {
+  if (bytes % (1024 * 1024) === 0) return `${bytes / (1024 * 1024)} MiB`;
+  return `${bytes} bytes`;
 }
 
 function terminateGroup(pid: number | undefined) {
@@ -51,18 +73,62 @@ function processExitCode(code: number | null, cancelled: boolean, timedOut: bool
   return code ?? -1;
 }
 
+function trimTailBytes(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  let start = buf.length - maxBytes;
+  // Advance past UTF-8 continuation bytes (10xxxxxx) to keep valid UTF-8.
+  while (start < buf.length && ((buf[start] ?? 0) & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString("utf8");
+}
+
+function buildJobEnv(job: CIJob): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    CI: "true",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  if (job.env) {
+    for (const [key, value] of Object.entries(job.env)) {
+      if (ENV_KEY_RE.test(key) && typeof value === "string" && !value.includes("\0")) {
+        env[key] = value;
+      }
+    }
+  }
+  env.PULSE_RUN = "1";
+  return env;
+}
+
+function emitTerminationLine(
+  termination: NodeJS.Signals | null,
+  onStderr?: (chunk: string) => void,
+): string {
+  if (!termination) return "";
+  const line = `\nTerminated by ${termination}\n`;
+  try {
+    onStderr?.(line);
+  } catch {
+    // Best-effort stderr callback on termination.
+  }
+  return line;
+}
+
 /** Each child owns a new POSIX process group. Drain both streams before returning. */
 export async function runProcess(
   binary: string,
   args: string[],
-  options: ProcessOptions,
-): Promise<ProcessResult> {
+  options: RunProcessOptions,
+): Promise<RunProcessResult> {
   const { cwd, env, signal, timeoutMs } = options;
+  const maxOutputBytes = options.maxOutputBytes ?? MAX_OUTPUT_BYTES;
   validateTimeout(timeoutMs);
+  validateMaxOutputBytes(maxOutputBytes);
   if (signal?.aborted)
     return { stdout: "", stderr: "", exitCode: -1, cancelled: true, timedOut: false };
   if (process.platform === "win32") throw new Error("Process group supervision requires POSIX");
   const deadline = performance.now() + timeoutMs;
+  const limitLabel = formatByteLimit(maxOutputBytes);
+
   return new Promise((resolve, reject) => {
     const stdio: ["pipe" | "ignore", "pipe", "pipe"] = [
       options.stdin !== undefined ? "pipe" : "ignore",
@@ -88,9 +154,13 @@ export async function runProcess(
     let errBytes = 0;
     let failure: Error | undefined;
     let cancelled = false;
-    let timedOut = false;
+    let timeoutFired = false;
     let exited = false;
     let stopped = false;
+    let settled = false;
+    let exitStatus: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
+    let drainTimer: NodeJS.Timeout | null = null;
 
     function closePipes() {
       childStdin?.destroy();
@@ -108,10 +178,15 @@ export async function runProcess(
         terminateGroup(child.pid);
         stopped = true;
       } catch (error) {
-        // Darwin can report EPERM for a zombie until libuv reaps the leader.
-        // Stop a live leader by its child handle and recheck the group on exit.
-        if (!exited && (error as NodeJS.ErrnoException).code === "EPERM") {
-          child.kill("SIGKILL");
+        if ((error as NodeJS.ErrnoException).code === "EPERM") {
+          // Darwin can report EPERM for a zombie process group before/during reaping.
+          if (!exited) {
+            child.kill("SIGKILL");
+            return;
+          }
+          // After the leader has exited and been reaped, EPERM on the precautionary
+          // group sweep indicates a Darwin zombie/teardown or recycled-PID race.
+          stopped = true;
           return;
         }
         cleanupError(error);
@@ -122,13 +197,31 @@ export async function runProcess(
       if (!exited && !stopped) kill();
       closePipes();
     }
+    function finish(code: number | null, termination: NodeJS.Signals | null) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (drainTimer) clearTimeout(drainTimer);
+      drainTimer = null;
+      signal?.removeEventListener("abort", abort);
+      if (failure) return reject(failure);
+      const timedOut = !cancelled && timeoutFired;
+      stderr += emitTerminationLine(termination, options.onStderr);
+      resolve({
+        stdout,
+        stderr,
+        exitCode: processExitCode(code, cancelled, timedOut),
+        timedOut,
+        cancelled,
+      });
+    }
 
     if (options.stdin !== undefined && childStdin) {
       const payload = options.stdin;
       childStdin.on("error", (error: NodeJS.ErrnoException) => {
         if (
           cancelled ||
-          timedOut ||
+          timeoutFired ||
           exited ||
           stopped ||
           (error.code && IGNORED_STDIN_ERRORS.has(error.code))
@@ -138,7 +231,7 @@ export async function runProcess(
         fail(error);
       });
       child.once("spawn", () => {
-        if (cancelled || timedOut || exited || stopped || failure) {
+        if (cancelled || timeoutFired || exited || stopped || failure) {
           childStdin.destroy();
           return;
         }
@@ -146,27 +239,28 @@ export async function runProcess(
       });
     }
 
-    const timer = setTimeout(
-      () => {
-        if (!cancelled) timedOut = true;
-        if (!exited && !stopped) kill();
-        closePipes();
-      },
-      Math.ceil(deadline - performance.now()),
-    );
+    const delayMs = Math.min(MAX_TIMEOUT_MS, Math.max(1, Math.ceil(deadline - performance.now())));
+    const timer = setTimeout(() => {
+      if (settled || cancelled) return;
+      timeoutFired = true;
+      if (!exited && !stopped) kill();
+      closePipes();
+    }, delayMs);
+
     function abort() {
-      if (timedOut) return;
+      if (settled || timeoutFired) return;
       cancelled = true;
       if (!exited && !stopped) kill();
       closePipes();
     }
     signal?.addEventListener("abort", abort, { once: true });
+
     childStdout
       .setEncoding("utf8")
       .on("data", (chunk: string) => {
-        if (failure) return;
+        if (failure || settled) return;
         outBytes += Buffer.byteLength(chunk);
-        if (outBytes > MAX_OUTPUT_BYTES) return fail(new Error("stdout exceeded 8 MiB"));
+        if (outBytes > maxOutputBytes) return fail(new Error(`stdout exceeded ${limitLabel}`));
         stdout += chunk;
         try {
           options.onStdout?.(chunk);
@@ -175,40 +269,93 @@ export async function runProcess(
         }
       })
       .on("error", fail);
+
     childStderr
       .setEncoding("utf8")
       .on("data", (chunk: string) => {
-        if (failure) return;
+        if (failure || settled) return;
         errBytes += Buffer.byteLength(chunk);
-        if (errBytes > MAX_OUTPUT_BYTES) return fail(new Error("stderr exceeded 8 MiB"));
+        if (errBytes > maxOutputBytes) return fail(new Error(`stderr exceeded ${limitLabel}`));
         stderr += chunk;
+        try {
+          options.onStderr?.(chunk);
+        } catch (error) {
+          fail(error);
+        }
       })
       .on("error", fail);
+
     child.once("error", (error) => {
       failure ??= error;
       closePipes();
     });
-    child.once("exit", () => {
+
+    child.once("exit", (code, termination) => {
       exited = true;
+      exitStatus = code;
+      exitSignal = termination;
       // A shell can leave background children holding the pipes open even on success.
       if (!stopped) kill();
+      // If a setsid() grandchild still holds stdout/stderr open, finish cleanly after a short drain window.
+      if (!settled) {
+        drainTimer = setTimeout(() => {
+          if (settled) return;
+          closePipes();
+          finish(exitStatus, exitSignal);
+        }, DRAIN_GRACE_MS);
+        drainTimer.unref();
+      }
     });
+
     child.once("close", (code, termination) => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", abort);
-      if (failure) return reject(failure);
-      if (!cancelled && performance.now() >= deadline) timedOut = true;
-      if (termination) stderr += `\nTerminated by ${termination}\n`;
-      const exitCode = processExitCode(code, cancelled, timedOut);
-      resolve({
-        stdout,
-        stderr,
-        exitCode,
-        timedOut,
-        cancelled,
-      });
+      finish(code, termination);
     });
   });
+}
+
+function resolveJobWorkingDir(
+  repoRoot: string,
+  workingDir: string | undefined,
+): { ok: true; cwd: string } | { ok: false; error: string } {
+  if (!workingDir) return { ok: true, cwd: repoRoot };
+  try {
+    return { ok: true, cwd: assertContainedDirectory(repoRoot, workingDir) };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return { ok: false, error: `Pulse: invalid working directory '${workingDir}': ${msg}\n` };
+  }
+}
+
+async function executeBashCommand(
+  cmd: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  appendLog: (chunk: string) => void,
+  signal?: AbortSignal,
+): Promise<RunProcessResult | { failedError: string }> {
+  try {
+    return await runProcess("bash", ["-eo", "pipefail", "-c", cmd], {
+      cwd,
+      env,
+      timeoutMs,
+      signal,
+      onStdout: appendLog,
+      onStderr: appendLog,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return { failedError: `\nPulse: process failed: ${msg}\n` };
+  }
+}
+
+function buildJobSteps(job: CIJob): Array<{ header: string; cmd: string }> {
+  if (job.shellMode === "single-shell") {
+    return [
+      { header: job.script.map((line) => `$ ${line}\n`).join(""), cmd: job.script.join("\n") },
+    ];
+  }
+  return job.script.map((cmd) => ({ header: `$ ${cmd}\n`, cmd }));
 }
 
 export class LocalExecutor {
@@ -219,11 +366,43 @@ export class LocalExecutor {
     validateTimeout(timeoutSeconds * 1000);
   }
 
-  async runJob(job: CIJob, signal?: AbortSignal): Promise<ExecResult> {
+  private async runSteps(
+    steps: Array<{ header: string; cmd: string }>,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    deadline: number,
+    appendLog: (chunk: string) => void,
+    signal?: AbortSignal,
+  ): Promise<{ exitCode: number; timedOut: boolean; cancelled: boolean }> {
+    for (const step of steps) {
+      if (signal?.aborted) return { exitCode: -1, timedOut: false, cancelled: true };
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return { exitCode: 124, timedOut: true, cancelled: false };
+      appendLog(step.header);
+      const output = await executeBashCommand(step.cmd, cwd, env, remaining, appendLog, signal);
+      if ("failedError" in output) {
+        appendLog(output.failedError);
+        return { exitCode: 1, timedOut: false, cancelled: false };
+      }
+      if (output.cancelled) return { exitCode: -1, timedOut: false, cancelled: true };
+      if (output.timedOut) return { exitCode: 124, timedOut: true, cancelled: false };
+      if (output.exitCode !== 0)
+        return { exitCode: output.exitCode, timedOut: false, cancelled: false };
+    }
+    return { exitCode: 0, timedOut: false, cancelled: false };
+  }
+
+  async runJob(job: CIJob, signal?: AbortSignal, options?: RunJobOptions): Promise<ExecResult> {
     const start = performance.now();
     const deadline = start + this.timeoutSeconds * 1000;
-    const env = { ...process.env, PULSE_RUN: "1" };
+    const env = buildJobEnv(job);
     let log = "";
+
+    const appendLog = (chunk: string) => {
+      if (!chunk) return;
+      log = trimTailBytes(log + chunk, MAX_JOB_LOG_BYTES);
+      options?.onLog?.(redact(chunk));
+    };
     const result = (exitCode: number, timedOut = false, cancelled = false): ExecResult => ({
       log: redact(log),
       exitCode,
@@ -231,31 +410,30 @@ export class LocalExecutor {
       cancelled,
       durationSeconds: (performance.now() - start) / 1000,
     });
-    const timeout = () => {
-      log += `\nPulse: command timed out after ${this.timeoutSeconds}s\n`;
-      return result(124, true);
-    };
+
     if (signal?.aborted) return result(-1, false, true);
     if (!job.script.some((cmd) => cmd.trim())) {
-      log = "(job has no script commands)";
+      appendLog("(job has no script commands)");
       return result(127);
     }
-    for (const cmd of job.script) {
-      if (signal?.aborted) return result(-1, false, true);
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) return timeout();
-      log += `$ ${cmd}\n`;
-      const output = await runProcess("bash", ["-eo", "pipefail", "-c", cmd], {
-        cwd: this.repoRoot,
-        env,
-        timeoutMs: remaining,
-        signal,
-      });
-      log += output.stdout + output.stderr;
-      if (output.cancelled) return result(-1, false, true);
-      if (output.timedOut || performance.now() >= deadline) return timeout();
-      if (output.exitCode !== 0) return result(output.exitCode);
+
+    const dir = resolveJobWorkingDir(this.repoRoot, job.workingDir);
+    if (!dir.ok) {
+      appendLog(dir.error);
+      return result(1);
     }
-    return result(0);
+
+    const outcome = await this.runSteps(
+      buildJobSteps(job),
+      dir.cwd,
+      env,
+      deadline,
+      appendLog,
+      signal,
+    );
+    if (outcome.timedOut) {
+      appendLog(`\nPulse: command timed out after ${this.timeoutSeconds}s\n`);
+    }
+    return result(outcome.exitCode, outcome.timedOut, outcome.cancelled);
   }
 }

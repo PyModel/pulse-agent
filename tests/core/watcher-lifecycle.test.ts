@@ -35,13 +35,23 @@ describe("watch ownership", () => {
       expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
     }
   });
-  it("restores process listeners on release", () => {
+  it("defaults registerSignals to false and restores process listeners when enabled (R44, R70)", () => {
     const signals = ["SIGINT", "SIGTERM", "SIGHUP", "exit", "uncaughtException"];
     const counts = () => signals.map((s) => process.listenerCount(s));
     const baseline = counts();
-    const lock = new PulseLock(root);
-    lock.acquire();
-    lock.release();
+
+    // Default does not attach process signal handlers
+    const defaultLock = new PulseLock(root);
+    defaultLock.acquire();
+    expect(counts()).toEqual(baseline);
+    defaultLock.release();
+    expect(counts()).toEqual(baseline);
+
+    // Explicit registerSignals: true attaches and cleans up cleanly
+    const signalLock = new PulseLock(root, { registerSignals: true });
+    signalLock.acquire();
+    expect(counts()[0]).toBe((baseline[0] ?? 0) + 1);
+    signalLock.release();
     expect(counts()).toEqual(baseline);
   });
   it("preserves replacement even with same PID and heartbeat", () => {
@@ -104,6 +114,27 @@ it("detects an edit made while CI was running before the idle wait", async () =>
       Promise.resolve().then(() => "missed"),
     ]);
     expect(result).toBe("change");
+  } finally {
+    controller.abort();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("wakes promptly on file edits via hybrid fs.watch + fileSnapshotAsync even with long pollInterval (R65, EN5)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pulse-hybrid-"));
+  const controller = new AbortController();
+  try {
+    writeFileSync(join(root, "a.ts"), "v1");
+    const t0 = performance.now();
+    const waiting = waitForChangeThenIdle(
+      root,
+      { pollInterval: 10, debounceSeconds: 0.05 },
+      controller.signal,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    writeFileSync(join(root, "a.ts"), "version-two-updated");
+    await waiting;
+    expect(performance.now() - t0).toBeLessThan(3000);
   } finally {
     controller.abort();
     rmSync(root, { recursive: true, force: true });

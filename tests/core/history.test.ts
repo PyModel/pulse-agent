@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ROTATE_LINE_THRESHOLD, readHistory, recordRun } from "../../src/core/history.js";
 import { type GitSnapshot, type JobResult, RunReport } from "../../src/core/models.js";
 import * as state from "../../src/core/state.js";
+import { PulseLock } from "../../src/core/watcher.js";
 
 const SNAP: GitSnapshot = { clean: true, branch: "main", hasRemote: true, ahead: 0 };
 
@@ -329,5 +338,64 @@ describe("history.recordRun", () => {
     const head = JSON.parse(readFileSync(join(tmp, ".pulse", "history-head.json"), "utf-8"));
     expect(head.v).toBe(1);
     expect(head.jobs.lint).toBeDefined();
+  });
+
+  it("reads history lock-free on read-only .pulse directory and while lock is held (R42, EN9)", () => {
+    record("lint");
+    const pulseDir = join(tmp, ".pulse");
+
+    // Works while another writer holds .pulse/.pulse.lock
+    const lock = new PulseLock(pulseDir, { registerSignals: false });
+    lock.acquire();
+    try {
+      const view = readHistory(tmp);
+      expect(view.ongoing.map((e) => e.job)).toEqual(["lint"]);
+    } finally {
+      lock.release();
+    }
+
+    // Works on chmod 0555 read-only .pulse directory
+    if (process.getuid && process.getuid() !== 0) {
+      chmodSync(pulseDir, 0o555);
+      try {
+        const view = readHistory(tmp);
+        expect(view.ongoing.map((e) => e.job)).toEqual(["lint"]);
+      } finally {
+        chmodSync(pulseDir, 0o700);
+      }
+    }
+  });
+
+  it("strips ANSI/OSC/CR control sequences from errorFirstLine and preserves distinct fix commits (R43)", () => {
+    recordRun(
+      mkReport(
+        mkResult(
+          "unit",
+          "escalated",
+          2,
+          "\x1b]0;spoof\x07\x1b[31mFAIL\x1b[0m: bad input\r\nstack line 2",
+        ),
+      ),
+      { repoRoot: tmp, agent: "claude", snap: SNAP, commitSha: null },
+    );
+    expect(readHistory(tmp, { job: "unit" }).ongoing[0]?.errorFirstLine).toBe("FAIL: bad input");
+
+    // Two consecutive fixed runs with distinct commit SHAs must NOT merge
+    recordRun(mkReport({ ...mkResult("lint", "passed", 2), filesModified: true }), {
+      repoRoot: tmp,
+      agent: "claude",
+      snap: SNAP,
+      commitSha: "aaaa1111",
+    });
+    recordRun(mkReport({ ...mkResult("lint", "passed", 2), filesModified: true }), {
+      repoRoot: tmp,
+      agent: "claude",
+      snap: SNAP,
+      commitSha: "bbbb2222",
+    });
+    const lintView = readHistory(tmp, { job: "lint" });
+    expect(lintView.finalized).toHaveLength(1);
+    expect(lintView.finalized[0]?.commitSha).toBe("aaaa1111");
+    expect(lintView.ongoing[0]?.commitSha).toBe("bbbb2222");
   });
 });
