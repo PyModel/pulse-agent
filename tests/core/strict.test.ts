@@ -79,6 +79,6 @@ describe("strict evidence", () => {
       '{"type":"assistant","message":{"content":1}}',
       '{"type":"result","result":42}',
     ])
-      expect(parseEvent(line)).toBeNull();
+      expect(parseEvent(line)).toEqual([]);
   });
 });
