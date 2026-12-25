@@ -16,20 +16,22 @@
   },
   "files": [
     "dist",
-    "vendor/pr-shepherd/bin",
+    "vendor/pr-shepherd/bin/**/*.mjs",
+    "vendor/pr-shepherd/bin/**/*.gql",
     "vendor/pr-shepherd/package.json",
     "vendor/pr-shepherd/LICENSE",
     "vendor/pr-shepherd/pr-shepherd.schema.json",
+    "vendor/pr-shepherd/plugins",
+    "!vendor/pr-shepherd/plugins/**/*.d.mts",
     "vendor/autonomous-pr/scripts/gate.py",
     "vendor/autonomous-pr/LICENSE",
     "vendor/autonomous-pr/assets",
     "vendor/autonomous-pr/references",
+    "vendor/autonomous-pr/SKILL.md",
     "skills/pulse",
-    "docs",
-    "CONTRIBUTING.md",
-    "vendor/pr-shepherd/plugins",
-    "vendor/pr-shepherd/docs",
-    "vendor/autonomous-pr/SKILL.md"
+    "docs/consolidation.md",
+    ".pulse.example.yml",
+    "CONTRIBUTING.md"
   ],
   "scripts": {
     "build": "cd vendor/pr-shepherd && pnpm run build && cd ../.. && bun run build:pulse",
@@ -41,6 +43,7 @@
     "lint": "node scripts/size.mjs && biome check .",
     "format": "biome format --write .",
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
+    "knip": "knip --no-exit-code",
     "setup:pr": "cd vendor/pr-shepherd && pnpm install --ignore-scripts --frozen-lockfile && pnpm run build",
     "test:pr": "node scripts/test-pr.mjs",
     "prepack": "node scripts/check-package.mjs",
@@ -61,14 +64,13 @@
     "llm",
     "pulse-agent"
   ],
+  "author": "PyModel LLC",
   "license": "MIT",
   "engines": {
     "node": ">=24"
   },
   "dependencies": {
-    "@opentui/core": "^0.1.98",
     "commander": "^13.0.0",
-    "execa": "^9.0.0",
     "zod": "4.6.7",
     "@modelcontextprotocol/sdk": "1.32.2",
     "hook-harness": "0.10.1",
@@ -76,9 +78,12 @@
     "undici": "8.14.1",
     "yaml": "2.9.1"
   },
+  "optionalDependencies": {
+    "@opentui/core": "^0.1.98"
+  },
   "devDependencies": {
     "@biomejs/biome": "^1.9.0",
-    "@types/node": "^22.0.0",
+    "@types/node": "^24.0.0",
     "@vitest/coverage-v8": "^3.0.0",
     "knip": "^5.0.0",
     "tsup": "^8.0.0",

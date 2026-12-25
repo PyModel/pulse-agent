@@ -17,7 +17,11 @@ import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { IntegrateOutputSchema } from "../../src/commands/integrate.js";
+import {
+  IntegrateOutputSchema,
+  buildMcpConfig,
+  resolvePulseCliPath,
+} from "../../src/commands/integrate.js";
 import { createPulseMcpServer, shutdownPulseMcpServer } from "../../src/commands/mcp.js";
 import { runRunCommand } from "../../src/commands/run.js";
 import {
@@ -215,7 +219,71 @@ describe("100% CLI JSON/NDJSON Schema conformance & integrate", () => {
     });
     expect(plainCode).toBe(0);
     expect(existsSync(join(cwd, ".pulse.lock"))).toBe(false);
-  });
+  }, 15_000);
+
+  it("supports native TS gate subcommands and safe unbuilt integrate fallback (EN6, R101)", () => {
+    const gateDecide = runCli(["gate", "decide", EXAMPLE_GATE]);
+    expect(gateDecide.status).toBe(0);
+    expect(GateVerdictOutputSchema.parse(JSON.parse(gateDecide.stdout)).may_land).toBe(true);
+
+    writeFileSync(join(cwd, "POLICY.md"), "# Policy\n");
+    const gateChain = runCli(["gate", "policy-chain", "--root", cwd, "package.json"]);
+    expect(gateChain.status, gateChain.stderr).toBe(0);
+    expect(JSON.parse(gateChain.stdout).paths["package.json"]).toEqual(["POLICY.md"]);
+
+    const git = (...args: string[]) =>
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=t@e.invalid",
+          "-c",
+          "commit.gpgsign=false",
+          ...args,
+        ],
+        { cwd },
+      );
+    git("add", ".");
+    git("commit", "-qm", "init");
+
+    const gateHealth = runCli([
+      "gate",
+      "health",
+      "--repo",
+      cwd,
+      "--branch",
+      "HEAD",
+      "--since",
+      "2020-01-01",
+    ]);
+    expect([0, 1]).toContain(gateHealth.status);
+    expect(typeof JSON.parse(gateHealth.stdout).merged).toBe("number");
+
+    const gateSetup = runCli(["gate", "setup", "--repo", cwd, "--ref", "HEAD"]);
+    expect(gateSetup.status).toBe(1);
+    expect(JSON.parse(gateSetup.stdout).ready).toBe(false);
+
+    const unbuiltDir = mkdtempSync(join(tmpdir(), "pulse-unbuilt-"));
+    try {
+      mkdirSync(join(unbuiltDir, "src", "commands"), { recursive: true });
+      writeFileSync(join(unbuiltDir, "src", "cli.ts"), "// stub\n");
+      const unbuiltCfg = buildMcpConfig(undefined, {
+        baseDir: join(unbuiltDir, "src", "commands"),
+      });
+      expect(unbuiltCfg.mcpServers.pulse.command).toBe("bun");
+      expect(unbuiltCfg.mcpServers.pulse.args[0]).toContain("cli.ts");
+      const emptyDir = mkdtempSync(join(tmpdir(), "pulse-nocli-"));
+      try {
+        expect(() => resolvePulseCliPath({ baseDir: emptyDir })).toThrow(/build:pulse/);
+      } finally {
+        rmSync(emptyDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(unbuiltDir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
 
 describe("Pulse stdio MCP server end-to-end conformance", () => {
@@ -264,14 +332,31 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
   afterEach(() => rmSync(cwd, { recursive: true, force: true }));
 
   it("enforces secure defaults: blocks out-of-root paths and disables agent_cmd unless opted in", async () => {
+    // R14: Reject empty strings in allowedRoots and eliminate existence oracle
+    expect(() => createPulseMcpServer({ allowedRoots: [""] })).toThrow(/empty/i);
+    expect(() => createPulseMcpServer({ allowedRoots: [] })).toThrow(/empty/i);
+
     const defaultServer = createPulseMcpServer();
     const client = new Client({ name: "untrusted-client", version: "1.0.0" });
     const [ct, st] = InMemoryTransport.createLinkedPair();
     await Promise.all([defaultServer.connect(st), client.connect(ct)]);
     try {
-      const blocked = await client.callTool({ name: "pulse_doctor", arguments: { repo: cwd } });
-      expect(blocked.isError).toBe(true);
-      expect((blocked.content as Array<{ text: string }>)[0]?.text).toContain("outside allowed");
+      const blockedExisting = await client.callTool({
+        name: "pulse_list_jobs",
+        arguments: { repo: cwd },
+      });
+      const blockedMissing = await client.callTool({
+        name: "pulse_list_jobs",
+        arguments: { repo: join(cwd, "definitely-does-not-exist-xyz") },
+      });
+      expect(blockedExisting.isError).toBe(true);
+      expect(blockedMissing.isError).toBe(true);
+      const textExisting = (blockedExisting.content as Array<{ text: string }>)[0]?.text ?? "";
+      const textMissing = (blockedMissing.content as Array<{ text: string }>)[0]?.text ?? "";
+      // Uniform error: no existence oracle and no leaked resolved path
+      expect(textExisting).toBe(textMissing);
+      expect(textExisting).toContain("outside allowed");
+      expect(textExisting).not.toContain(cwd);
     } finally {
       await client.close();
       await shutdownPulseMcpServer(defaultServer);
@@ -316,7 +401,9 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
           "pulse_doctor",
           "pulse_list_agents",
           "pulse_list_jobs",
+          "pulse_dry_run",
           "pulse_run",
+          "pulse_generate",
           "pulse_history",
           "pulse_pr_status",
           "pulse_gate_decide",
@@ -325,6 +412,17 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
           "pulse_gate_setup",
         ]),
       );
+      // EN7: Every tool exposes annotations
+      for (const tool of tools.tools) {
+        expect(tool.annotations).toBeDefined();
+      }
+      const dryRunRes = await client.callTool({ name: "pulse_dry_run", arguments: { repo: cwd } });
+      expect(dryRunRes.isError).toBe(false);
+      expect(dryRunRes.structuredContent).toMatchObject({ mode: "dry_run", runnable_count: 1 });
+
+      const genRes = await client.callTool({ name: "pulse_generate", arguments: { repo: cwd } });
+      expect(genRes.isError).toBe(false);
+      expect(genRes.structuredContent).toMatchObject({ mode: "dry_run", ciPlatform: "github" });
 
       // Read self-contained skill resource
       const skillRes = await client.readResource({ uri: "pulse://skill" });
@@ -441,7 +539,7 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
       );
       expect(histJson.ongoing.length + histJson.finalized.length).toBeGreaterThan(0);
 
-      // Shutdown aborts active run and releases .pulse.lock
+      // Shutdown aborts active run and releases .pulse/.pulse.lock (R39)
       writeFileSync(
         join(cwd, ".github/workflows/slow.yml"),
         "jobs:\n  slow:\n    steps:\n      - run: sleep 10\n",
@@ -452,15 +550,17 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
           arguments: { repo: cwd, jobs: ["slow"], max_attempts: 1 },
         })
         .catch(() => null);
-      // Wait briefly for lock acquisition
+      // Wait briefly for lock acquisition inside .pulse/
+      const lockInStateDir = join(cwd, ".pulse", ".pulse.lock");
       const deadline = performance.now() + 2000;
-      while (!existsSync(join(cwd, ".pulse.lock")) && performance.now() < deadline) {
+      while (!existsSync(lockInStateDir) && performance.now() < deadline) {
         await new Promise((r) => setTimeout(r, 15));
       }
-      expect(existsSync(join(cwd, ".pulse.lock"))).toBe(true);
+      expect(existsSync(lockInStateDir)).toBe(true);
+      expect(existsSync(join(cwd, ".pulse.lock"))).toBe(false);
       await shutdownPulseMcpServer(server);
       await slowCall;
-      expect(existsSync(join(cwd, ".pulse.lock"))).toBe(false);
+      expect(existsSync(lockInStateDir)).toBe(false);
     } finally {
       await client.close().catch(() => {});
       await shutdownPulseMcpServer(server);

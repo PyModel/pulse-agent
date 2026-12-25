@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { YAMLParseError, parse as parseYaml } from "yaml";
 import { ConfigError, type PulseConfig, loadConfig } from "../core/config.js";
 import { runProcess } from "../core/executor.js";
-import { assertContainedRegularFile, readBoundedFile } from "../core/fs-guard.js";
+import { readContainedRepoFile } from "../core/fs-guard.js";
 import {
   GenerateDryRunOutputSchema,
   GenerateOutputSchema,
@@ -18,7 +18,7 @@ import { editEnvironment } from "../drivers/process.js";
 import { listBuiltinAgents, resolveReadOnlyInvocation } from "../drivers/registry.js";
 import { redact, which } from "../util.js";
 
-interface GenerateOptions {
+export interface GenerateOptions {
   agent: string;
   agentCmd?: string;
   repo: string;
@@ -27,12 +27,33 @@ interface GenerateOptions {
   signal?: AbortSignal;
 }
 
+export interface GenerateDryRunResult {
+  mode: "dry_run";
+  languages: string[];
+  packageManager: string | null;
+  frameworks: string[];
+  ciPlatform: string | null;
+  hasTestJobs: boolean;
+  existingCIFile: string | null;
+}
+
+export interface GenerateYamlResult {
+  mode: "generated";
+  agent: string;
+  generated: string;
+}
+
 const MAX_CONTEXT_CHARS = 8_000;
 
+function backtickFence(text: string): string {
+  const runs = text.match(/`+/g);
+  const longest = runs ? Math.max(...runs.map((r) => r.length)) : 0;
+  return "`".repeat(Math.max(3, longest + 1));
+}
+
 function snippet(repoRoot: string, file: string, max: number): string {
-  const real = assertContainedRegularFile(repoRoot, resolve(repoRoot, file));
-  // Bound bytes read from disk before redaction so large files cannot exhaust memory.
-  const raw = readBoundedFile(real, max * 4, { truncate: true });
+  // Atomic containment + bounded read before redaction so swaps or large files never leak or OOM.
+  const raw = readContainedRepoFile(repoRoot, file, max * 4, { truncate: true });
   return redact(raw).slice(0, max);
 }
 
@@ -41,7 +62,8 @@ function loadConfigSnippets(repoRoot: string, entryFiles: string[]): string[] {
   for (const name of entryFiles) {
     if (name.startsWith("package.json scripts.")) continue;
     const content = snippet(repoRoot, name, 2000);
-    snippets.push(`### ${name}\n\`\`\`\n${content}\n\`\`\``);
+    const fence = backtickFence(content);
+    snippets.push(`### ${name}\n${fence}\n${content}\n${fence}`);
   }
   return snippets;
 }
@@ -65,9 +87,10 @@ function buildPrompt(
   ];
 
   if (ciContent) {
+    const fence = backtickFence(ciContent);
     parts.push(
       "## Existing CI configuration\n",
-      `\`\`\`yaml\n${ciContent}\n\`\`\`\n`,
+      `${fence}yaml\n${ciContent}\n${fence}\n`,
       "Add ONLY the missing test/lint/check jobs. Preserve the existing structure, stages, and conventions.\n",
     );
   } else {
@@ -102,55 +125,54 @@ function validateYaml(output: string) {
     throw new Error("Expected a nonempty CI YAML mapping");
 }
 
-async function generate(
-  opts: GenerateOptions,
-  repoRoot: string,
-  config: PulseConfig | null,
+export async function generateCiConfig(
+  opts: {
+    agent: string;
+    agentCmd?: string;
+    repoRoot: string;
+    config: PulseConfig | null;
+    dryRun: boolean;
+    trustRepoAgents?: boolean;
+  },
   signal: AbortSignal,
-): Promise<number> {
-  const ctx = analyzeRepo(repoRoot);
+): Promise<{
+  summary: string;
+  result: GenerateDryRunResult | GenerateYamlResult;
+}> {
+  const ctx = analyzeRepo(opts.repoRoot);
   const summary = redact(repoContextSummary(ctx));
-  const json = opts.output === "json";
-  if (!json) {
-    console.log("--- Repository analysis ---");
-    console.log(summary);
-  }
   if (opts.dryRun) {
-    if (json) {
-      const { languages, packageManager, frameworks, ciPlatform, hasTestJobs, existingCIFile } =
-        ctx;
-      console.log(
-        formatValidatedJson(GenerateDryRunOutputSchema, {
-          schema_version: PROTOCOL_SCHEMA_VERSION,
-          mode: "dry_run",
-          languages,
-          packageManager,
-          frameworks,
-          ciPlatform,
-          hasTestJobs,
-          existingCIFile,
-        }),
-      );
-    } else console.log("Dry run: skipping LLM call");
-    return 0;
+    return {
+      summary,
+      result: {
+        mode: "dry_run",
+        languages: ctx.languages,
+        packageManager: ctx.packageManager,
+        frameworks: ctx.frameworks,
+        ciPlatform: ctx.ciPlatform,
+        hasTestJobs: ctx.hasTestJobs,
+        existingCIFile: ctx.existingCIFile,
+      },
+    };
   }
-  const prompt = buildPrompt(repoRoot, ctx, summary);
+  const prompt = buildPrompt(opts.repoRoot, ctx, summary);
   const invocation = resolveReadOnlyInvocation(
     opts.agent,
     prompt,
-    repoRoot,
-    config,
+    opts.repoRoot,
+    opts.config,
     opts.agentCmd,
     {
-      trustRepoAgents: false,
+      trustRepoAgents: opts.trustRepoAgents === true,
     },
   );
   if (!invocation) throw new Error(`Unknown agent: ${opts.agent}`);
-  if (!which(invocation.binary)) throw new Error(`${invocation.binary} CLI not found in PATH`);
-  if (!json) console.log(`Generating CI jobs with ${opts.agent}...`);
+  if (!which(invocation.binary, opts.repoRoot)) {
+    throw new Error(`${invocation.binary} CLI not found in PATH`);
+  }
   const result = await runProcess(invocation.binary, invocation.args, {
-    cwd: repoRoot,
-    env: editEnvironment(invocation.env),
+    cwd: opts.repoRoot,
+    env: editEnvironment(invocation.env, invocation.allowEnv),
     stdin: invocation.stdin,
     timeoutMs: 120_000,
     signal,
@@ -162,19 +184,93 @@ async function generate(
   if (generated !== result.stdout)
     throw new Error("Generated YAML requires credential review and cannot be displayed safely");
   validateYaml(generated);
+  return {
+    summary,
+    result: {
+      mode: "generated",
+      agent: opts.agent,
+      generated,
+    },
+  };
+}
+
+async function generate(
+  opts: GenerateOptions,
+  repoRoot: string,
+  config: PulseConfig | null,
+  signal: AbortSignal,
+): Promise<number> {
+  const json = opts.output === "json";
+  const ctx = analyzeRepo(repoRoot);
+  const summary = redact(repoContextSummary(ctx));
+  if (!json) {
+    console.log("--- Repository analysis ---");
+    console.log(summary);
+    if (!opts.dryRun) console.log(`Generating CI jobs with ${opts.agent}...`);
+  }
+  const { result } = await generateCiConfig(
+    {
+      agent: opts.agent,
+      agentCmd: opts.agentCmd,
+      repoRoot,
+      config,
+      dryRun: opts.dryRun,
+      trustRepoAgents: false,
+    },
+    signal,
+  );
+  if (result.mode === "dry_run") {
+    if (json) {
+      console.log(
+        formatValidatedJson(GenerateDryRunOutputSchema, {
+          schema_version: PROTOCOL_SCHEMA_VERSION,
+          ...result,
+        }),
+      );
+    } else {
+      console.log("Dry run: skipping LLM call");
+    }
+    return 0;
+  }
   if (json) {
     console.log(
       formatValidatedJson(GenerateOutputSchema, {
         schema_version: PROTOCOL_SCHEMA_VERSION,
-        agent: opts.agent,
-        generated,
+        agent: result.agent,
+        generated: result.generated,
       }),
     );
   } else {
     console.log("--- Generated CI configuration ---");
-    console.log(generated.trim());
+    console.log(result.generated.trim());
   }
   return 0;
+}
+
+function validateGenerateSetup(
+  opts: GenerateOptions,
+  repoRoot: string,
+): { config: PulseConfig | null } | { error: string } {
+  let config: PulseConfig | null;
+  try {
+    config = loadConfig(repoRoot);
+  } catch (err) {
+    if (err instanceof ConfigError) return { error: err.message };
+    throw err;
+  }
+  try {
+    const inv = resolveReadOnlyInvocation(opts.agent, "", repoRoot, config, opts.agentCmd, {
+      trustRepoAgents: false,
+    });
+    if (!inv) {
+      return {
+        error: `Unknown agent: ${opts.agent}. Valid built-in presets: ${listBuiltinAgents().join(", ")} or pass --agent-cmd`,
+      };
+    }
+    return { config };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export async function runGenerateCommand(opts: GenerateOptions): Promise<number> {
@@ -187,39 +283,18 @@ export async function runGenerateCommand(opts: GenerateOptions): Promise<number>
     emitCommandError(opts.output, `Error: invalid repo path: ${repoRoot}`);
     return 2;
   }
-  let config: PulseConfig | null;
-  try {
-    config = loadConfig(repoRoot);
-  } catch (err) {
-    if (err instanceof ConfigError) {
-      emitCommandError(opts.output, err.message);
-      return 2;
-    }
-    throw err;
-  }
-  try {
-    if (
-      !resolveReadOnlyInvocation(opts.agent, "", repoRoot, config, opts.agentCmd, {
-        trustRepoAgents: false,
-      })
-    ) {
-      emitCommandError(
-        opts.output,
-        `Unknown agent: ${opts.agent}. Valid built-in presets: ${listBuiltinAgents().join(", ")} or pass --agent-cmd`,
-      );
-      return 2;
-    }
-  } catch (err) {
-    emitCommandError(opts.output, err instanceof Error ? err.message : String(err));
+  const setup = validateGenerateSetup(opts, repoRoot);
+  if ("error" in setup) {
+    emitCommandError(opts.output, setup.error);
     return 2;
   }
   if (opts.signal?.aborted) return 130;
   const controller = new AbortController();
   let interrupted: number | undefined;
-  function cancel(code: number) {
+  const cancel = (code: number) => {
     interrupted ??= code;
     controller.abort();
-  }
+  };
   const onAbort = () => cancel(130);
   const onTerm = () => cancel(143);
   const onHangup = () => cancel(129);
@@ -228,7 +303,7 @@ export async function runGenerateCommand(opts: GenerateOptions): Promise<number>
   process.on("SIGTERM", onTerm);
   process.on("SIGHUP", onHangup);
   try {
-    return await generate(opts, realpathSync(repoRoot), config, controller.signal);
+    return await generate(opts, realpathSync(repoRoot), setup.config, controller.signal);
   } catch (error) {
     if (interrupted !== undefined && error === controller.signal.reason) return interrupted;
     const detail =

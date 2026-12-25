@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { Command } from "commander";
+import { Command, CommanderError } from "commander";
 import { runDoctorCommand } from "./commands/doctor.js";
 import { runGenerateCommand } from "./commands/generate.js";
 import { runHistoryCommand } from "./commands/history.js";
@@ -10,6 +10,7 @@ import { registerPr } from "./commands/pr.js";
 import { runRunCommand } from "./commands/run.js";
 import { emitCommandError } from "./core/protocol.js";
 import { isValidAgentName, listBuiltinAgents } from "./drivers/registry.js";
+import { InputError } from "./pr/gate-engine.js";
 import { redact } from "./util.js";
 import { VERSION } from "./version.js";
 
@@ -20,6 +21,9 @@ class CliUsageError extends Error {
   }
 }
 
+const STRICT_POSITIVE_INT_RE = /^\d+$/;
+const STRICT_NON_NEGATIVE_NUM_RE = /^\d+(?:\.\d+)?$/;
+
 function parseAgentArg(val: string): string {
   if (!isValidAgentName(val)) {
     throw new CliUsageError(`Invalid agent name: ${val}`);
@@ -28,14 +32,42 @@ function parseAgentArg(val: string): string {
 }
 
 function parsePositiveInt(val: string, flag: string): number {
-  if (!/^\d+$/.test(val.trim())) {
+  const trimmed = val.trim();
+  if (!STRICT_POSITIVE_INT_RE.test(trimmed)) {
     throw new CliUsageError(`Expected ${flag} to be a positive integer`);
   }
-  const n = Number(val);
+  const n = Number(trimmed);
   if (!Number.isSafeInteger(n) || n <= 0) {
     throw new CliUsageError(`Expected ${flag} to be a positive integer`);
   }
   return n;
+}
+
+function parseNonNegativeNumber(val: string, flag: string): number {
+  const trimmed = val.trim();
+  if (!STRICT_NON_NEGATIVE_NUM_RE.test(trimmed)) {
+    throw new CliUsageError(`Expected ${flag} to be a non-negative number`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new CliUsageError(`Expected ${flag} to be a non-negative number`);
+  }
+  return n;
+}
+
+function collectRepeatable(val: string, prev: string[]): string[] {
+  prev.push(val);
+  return prev;
+}
+
+function configureCommandTree(cmd: Command): void {
+  cmd.exitOverride();
+  cmd.configureOutput({
+    writeErr: () => {},
+  });
+  for (const sub of cmd.commands) {
+    configureCommandTree(sub);
+  }
 }
 
 const program = new Command();
@@ -59,8 +91,17 @@ program
     "--agent-cmd <spec>",
     "Inline CLI agent command template or JSON spec (e.g. 'my-agent --fix {prompt}')",
   )
+  .option("--model <id>", "Override agent model identifier for supported built-in presets")
+  .option("--timeout <seconds>", "Override per-attempt agent timeout in seconds", (v) =>
+    parsePositiveInt(v, "--timeout"),
+  )
   .option("--repo <path>", "Repository root path", ".")
-  .option("--max-attempts <n>", "Maximum runs per job including verification", (v) => Number(v), 3)
+  .option(
+    "--max-attempts <n>",
+    "Maximum runs per job including verification (1-20)",
+    (v) => parsePositiveInt(v, "--max-attempts"),
+    3,
+  )
   .option("--output <format>", "Output format (text|json|ndjson)", "text")
   .option("--dry-run", "List runnable jobs without executing them", false)
   .option(
@@ -71,8 +112,10 @@ program
   .option("--jobs <list>", "Comma-separated allowlist of job names to run")
   .option("--commit", "Commit verified fixes locally", false)
   .option(
-    "--fix-path <paths...>",
-    "Exact repository-relative files authorized for automatic commit or push",
+    "--fix-path <path>",
+    "Exact repository-relative file authorized for automatic commit or push (repeatable)",
+    collectRepeatable,
+    [],
   )
   .option("--push", "Push verified fixes after a successful run")
   .option("--watch-fix", "Enable local fixes in watch mode", false)
@@ -81,7 +124,7 @@ program
   .option(
     "--debounce <seconds>",
     "Seconds of quiet before re-running in watch mode",
-    (v) => Number(v),
+    (v) => parseNonNegativeNumber(v, "--debounce"),
     30,
   )
   .action(async (agent, opts, cmd) => {
@@ -92,6 +135,8 @@ program
     const code = await runRunCommand({
       agent: agent ?? "",
       agentCmd: opts.agentCmd,
+      model: opts.model,
+      timeout: opts.timeout,
       repo: opts.repo,
       maxAttempts: fromCli("maxAttempts", opts.maxAttempts),
       output: opts.output,
@@ -100,12 +145,13 @@ program
       jobs: opts.jobs,
       push: fromCli("push", opts.push),
       commit: opts.commit,
-      fixPaths: opts.fixPath,
+      fixPaths: opts.fixPath.length > 0 ? opts.fixPath : undefined,
       watch: opts.watch,
       watchFix: opts.watchFix,
       debounce: opts.debounce,
     });
-    process.exit(code);
+    // R11: Use process.exitCode instead of process.exit() so large stdout payloads drain completely.
+    process.exitCode = code;
   });
 
 program
@@ -120,14 +166,13 @@ program
   .option("--output <format>", "Output format (text|json)", "text")
   .option("--dry-run", "Analyze repo without calling the LLM", false)
   .action(async (agent, opts) => {
-    const code = await runGenerateCommand({
+    process.exitCode = await runGenerateCommand({
       agent,
       agentCmd: opts.agentCmd,
       repo: opts.repo,
       output: opts.output,
       dryRun: opts.dryRun,
     });
-    process.exit(code);
   });
 
 program
@@ -136,8 +181,7 @@ program
   .option("--repo <path>", "Repository root path", ".")
   .option("--output <format>", "Output format (text|json)", "text")
   .action(async (opts) => {
-    const code = await runDoctorCommand({ repo: opts.repo, output: opts.output });
-    process.exit(code);
+    process.exitCode = await runDoctorCommand({ repo: opts.repo, output: opts.output });
   });
 
 program
@@ -148,19 +192,23 @@ program
   .option("--limit <n>", "Max finalized entries to show", (v) => parsePositiveInt(v, "--limit"), 50)
   .option("--output <format>", "Output format (text|json)", "text")
   .action(async (opts) => {
-    const code = await runHistoryCommand({
+    process.exitCode = await runHistoryCommand({
       repo: opts.repo,
       job: opts.job,
       limit: opts.limit,
       output: opts.output,
     });
-    process.exit(code);
   });
 
 program
   .command("mcp")
   .description("Start the stdio MCP server so any MCP-capable coding agent can drive Pulse")
-  .option("--root <dirs...>", "Allowed repository root directories (defaults to current directory)")
+  .option(
+    "--root <dir>",
+    "Allowed repository root directory (repeatable; defaults to current directory)",
+    collectRepeatable,
+    [],
+  )
   .option("--allow-any-root", "Disable repository root containment checks", false)
   .option("--allow-agent-cmd", "Allow callers to pass custom agent_cmd to pulse_run", false)
   .option(
@@ -169,12 +217,11 @@ program
     false,
   )
   .action(async (opts) => {
-    const code = await runMcpCommand({
-      allowedRoots: opts.allowAnyRoot ? null : opts.root,
+    process.exitCode = await runMcpCommand({
+      allowedRoots: opts.allowAnyRoot ? null : opts.root.length > 0 ? opts.root : undefined,
       allowAgentCmd: opts.allowAgentCmd,
       trustRepoAgents: opts.trustRepoAgents,
     });
-    process.exit(code);
   });
 
 program
@@ -184,13 +231,14 @@ program
   .option("--output <format>", "Output format (text|json)", "text")
   .option("--command <bin>", "Override pulse binary command name in generated config")
   .action(async (opts) => {
-    const code = await runIntegrateCommand({
+    process.exitCode = await runIntegrateCommand({
       format: opts.format,
       output: opts.output,
       command: opts.command,
     });
-    process.exit(code);
   });
+
+configureCommandTree(program);
 
 function formatError(err: unknown): string {
   if (err instanceof Error && err.message) return redact(err.message);
@@ -204,23 +252,36 @@ function requestedOutputFormat(argv: string[]): string {
     if (arg === "--output" && i + 1 < argv.length) return argv[i + 1] ?? "text";
     if (arg?.startsWith("--output=")) return arg.slice("--output=".length);
   }
+  const sub = argv.slice(2).find((a) => !a.startsWith("-"));
+  if (sub === "pr" || sub === "gate") return "json";
   return "text";
 }
 
-function fail(err: unknown): never {
-  const output = requestedOutputFormat(process.argv);
+function handleFailure(err: unknown, argv: string[] = process.argv): void {
+  if (err instanceof CommanderError && err.exitCode === 0) {
+    process.exitCode = 0;
+    return;
+  }
+  const output = requestedOutputFormat(argv);
   emitCommandError(output, `pulse: ${formatError(err)}`);
   if (process.env.PULSE_DEBUG && err instanceof Error && err.stack && output === "text") {
     console.error(redact(err.stack));
   }
-  process.exit(err instanceof CliUsageError ? 2 : 1);
+  const isUsage =
+    err instanceof CliUsageError || err instanceof CommanderError || err instanceof InputError;
+  process.exitCode = isUsage ? 2 : 1;
 }
 
-process.on("unhandledRejection", fail);
-process.on("uncaughtException", fail);
+process.on("unhandledRejection", (err) => handleFailure(err));
+process.on("uncaughtException", (err) => handleFailure(err));
 
-export function main(argv?: string[]) {
-  program.parse(argv ?? process.argv);
+export async function main(argv?: string[]): Promise<void> {
+  const effectiveArgv = argv ?? process.argv;
+  try {
+    await program.parseAsync(effectiveArgv);
+  } catch (err) {
+    handleFailure(err, effectiveArgv);
+  }
 }
 
-main();
+void main();

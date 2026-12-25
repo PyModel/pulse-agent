@@ -1,27 +1,36 @@
 # .pulse.yml -- optional config for `pulse`.
 # All fields are optional. CLI flags override these values.
-# Drop this file at the repo root as `.pulse.yml` (or `.pulse.yaml`) to use it.
+# Place this file at the repository root as `.pulse.yml` or `.pulse.yaml`.
 
 # Default agent when `pulse run` is invoked.
 # Built-in presets: claude, codex, pi, opencode, omp, gemini
-# Or name any custom CLI agent defined under `agents:` below.
+# Or name a custom CLI agent defined under `agents:` below.
 agent: claude
 
-# Optional custom CLI coding agent definitions (zero Pulse code changes required).
+# Optional custom CLI coding agent definitions.
+# Built-in preset names cannot be overridden under `agents:`.
+# Untrusted repository `agents:` are ignored in read-only, PR, and MCP modes
+# unless explicitly opted in (e.g. `pulse mcp --trust-repo-agents`).
 # Use `{prompt}`, `{repo}`, and `{job}` placeholders, or set `prompt_mode: stdin`.
 # agents:
 #   my-cli:
 #     binary: my-cli
 #     fix_args: ["fix", "--prompt", "{prompt}"]
 #     read_only_args: ["ask", "--no-tools", "{prompt}"]
-#     prompt_mode: arg
+#     prompt_mode: arg          # arg | stdin
+#     output_parser: plain      # plain | claude-stream-json
 #     timeout_seconds: 600
+#     env:
+#       MY_CLI_MODE: quiet
 
-# Maximum runs per job including verification. --max-attempts takes precedence.
+# Maximum runs per job including initial verification (integer from 1 to 20).
+# 1 runs verification only (no agent edits); default is 3.
+# `--max-attempts` takes precedence over this setting.
 max_attempts: 3
 
-# Legacy setting. Only explicit --push --fix-path enables publication.
-# Files must be verified on a clean tracked branch.
+# Legacy compatibility setting. Setting `push: true` here does NOT enable pushing.
+# Publication requires explicit `--commit` or `--push` together with `--fix-path`
+# naming exact verified files on a clean tracked branch.
 push: false
 
 # Job filtering. `include` is a prefix-match allowlist (equivalent to --jobs).

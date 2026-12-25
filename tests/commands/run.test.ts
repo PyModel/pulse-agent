@@ -145,15 +145,185 @@ lint:
     console.log = originalLog;
 
     expect(code).toBe(0);
-    // Find the JSON block in output
-    const jsonStart = output.indexOf("{");
-    if (jsonStart >= 0) {
-      const jsonEnd = output.lastIndexOf("}");
-      const jsonStr = output.slice(jsonStart, jsonEnd + 1);
-      const parsed = JSON.parse(jsonStr);
-      expect(parsed).toHaveProperty("overall_status");
-      expect(parsed).toHaveProperty("jobs");
+    const parsed = JSON.parse(output);
+    expect(parsed).toHaveProperty("overall_status", "passed");
+    expect(parsed).toHaveProperty("jobs");
+  });
+
+  it("keeps --dry-run side-effect-free without invoking LLM, writing cache, or leaking stderr (R16)", async () => {
+    mkdirSync(join(tmp, ".github", "workflows"), { recursive: true });
+    writeFileSync(
+      join(tmp, ".github", "workflows", "ci.yml"),
+      [
+        "jobs:",
+        "  lint:",
+        "    steps:",
+        "      - run: echo ok",
+        "  unsupported:",
+        "    steps:",
+        "      - uses: actions/setup-node@v4",
+        "      - run: echo skip",
+      ].join("\n"),
+    );
+    const marker = join(tmp, "llm-called");
+    const fakeAgent = join(tmp, "fake-agent");
+    writeFileSync(fakeAgent, `#!/bin/sh\necho ran > "${marker}"\necho '{"lint":"verify"}'\n`, {
+      mode: 0o700,
+    });
+    const origLog = console.log;
+    const origErr = console.error;
+    let out = "";
+    let err = "";
+    console.log = (...args: unknown[]) => {
+      out += `${args.map(String).join(" ")}\n`;
+    };
+    console.error = (...args: unknown[]) => {
+      err += `${args.map(String).join(" ")}\n`;
+    };
+    let code: number;
+    try {
+      code = await runRunCommand({
+        agent: "custom",
+        agentCmd: `${fakeAgent} {prompt}`,
+        repo: tmp,
+        output: "json",
+        dryRun: true,
+        failFast: false,
+        watch: false,
+        debounce: 0,
+      });
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
     }
+    expect(code).toBe(0);
+    expect(err).toBe("");
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(join(tmp, ".pulse", "jobs.json"))).toBe(false);
+    const parsed = JSON.parse(out);
+    expect(parsed.mode).toBe("dry_run");
+    expect(parsed.runnable_count).toBe(1);
+    expect(parsed.skipped_count).toBe(1);
+  });
+
+  it("preserves comma-containing job names from .pulse.yml and rejects invalid --fix-path / max_attempts (R25, R38)", async () => {
+    writeFileSync(
+      join(tmp, ".gitlab-ci.yml"),
+      '"test (node, 24)":\n  script:\n    - echo comma-ok\n',
+    );
+    writeFileSync(
+      join(tmp, ".pulse.yml"),
+      'jobs:\n  include:\n    - "test (node, 24)"\npush: true\n',
+    );
+    const origLog = console.log;
+    let out = "";
+    console.log = (...args: unknown[]) => {
+      out += `${args.map(String).join(" ")}\n`;
+    };
+    let code: number;
+    try {
+      code = await runRunCommand({
+        agent: "claude",
+        repo: tmp,
+        maxAttempts: 1,
+        output: "json",
+        dryRun: false,
+        failFast: false,
+        watch: false,
+        debounce: 0,
+      });
+    } finally {
+      console.log = origLog;
+    }
+    expect(code).toBe(0);
+    const parsed = JSON.parse(out);
+    expect(parsed.overall_status).toBe("passed");
+    expect(parsed.jobs[0]?.name).toBe("test (node, 24)");
+    expect(parsed.delivery.pushed).toBe(false);
+
+    // Invalid --fix-path rejected upfront with exit 2
+    const badPathCode = await runRunCommand({
+      agent: "claude",
+      repo: tmp,
+      maxAttempts: 2,
+      commit: true,
+      fixPaths: ["../escape.ts"],
+      output: "json",
+      dryRun: false,
+      failFast: false,
+      watch: false,
+      debounce: 0,
+    });
+    expect(badPathCode).toBe(2);
+
+    const badGitPathCode = await runRunCommand({
+      agent: "claude",
+      repo: tmp,
+      maxAttempts: 2,
+      commit: true,
+      fixPaths: [".git/config"],
+      output: "json",
+      dryRun: false,
+      failFast: false,
+      watch: false,
+      debounce: 0,
+    });
+    expect(badGitPathCode).toBe(2);
+  });
+
+  it("returns structured JSON exit 2 on CLI usage errors and does not swallow positional agent after --fix-path (R10, R12, R13)", () => {
+    mkdirSync(join(tmp, ".github", "workflows"), { recursive: true });
+    writeFileSync(
+      join(tmp, ".github", "workflows", "ci.yml"),
+      "jobs:\n  lint:\n    steps:\n      - run: echo ok\n",
+    );
+    const unknown = spawnSync(
+      "bun",
+      [resolve("src/cli.ts"), "run", "--unknown-flag", "--output", "json"],
+      {
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+    expect(unknown.status).toBe(2);
+    expect(JSON.parse(unknown.stderr)).toMatchObject({ status: "error" });
+
+    const sciNum = spawnSync(
+      "bun",
+      [resolve("src/cli.ts"), "run", "--repo", tmp, "--max-attempts", "1e2", "--output", "json"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    expect(sciNum.status).toBe(2);
+    expect(JSON.parse(sciNum.stderr)).toMatchObject({ status: "error" });
+
+    const emptyDebounce = spawnSync(
+      "bun",
+      [resolve("src/cli.ts"), "run", "--repo", tmp, "--debounce", "", "--output", "json"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    expect(emptyDebounce.status).toBe(2);
+
+    const agentAfterFixPath = spawnSync(
+      "bun",
+      [
+        resolve("src/cli.ts"),
+        "run",
+        "--dry-run",
+        "--commit",
+        "--fix-path",
+        "src/a.ts",
+        "--repo",
+        tmp,
+        "--jobs",
+        "lint",
+        "codex",
+        "--output",
+        "json",
+      ],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    expect(agentAfterFixPath.status, agentAfterFixPath.stderr).toBe(0);
+    expect(JSON.parse(agentAfterFixPath.stdout).agent).toBe("codex");
   });
 
   it("emits dirty-pre-run warning on stderr when working tree has changes", async () => {

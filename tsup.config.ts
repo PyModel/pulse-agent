@@ -1,6 +1,9 @@
-import { readFileSync } from "node:fs";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "tsup";
+
+const SHEBANG = "#!/usr/bin/env node\n";
+const cliEntryPath = fileURLToPath(new URL("./dist/cli.js", import.meta.url));
 
 const pkg = JSON.parse(
   readFileSync(fileURLToPath(new URL("./package.json", import.meta.url)), "utf-8"),
@@ -12,6 +15,7 @@ const shared = {
   clean: false,
   splitting: true,
   shims: true,
+  external: ["@opentui/core"],
   define: {
     __PULSE_VERSION__: JSON.stringify(pkg.version),
   },
@@ -23,8 +27,12 @@ export default defineConfig([
     entry: {
       cli: "src/cli.ts",
     },
-    banner: {
-      js: "#!/usr/bin/env node",
+    async onSuccess() {
+      const source = readFileSync(cliEntryPath, "utf8");
+      if (!source.startsWith(SHEBANG)) {
+        writeFileSync(cliEntryPath, `${SHEBANG}${source}`, "utf8");
+      }
+      chmodSync(cliEntryPath, 0o755);
     },
   },
   {

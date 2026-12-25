@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { constants, accessSync, existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import {
+  constants,
+  accessSync,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { detectPlatform } from "../core/ci-detect.js";
 import { parseCIConfig } from "../core/ci-parser.js";
 import { ConfigError, type PulseConfig, loadConfig } from "../core/config.js";
 import { runProcess } from "../core/executor.js";
+import { assertContainedDirectory } from "../core/fs-guard.js";
 import {
   DoctorOutputSchema,
   PROTOCOL_SCHEMA_VERSION,
@@ -14,6 +23,7 @@ import {
 } from "../core/protocol.js";
 import { listBuiltinAgents, listConfiguredAgents, resolveDriverSpec } from "../drivers/registry.js";
 import { redact, which } from "../util.js";
+import { shouldUseAnsiColor } from "./history.js";
 
 interface DoctorOptions {
   repo: string;
@@ -45,18 +55,35 @@ const cRed = "248;113;113";
 const cCyan = "122;162;247";
 const cOrange = "251;191;36";
 
-function fg(rgb: string, text: string): string {
-  return `\x1b[38;2;${rgb}m${text}\x1b[0m`;
+function makePalette(color: boolean) {
+  return {
+    fg: (rgb: string, text: string) => (color ? `\x1b[38;2;${rgb}m${text}\x1b[0m` : text),
+    bold: (text: string) => (color ? `\x1b[1m${text}\x1b[22m` : text),
+    dim: (text: string) => (color ? `\x1b[2m${text}\x1b[22m` : text),
+  };
 }
-function bold(text: string): string {
-  return `\x1b[1m${text}\x1b[22m`;
-}
-function dim(text: string): string {
-  return `\x1b[2m${text}\x1b[22m`;
-}
+
+type Palette = ReturnType<typeof makePalette>;
 
 function pad(s: string, n: number): string {
   return s.length >= n ? s.slice(0, n) : s + " ".repeat(n - s.length);
+}
+
+const STRIPPED_GIT_ENV = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+]);
+
+function cleanGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { GIT_TERMINAL_PROMPT: "0" };
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!STRIPPED_GIT_ENV.has(k) && v !== undefined) env[k] = v;
+  }
+  return env;
 }
 
 function checkRuntime(): CheckResult {
@@ -88,6 +115,7 @@ async function checkGitRepo(repoRoot: string, signal?: AbortSignal): Promise<Che
   try {
     const git = await runProcess("git", ["rev-parse", "--show-toplevel"], {
       cwd: repoRoot,
+      env: cleanGitEnv(),
       timeoutMs: 5000,
       signal,
     });
@@ -110,16 +138,24 @@ async function checkGitRepo(repoRoot: string, signal?: AbortSignal): Promise<Che
   }
 }
 
+function hasGithubWorkflowFiles(repoRoot: string): boolean {
+  const gh = join(repoRoot, ".github", "workflows");
+  const st = lstatSync(gh, { throwIfNoEntry: false });
+  if (!st) return false;
+  try {
+    const contained = assertContainedDirectory(repoRoot, gh);
+    return readdirSync(contained).some((f) => /\.ya?ml$/i.test(f));
+  } catch {
+    return false;
+  }
+}
+
 function checkCIConfig(repoRoot: string): CheckResult {
   const found: string[] = [];
-  if (existsSync(join(repoRoot, ".gitlab-ci.yml"))) found.push("gitlab");
-  if (existsSync(join(repoRoot, "bitbucket-pipelines.yml"))) found.push("bitbucket");
-  try {
-    const gh = join(repoRoot, ".github", "workflows");
-    if (existsSync(gh) && statSync(gh).isDirectory()) found.push("github");
-  } catch {
-    // ignore
-  }
+  if (lstatSync(join(repoRoot, ".gitlab-ci.yml"), { throwIfNoEntry: false })) found.push("gitlab");
+  if (lstatSync(join(repoRoot, "bitbucket-pipelines.yml"), { throwIfNoEntry: false }))
+    found.push("bitbucket");
+  if (hasGithubWorkflowFiles(repoRoot)) found.push("github");
   if (found.length === 0) {
     return {
       name: "CI config",
@@ -139,6 +175,7 @@ function checkCIConfig(repoRoot: string): CheckResult {
 
 function inspectAgents(
   config: PulseConfig | null,
+  repoRoot: string,
   trustRepoAgents = true,
 ): {
   check: CheckResult;
@@ -148,7 +185,7 @@ function inspectAgents(
   const configured = trustRepoAgents ? listConfiguredAgents(config) : builtin;
   const available = configured.filter((name) => {
     const spec = resolveDriverSpec(name, config, undefined, { trustRepoAgents });
-    return spec ? which(spec.binary) : false;
+    return spec ? which(spec.binary, repoRoot) : false;
   });
   const check: CheckResult =
     available.length > 0
@@ -238,6 +275,7 @@ async function runChecks(
   const ci = checkCIConfig(repoRoot);
   const { check: agentCheck, inventory: agents } = inspectAgents(
     config,
+    repoRoot,
     options.trustRepoAgents ?? true,
   );
   const jobs = checkJobsParseable(repoRoot, ci.status);
@@ -248,38 +286,39 @@ async function runChecks(
   return { results, agents };
 }
 
-function statusIcon(s: CheckStatus): string {
+function statusIcon(s: CheckStatus, p: Palette): string {
   switch (s) {
     case "pass":
-      return fg(cGreen, "\u2713");
+      return p.fg(cGreen, "\u2713");
     case "fail":
-      return fg(cRed, "\u2717");
+      return p.fg(cRed, "\u2717");
     case "warn":
-      return fg(cOrange, "!");
+      return p.fg(cOrange, "!");
     case "skip":
-      return dim("\u00bb");
+      return p.dim("\u00bb");
   }
 }
 
-function statusLabel(s: CheckStatus): string {
+function statusLabel(s: CheckStatus, p: Palette): string {
   switch (s) {
     case "pass":
-      return fg(cGreen, pad("PASS", 4));
+      return p.fg(cGreen, pad("PASS", 4));
     case "fail":
-      return fg(cRed, pad("FAIL", 4));
+      return p.fg(cRed, pad("FAIL", 4));
     case "warn":
-      return fg(cOrange, pad("WARN", 4));
+      return p.fg(cOrange, pad("WARN", 4));
     case "skip":
-      return dim(pad("SKIP", 4));
+      return p.dim(pad("SKIP", 4));
   }
 }
 
 function printHuman(results: CheckResult[]): void {
-  const line = dim("\u2500".repeat(60));
-  process.stdout.write(`\n  ${fg(cCyan, bold("PULSE"))} ${dim("Doctor")}\n\n`);
+  const p = makePalette(shouldUseAnsiColor());
+  const line = p.dim("\u2500".repeat(60));
+  process.stdout.write(`\n  ${p.fg(cCyan, p.bold("PULSE"))} ${p.dim("Doctor")}\n\n`);
   process.stdout.write(`  ${line}\n`);
   for (const r of results) {
-    const row = `  ${statusIcon(r.status)} ${statusLabel(r.status)}  ${bold(pad(r.name, 22))}${dim(r.message)}\n`;
+    const row = `  ${statusIcon(r.status, p)} ${statusLabel(r.status, p)}  ${p.bold(pad(r.name, 22))}${p.dim(r.message)}\n`;
     process.stdout.write(row);
   }
   process.stdout.write(`  ${line}\n`);
@@ -290,11 +329,11 @@ function printHuman(results: CheckResult[]): void {
 
   let summary: string;
   if (failed === 0) {
-    summary = fg(cGreen, bold(`PULSE - All ${passed} checks passed`));
+    summary = p.fg(cGreen, p.bold(`PULSE - All ${passed} checks passed`));
   } else {
-    summary = fg(cRed, bold(`PULSE - ${failed} failed, ${passed} passed`));
+    summary = p.fg(cRed, p.bold(`PULSE - ${failed} failed, ${passed} passed`));
   }
-  const skipStr = skipped > 0 ? dim(`, ${skipped} skipped`) : "";
+  const skipStr = skipped > 0 ? p.dim(`, ${skipped} skipped`) : "";
   process.stdout.write(`  ${summary}${skipStr}\n\n`);
 }
 

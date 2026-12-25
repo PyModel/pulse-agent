@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12"
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install workspace dependencies
+        timeout-minutes: 5
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Set up PR engine
+        timeout-minutes: 5
+        run: bun run setup:pr
+
+      - name: Lint and check file sizes
+        timeout-minutes: 3
+        run: bun run lint
+
+      - name: Typecheck
+        timeout-minutes: 3
+        run: bun run typecheck
+
+      - name: Run Pulse tests
+        timeout-minutes: 5
+        run: bun run test
+
+      - name: Run process cancellation stress test
+        timeout-minutes: 3
+        run: bun run test:stress
+
+      - name: Build Pulse bundle
+        timeout-minutes: 3
+        run: bun run build:pulse
+
+      - name: Verify packaged artifacts
+        timeout-minutes: 2
+        run: node scripts/check-package.mjs
+
+      - name: Run upstream PR engine and gate suites
+        timeout-minutes: 8
+        run: bun run test:pr

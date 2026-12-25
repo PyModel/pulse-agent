@@ -9,156 +9,50 @@ import {
   applyFilter,
   classifyWithLLM,
   loadCache,
+  previewFilter,
   requireSelection,
   saveCache,
 } from "../core/filter.js";
-import { type RunSnapshot, commit, currentBranch, push, snapshot } from "../core/git.js";
-import { type VerifiedFiles, captureFiles, pulseStateIgnored } from "../core/git.js";
+import { currentBranch, pulseStateIgnored, snapshot } from "../core/git.js";
 import { recordRun } from "../core/history.js";
-import type { CIJob, CommitPushReason } from "../core/models.js";
-import { type RunReport, isCommittable } from "../core/models.js";
+import type { CIJob } from "../core/models.js";
 import {
   PROTOCOL_SCHEMA_VERSION,
-  RunDryRunOutputSchema,
-  type RunEvent,
-  RunEventSchema,
   RunNoJobsOutputSchema,
   RunOutputSchema,
   emitCommandError,
   formatValidatedJson,
 } from "../core/protocol.js";
-import { Runner, type RunnerCallback, type RunnerConfig } from "../core/runner.js";
+import { Runner, type RunnerConfig } from "../core/runner.js";
 import { createPlainRunner, runPlainTextLoop } from "../core/ui/plain-runner.js";
 import {
   AbortedError,
   LockAcquireError,
   PulseLock,
-  fileSnapshot,
+  type fileSnapshot,
+  fileSnapshotAsync,
   waitForChangeThenIdle,
 } from "../core/watcher.js";
 import { createDriver, listConfiguredAgents, resolveDriverSpec } from "../drivers/registry.js";
 import type { AgentDriver } from "../drivers/types.js";
 import { redact } from "../util.js";
+import {
+  type ResolvedOptions,
+  type RunOptions,
+  autoCommitPush,
+  buildReportPayload,
+  createNdjsonCallback,
+  deliveryCode,
+  emitNdjsonEvent,
+  printDryRun,
+  printUncommittedNotice,
+  resolveOptions,
+  validOptions,
+  verifiedCommitSha,
+  verifyFixes,
+} from "./run-helpers.js";
 
-export interface RunOptions {
-  agent: string;
-  agentCmd?: string;
-  repo: string;
-  maxAttempts?: number;
-  output: string;
-  dryRun: boolean;
-  failFast: boolean;
-  jobs?: string;
-  push?: boolean;
-  commit?: boolean;
-  fixPaths?: string[];
-  watch: boolean;
-  watchFix?: boolean;
-  debounce: number;
-}
-
-interface ResolvedOptions {
-  agent: string;
-  agentCmd?: string;
-  repo: string;
-  maxAttempts: number;
-  output: string;
-  dryRun: boolean;
-  failFast: boolean;
-  jobs?: string;
-  push: boolean;
-  commit: boolean;
-  fixPaths: string[];
-  watch: boolean;
-  debounce: number;
-  excludeJobs: string[] | null;
-  classification: "llm" | "none";
-  config: PulseConfig | null;
-}
-
-function resolveOptions(opts: RunOptions, cfg: PulseConfig | null): ResolvedOptions {
-  const include = opts.jobs ?? cfg?.jobs?.include?.join(",");
-  return {
-    agent: opts.agent,
-    agentCmd: opts.agentCmd,
-    repo: opts.repo,
-    maxAttempts: opts.watch && !opts.watchFix ? 1 : (opts.maxAttempts ?? cfg?.max_attempts ?? 3),
-    output: opts.output,
-    dryRun: opts.dryRun,
-    failFast: opts.failFast,
-    jobs: include,
-    push: opts.push === true,
-    commit: opts.commit === true || opts.push === true,
-    fixPaths: opts.fixPaths ?? [],
-    watch: opts.watch,
-    debounce: opts.debounce,
-    excludeJobs: cfg?.jobs?.exclude ?? null,
-    classification: cfg?.classification ?? "llm",
-    config: cfg,
-  };
-}
-
-interface CommitPushResult {
-  sha: string | null;
-  pushed: boolean;
-  reason: CommitPushReason;
-}
-
-function verifyFixes(repoRoot: string, opts: ResolvedOptions, driver: AgentDriver) {
-  let verified: VerifiedFiles | undefined;
-  const wrapped: AgentDriver = {
-    name: driver.name,
-    get onOutput() {
-      return driver.onOutput;
-    },
-    set onOutput(callback) {
-      driver.onOutput = callback;
-    },
-    async fix(context, signal) {
-      const outcome = await driver.fix(context, signal);
-      if (opts.commit && outcome.applied && !signal?.aborted)
-        verified = captureFiles(repoRoot, opts.fixPaths);
-      return outcome;
-    },
-  };
-  return {
-    driver: wrapped,
-    get verified() {
-      return verified;
-    },
-  };
-}
-
-function autoCommitPush(
-  repoRoot: string,
-  snap: RunSnapshot | null,
-  report: RunReport,
-  opts: ResolvedOptions,
-  verified: VerifiedFiles | undefined,
-): CommitPushResult {
-  if (report.overallStatus !== "passed") return { sha: null, pushed: false, reason: "run_failed" };
-  if (!opts.commit || opts.maxAttempts === 1) return { sha: null, pushed: false, reason: "ok" };
-  if (report.fixedJobs.length === 0) return { sha: null, pushed: false, reason: "no_fixed_jobs" };
-
-  if (!snap || !isCommittable(snap)) return { sha: null, pushed: false, reason: "dirty_pre_run" };
-  if (!verified) throw new Error("Missing pre-verification file evidence");
-  const cr = commit(repoRoot, report.fixedJobs, opts.fixPaths, snap, verified);
-  if (!cr.ok) {
-    console.error(cr.message);
-    return { sha: cr.sha || null, pushed: false, reason: cr.reason };
-  }
-
-  if (!opts.push) {
-    return { sha: cr.sha, pushed: false, reason: "ok" };
-  }
-
-  const pr = push(repoRoot, { before: snap, sha: cr.sha });
-  if (!pr.ok) {
-    console.error(pr.error);
-    return { sha: cr.sha, pushed: false, reason: "push_failed" };
-  }
-  return { sha: cr.sha, pushed: true, reason: "ok" };
-}
+export type { RunOptions };
 
 async function parseJobs(repoRoot: string, output: string): Promise<CIJob[] | 2> {
   const platform = detectPlatform(repoRoot);
@@ -179,45 +73,29 @@ async function classifyJobs(
   repoRoot: string,
   signal: AbortSignal,
 ): Promise<Record<string, string> | null> {
-  const jobNames = allJobs.map((j) => j.name);
-  let classifications = loadCache(repoRoot, jobNames);
+  // EN2: Pass full CIJob[] so cache keys hash (name, stage, script) and prompts include redacted previews.
+  let classifications = loadCache(repoRoot, allJobs);
   if (!classifications) {
-    console.error(`PULSE: classifying jobs with ${opts.agent}...`);
+    // R16: Never leak plain-text progress to stderr in json/ndjson mode.
+    if (opts.output === "text") {
+      console.error(`PULSE: classifying jobs with ${opts.agent}...`);
+    }
+    // R77 [Option A]: Verify-only runs (maxAttempts === 1) and dry-run never execute untrusted repo agents.
+    const trustRepoAgents = !opts.dryRun && opts.maxAttempts > 1;
     classifications = await classifyWithLLM(
-      jobNames,
+      allJobs,
       opts.agent,
       repoRoot,
       signal,
       opts.config,
       opts.agentCmd,
-      { trustRepoAgents: !opts.dryRun },
+      { trustRepoAgents, model: opts.model },
     );
     if (!classifications)
       throw new Error("Job classification unavailable. Specify trusted local jobs with --jobs.");
-    saveCache(repoRoot, jobNames, classifications);
+    saveCache(repoRoot, allJobs, classifications);
   }
   return classifications;
-}
-
-function deliveryCode(report: RunReport, result: CommitPushResult): number {
-  if (["dirty_pre_run", "nothing_staged", "commit_failed", "push_failed"].includes(result.reason)) {
-    console.error("Pulse delivery failed:", result.reason);
-    return 1;
-  }
-  return report.exitCode();
-}
-
-function filterConfig(opts: ResolvedOptions) {
-  return {
-    only:
-      opts.jobs !== undefined
-        ? opts.jobs
-            .split(",")
-            .map((job) => job.trim())
-            .filter(Boolean)
-        : null,
-    exclude: opts.excludeJobs,
-  };
 }
 
 async function selectJobs(
@@ -225,87 +103,61 @@ async function selectJobs(
   opts: ResolvedOptions,
   repoRoot: string,
   signal: AbortSignal,
-) {
-  const filterCfg = filterConfig(opts);
+): Promise<CIJob[]> {
+  const filterCfg = {
+    only: opts.jobs,
+    exclude: opts.excludeJobs,
+  };
+  // R16: --dry-run is strictly side-effect-free: read existing cache read-only, never invoke
+  // an LLM CLI or write .pulse/jobs.json, and use previewFilter so unsupported jobs list as skipped.
+  if (opts.dryRun) {
+    const cached =
+      !filterCfg.only && opts.classification === "llm" ? loadCache(repoRoot, allJobs) : null;
+    return previewFilter(allJobs, filterCfg, cached);
+  }
   const classifications =
     !filterCfg.only && opts.classification === "llm"
       ? await classifyJobs(allJobs, opts, repoRoot, signal)
       : null;
   const jobs = applyFilter(allJobs, filterCfg, classifications);
-  if (!opts.dryRun) requireSelection(jobs, filterCfg.only);
+  requireSelection(jobs, filterCfg.only);
   return jobs;
 }
 
-function buildReportPayload(report: RunReport, result: CommitPushResult) {
-  return {
-    schema_version: PROTOCOL_SCHEMA_VERSION,
-    agent: report.agent,
-    overall_status: report.overallStatus,
-    jobs: report.jobs.map((j) => ({
-      name: j.name,
-      status: j.status,
-      attempts: j.attempts,
-      driver: j.driver,
-      skip_reason: j.skipReason,
-      error_log: j.errorLog,
-      files_modified: j.filesModified,
-    })),
-    delivery: result,
-  };
+function handleHeadlessAbort(
+  signal: AbortSignal,
+  driverName: string,
+  startedStream: boolean,
+  getSignalCode: () => number,
+  isSignalInterrupted: () => boolean,
+): number {
+  if (!isSignalInterrupted()) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Run aborted internally");
+  }
+  const exitCode = getSignalCode();
+  if (startedStream) {
+    emitNdjsonEvent({
+      schema_version: PROTOCOL_SCHEMA_VERSION,
+      type: "run_aborted",
+      timestamp: new Date().toISOString(),
+      agent: driverName,
+      exit_code: exitCode,
+    });
+  }
+  return exitCode;
 }
 
-function emitNdjsonEvent(event: RunEvent) {
-  console.log(formatValidatedJson(RunEventSchema, event));
-}
-
-function createNdjsonCallback(): RunnerCallback {
-  return {
-    jobStarted(jobName, attempt, maxAttempts) {
-      emitNdjsonEvent({
-        schema_version: PROTOCOL_SCHEMA_VERSION,
-        type: "job_start",
-        timestamp: new Date().toISOString(),
-        job: jobName,
-        attempt,
-        max_attempts: maxAttempts,
-      });
-    },
-    jobLogUpdate() {},
-    jobFinished(_jobName, result) {
-      emitNdjsonEvent({
-        schema_version: PROTOCOL_SCHEMA_VERSION,
-        type: "job_finish",
-        timestamp: new Date().toISOString(),
-        job: {
-          name: result.name,
-          status: result.status,
-          attempts: result.attempts,
-          driver: result.driver,
-          skip_reason: result.skipReason,
-          error_log: result.errorLog,
-          files_modified: result.filesModified,
-        },
-      });
-    },
-    driverStarted(jobName, driverName) {
-      emitNdjsonEvent({
-        schema_version: PROTOCOL_SCHEMA_VERSION,
-        type: "driver_start",
-        timestamp: new Date().toISOString(),
-        job: jobName,
-        driver: driverName,
-      });
-    },
-    driverLogUpdate(jobName, log) {
-      emitNdjsonEvent({
-        schema_version: PROTOCOL_SCHEMA_VERSION,
-        type: "driver_output",
-        timestamp: new Date().toISOString(),
-        job: jobName,
-        log,
-      });
-    },
-  };
+function emitHeadlessResult(payload: ReturnType<typeof buildReportPayload>, ndjson: boolean): void {
+  if (ndjson) {
+    emitNdjsonEvent({
+      schema_version: PROTOCOL_SCHEMA_VERSION,
+      type: "run_finish",
+      timestamp: new Date().toISOString(),
+      report: payload,
+    });
+    return;
+  }
+  console.log(formatValidatedJson(RunOutputSchema, payload, true));
 }
 
 async function runHeadless(
@@ -316,9 +168,12 @@ async function runHeadless(
   signal: AbortSignal,
   lock: PulseLock | null,
   getSignalCode: () => number,
+  isSignalInterrupted: () => boolean,
 ): Promise<number> {
   const jobs = await selectJobs(allJobs, opts, repoRoot, signal);
-  if (signal.aborted) return getSignalCode();
+  if (signal.aborted) {
+    return handleHeadlessAbort(signal, driver.name, false, getSignalCode, isSignalInterrupted);
+  }
   if (opts.dryRun) {
     printDryRun(jobs, opts);
     return 0;
@@ -327,7 +182,6 @@ async function runHeadless(
   const historySnap = snap ?? { branch: currentBranch(repoRoot) };
   const evidence = verifyFixes(repoRoot, opts, driver);
   const ndjson = opts.output === "ndjson";
-  let startedStream = false;
   if (ndjson) {
     emitNdjsonEvent({
       schema_version: PROTOCOL_SCHEMA_VERSION,
@@ -336,50 +190,31 @@ async function runHeadless(
       agent: driver.name,
       jobs: jobs.map((j) => j.name),
     });
-    startedStream = true;
   }
   try {
     const runner = new Runner(
       repoRoot,
       evidence.driver,
-      {
-        maxAttempts: opts.maxAttempts,
-        failFast: opts.failFast,
-      },
+      { maxAttempts: opts.maxAttempts, failFast: opts.failFast },
       undefined,
       ndjson ? createNdjsonCallback() : undefined,
     );
     const report = await runner.run(jobs, false, signal);
     if (signal.aborted) {
-      const exitCode = getSignalCode();
-      if (startedStream) {
-        emitNdjsonEvent({
-          schema_version: PROTOCOL_SCHEMA_VERSION,
-          type: "run_aborted",
-          timestamp: new Date().toISOString(),
-          agent: driver.name,
-          exit_code: exitCode,
-        });
-      }
-      return exitCode;
+      return handleHeadlessAbort(signal, driver.name, ndjson, getSignalCode, isSignalInterrupted);
     }
     lock?.assertHeld();
     const result = autoCommitPush(repoRoot, snap, report, opts, evidence.verified);
-    recordRun(report, { repoRoot, agent: driver.name, snap: historySnap, commitSha: result.sha });
-    const payload = buildReportPayload(report, result);
-    if (ndjson) {
-      emitNdjsonEvent({
-        schema_version: PROTOCOL_SCHEMA_VERSION,
-        type: "run_finish",
-        timestamp: new Date().toISOString(),
-        report: payload,
-      });
-    } else {
-      console.log(formatValidatedJson(RunOutputSchema, payload, true));
-    }
-    return deliveryCode(report, result);
+    recordRun(report, {
+      repoRoot,
+      agent: driver.name,
+      snap: historySnap,
+      commitSha: verifiedCommitSha(result),
+    });
+    emitHeadlessResult(buildReportPayload(report, result), ndjson);
+    return deliveryCode(report, result, opts.output);
   } catch (err) {
-    if (startedStream) {
+    if (ndjson) {
       emitNdjsonEvent({
         schema_version: PROTOCOL_SCHEMA_VERSION,
         type: "run_error",
@@ -388,64 +223,6 @@ async function runHeadless(
       });
     }
     throw err;
-  }
-}
-
-function printUncommittedNotice(): void {
-  console.error(
-    "pulse: uncommitted changes present in working tree; auto-commit will be skipped for this run",
-  );
-}
-
-function serializeDryRunJobs(jobs: CIJob[]) {
-  return jobs.map((j) => ({
-    name: j.name,
-    stage: j.stage,
-    script: j.script,
-    source_file: j.sourceFile,
-    skip_reason: j.skipReason,
-  }));
-}
-
-function printDryRun(jobs: CIJob[], opts: ResolvedOptions): void {
-  const runnable = jobs.filter((j) => !j.skipReason);
-  const skipped = jobs.filter((j) => j.skipReason);
-  if (opts.output === "ndjson") {
-    emitNdjsonEvent({
-      schema_version: PROTOCOL_SCHEMA_VERSION,
-      type: "dry_run",
-      timestamp: new Date().toISOString(),
-      agent: opts.agent,
-      runnable_count: runnable.length,
-      skipped_count: skipped.length,
-      jobs: serializeDryRunJobs(jobs),
-    });
-    return;
-  }
-  if (opts.output === "json") {
-    console.log(
-      formatValidatedJson(
-        RunDryRunOutputSchema,
-        {
-          schema_version: PROTOCOL_SCHEMA_VERSION,
-          mode: "dry_run",
-          agent: opts.agent,
-          runnable_count: runnable.length,
-          skipped_count: skipped.length,
-          jobs: serializeDryRunJobs(jobs),
-        },
-        true,
-      ),
-    );
-    return;
-  }
-  console.log(`pulse run: dry-run ${runnable.length} runnable, ${skipped.length} skipped`);
-  for (const j of runnable) {
-    const cmd = j.script.join(" && ").slice(0, 80);
-    console.log(`  \u25b6 [${j.stage}] ${j.name}: ${cmd}`);
-  }
-  for (const j of skipped) {
-    console.log(`  \u23ed [${j.stage}] ${j.name} -- ${j.skipReason}`);
   }
 }
 
@@ -525,24 +302,27 @@ async function runUiJobs(
       ? { sha: null, pushed: false, reason: "run_failed" as const }
       : autoCommitPush(repoRoot, snap, report, opts, evidence.verified);
     if (!runController.signal.aborted) {
-      recordRun(report, { repoRoot, agent: driver.name, snap: historySnap, commitSha: result.sha });
+      recordRun(report, {
+        repoRoot,
+        agent: driver.name,
+        snap: historySnap,
+        commitSha: verifiedCommitSha(result),
+      });
     }
     ui.markDone(report, result.sha, result.pushed, result.reason);
-    return runController.signal.aborted ? 130 : deliveryCode(report, result);
+    return runController.signal.aborted ? 130 : deliveryCode(report, result, opts.output);
   } finally {
     signal.removeEventListener("abort", abort);
     ui.setOnAbort(null);
   }
 }
 
-async function loadInteractiveUi(): Promise<typeof import("../core/ui/run-ui.js") | null> {
-  // OpenTUI relies on Bun's native FFI (`bun:ffi`). Under Node.js in production
-  // (or non-TTY Bun pipes), use the pure-Node plain-text runner. Under Vitest,
-  // attempt the dynamic import so mocked `PulseUI` suites run normally while
-  // unmocked Node runs fall back cleanly.
+export async function loadInteractiveUi(): Promise<typeof import("../core/ui/run-ui.js") | null> {
+  // OpenTUI relies on Bun's native FFI (`bun:ffi`) and TTY stdin/stdout for raw mode.
+  // R18: Require both stdout and stdin to be TTYs under Bun so piped stdin falls back cleanly.
   if (!process.versions.bun) {
     if (!process.env.VITEST) return null;
-  } else if (!process.stdout.isTTY) {
+  } else if (!process.stdout.isTTY || !process.stdin.isTTY) {
     return null;
   }
   try {
@@ -592,9 +372,9 @@ async function runTuiMode(
           repoRoot,
           agent: drv.name,
           snap: historySnap,
-          commitSha: result.sha,
+          commitSha: verifiedCommitSha(result),
         });
-        return { report, ...result, exitCode: deliveryCode(report, result) };
+        return { report, ...result, exitCode: deliveryCode(report, result, opts.output) };
       },
     });
   }
@@ -632,6 +412,7 @@ function resolveRunDriver(
     trustRepoAgents: true,
   });
 }
+
 export async function runRunCommand(rawOpts: RunOptions): Promise<number> {
   if (!["text", "json", "ndjson"].includes(rawOpts.output)) {
     emitCommandError("text", "Invalid maximum attempts, debounce interval or output format");
@@ -671,9 +452,8 @@ export async function runRunCommand(rawOpts: RunOptions): Promise<number> {
     );
     return 2;
   }
-  // Keep opts.agent aligned with the resolved driver name across dry-run, NDJSON, UI, and history.
   opts.agent = driver.name;
-  if (!validOptions(opts)) return 2;
+  if (!validOptions(opts, repoRoot)) return 2;
   return runParsedJobs(opts, repoRoot, driver, uncommitted);
 }
 
@@ -742,9 +522,14 @@ async function runWithSignals(
     SIGTERM: () => interrupt(143),
     SIGHUP: () => interrupt(129),
   };
+  // R39: Store run lock and its temp/reclaim siblings inside .pulse/ so repoRoot stays git-clean.
   const lock = opts.dryRun
     ? null
-    : new PulseLock(repoRoot, { registerSignals: false, onError: (err) => controller.abort(err) });
+    : new PulseLock(repoRoot, {
+        inStateDir: true,
+        registerSignals: false,
+        onError: (err) => controller.abort(err),
+      });
   if (!acquireWatchLock(lock, opts.output)) return 2;
   const release = () => lock?.release();
   process.on("exit", release);
@@ -752,8 +537,18 @@ async function runWithSignals(
   try {
     const headless = opts.dryRun || opts.output === "json" || opts.output === "ndjson";
     const getSignalCode = () => signalCode ?? 130;
+    const isSignalInterrupted = () => signalCode !== undefined;
     const code = headless
-      ? await runHeadless(opts, repoRoot, driver, allJobs, controller.signal, lock, getSignalCode)
+      ? await runHeadless(
+          opts,
+          repoRoot,
+          driver,
+          allJobs,
+          controller.signal,
+          lock,
+          getSignalCode,
+          isSignalInterrupted,
+        )
       : await runTuiMode(opts, repoRoot, driver, allJobs, uncommitted, controller, lock);
     const reason = controller.signal.reason;
     if (reason instanceof Error && reason.name !== "AbortError") throw reason;
@@ -767,32 +562,6 @@ async function runWithSignals(
     process.off("exit", release);
     release();
   }
-}
-
-function validOptions(opts: ResolvedOptions): boolean {
-  if (
-    !Number.isSafeInteger(opts.maxAttempts) ||
-    opts.maxAttempts <= 0 ||
-    !Number.isFinite(opts.debounce) ||
-    opts.debounce < 0 ||
-    !["text", "json", "ndjson"].includes(opts.output)
-  ) {
-    emitCommandError(opts.output, "Invalid maximum attempts, debounce interval or output format");
-    return false;
-  }
-  if (!opts.dryRun && opts.commit && opts.maxAttempts > 1 && !opts.fixPaths.length) {
-    emitCommandError(
-      opts.output,
-      "Automatic commit and push require --fix-path with exact authorized paths",
-    );
-    return false;
-  }
-  if (opts.watch && !opts.dryRun && opts.output !== "text") {
-    emitCommandError(opts.output, "Interactive watch requires text output");
-    return false;
-  }
-
-  return true;
 }
 
 function acquireWatchLock(lock: PulseLock | null, output: string): boolean {
@@ -818,13 +587,15 @@ async function runInteractiveLoop(
   let currentJobs = allJobs;
   let lastExitCode = 130;
   while (!signal.aborted) {
-    const baseline = opts.watch ? fileSnapshot(repoRoot) : undefined;
     ui.setLoading("Selecting jobs...", 2);
     const jobs = await selectJobs(currentJobs, opts, repoRoot, signal);
     if (signal.aborted) break;
     lock?.assertHeld();
     ui.setLoading("Ready.", 3);
     lastExitCode = await runUiJobs(ui, opts, repoRoot, driver, jobs, signal, lock);
+    if (signal.aborted) break;
+    // R64: Capture watch baseline AFTER the run completes so fixer edits / CI artifacts do not self-trigger.
+    const baseline = opts.watch ? await fileSnapshotAsync(repoRoot, signal) : undefined;
     if (signal.aborted) break;
     if ((await waitForRerun(ui, opts, repoRoot, signal, baseline)) !== "rerun") break;
     const freshJobs = await parseJobs(repoRoot, opts.output);
