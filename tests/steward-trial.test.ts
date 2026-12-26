@@ -7,3 +7,7 @@ const message: string = "hello";
 it("greets", () => {
   expect(message).toBe("hello");
 });
+
+it("counts", () => {
+  expect(message.lenght).toBe(5);
+});
