@@ -1,24 +1,24 @@
-# Operating the consolidated agent
+# Pulse Agent operations
 
-Use the [Pulse skill](../skills/pulse/SKILL.md) as the entry point. Its instructions cover investigation, review, authorized delivery and follow-up. The [CLI](../README.md) runs the repeatable checks. Keep the package together so the CLI can locate both engines.
+Use the [Pulse Agent skill](../skills/pulse/SKILL.md) for the full workflow. Install and build once at the [repository root](../README.md#get-started). Keep the installed package together.
 
-## What moved
+## Choose a command
 
-| Source and capability | Current route | Evidence and boundary |
+| Task | Command | Behavior |
 | --- | --- | --- |
-| Pulse 0.1.0 local CI, filtering, universal CLI agent drivers, MCP server | `pulse run`, `doctor`, `generate`, `history`, `integrate`, `mcp`, `run --watch` | Built-in presets (`claude`, `codex`, `pi`, `opencode`, `omp`, `gemini`) and custom CLI drivers via `.pulse.yml` or `--agent-cmd`. Source tests cover parsing, classification, job execution, edits, history, locks, MCP containment and local Git. Local results apply only to the selected commands. |
-| PR Shepherd 3.4.1 checks and reviews | `pulse pr OWNER/REPO NUMBER` calls the read-only status API | The embedded engine handles GitHub pagination and classification. Pulse validates identity, checks, review blockers and merge requirements. |
-| Shepherd waiting, queue, stacks and transports | Use `--wait SECONDS` for a single PR. Supply an existing subscription with `--subscription ID`. | The underlying CLI, plugins and MCP implementation remain in the source tree. Pulse does not submit queue entries, modify stacks or post replies. |
-| Autonomous PR 1.0.0 coordination, independent review, failure rules and policy | Follow the skill and [reference procedures](../vendor/autonomous-pr/references/). Use `pulse gate FILE` offline or `pulse pr OWNER/REPO NUMBER --gate FILE` for the live gate. | Native TypeScript gate engine (`src/pr/gate-engine.ts`, `src/pr/gate-repo.ts`) with full parity against the upstream Python reference (`vendor/autonomous-pr/scripts/gate.py`) and zero runtime Python dependency. Live mode additionally requires matching repository, PR, SHA and verified GitHub approvals. The operator supplies trustworthy policy and signal data. |
-| Repairs and issue resolution | Use the exact check, workflow job and source paths with `pulse pr ... --fix`. Investigate unmatched checks and review-only defects through the skill. | Inspect the failure and diff. Reproduce and verify the cause. A successful edit still requires full checks and new remote evidence. Reply or resolve only with permission. |
+| Local CI and repair | `pulse run` | Select local jobs, reproduce failures and rerun the same checks after each repair. |
+| PR readiness | `pulse pr OWNER/REPO NUMBER` | Read checks, reviews and merge rules in an isolated process. Optional repair stays in your checkout. |
+| Approval evidence | `pulse gate FILE` | Evaluate a [policy](policy/README.md) offline. Add `--gate FILE` to `pulse pr` to check current GitHub evidence. |
+| Advanced operations | `pulse engine --help` | Inspect [commands](../packages/pr-engine/docs/cli-usage.md) for stacks, reviews, queues and journals. |
+| MCP | `pulse mcp` | Expose the Pulse tools with explicit filesystem roots and access controls. |
 
-The [Shepherd case catalog](../vendor/pr-shepherd/docs/handled-cases.md) contains 82 rows across reviews, CI, merge and queue, stacks, and transport. Keep its upstream fixtures and test suite with the engine. The catalog includes actions outside the Pulse CLI. Its presence alone cannot establish live parity.
+The [advanced engine](../packages/pr-engine/docs/README.md) can execute local classification rules and change GitHub state. `pulse engine mcp` exposes those operations separately. Use only a trusted checkout with explicit authority. A successful readiness check grants no write permissions. Keep one active loop per PR.
 
-For advanced operations inspect `node vendor/pr-shepherd/bin/index.mjs --help` and `python3 vendor/autonomous-pr/scripts/gate.py --help` from the package root. Direct engine commands have their own behavior and can bypass Pulse checks. Check authority before any mutation. Do not run a second autonomous loop on the same PR.
+Application code can import `pulse-agent/engine`, `pulse-agent/engine/mcp`, `pulse-agent/engine/journal` and `pulse-agent/engine/classify`. See the [API reference](../packages/pr-engine/docs/api.md). Existing configuration, protocol identifiers, comment markers and watch state remain compatible. Remove any old launcher override to use `pulse engine` by default.
 
-## Migration
+## Prepare a checkout
 
-1. Build and verify using [the development instructions](../CONTRIBUTING.md). Use a separate checkout for each active repair. Keep prior tools and records intact.
+1. Build and verify using [the development instructions](../CONTRIBUTING.md). Use a separate checkout for each active repair.
 2. Review `.pulse.yml`. The default local run allows three runs per job. Pass `--max-attempts 1` for verification alone. Watch mode uses verification only unless you add `--watch-fix`. The default idle window is 30 seconds.
 3. Replace any reliance on automatic Git writes. The config key `push` no longer grants authority. Local `pulse run` needs explicit `--commit` or `--push` and `--fix-path` with exact paths for delivery. Ignore `.pulse/` and `.pulse.lock` in the target repository before using delivery. Use a clean branch and check its upstream and push destination. Never retry a disputed write without first reading the remote state.
 4. Use explicit trusted job selectors for predictable local coverage. Prefixes match segments separated by `:`, `-` or `_`. Every requested selector needs a runnable match. Protected job names remain excluded. An empty run, failed classifier or unsupported selected command cannot pass.
@@ -55,8 +55,6 @@ See GitHub's [required status check rules](https://docs.github.com/en/pull-reque
 - After a crash, inspect Git status, the recorded head and local state before a fresh run. No cleanup guarantee covers a hard kill, power loss or processes that leave the owned group. Watch snapshots use filesystem metadata. Log redaction is best effort. Keep sensitive data out of workflow commands, agent inputs and output.
 - A ready result describes the observed instant. Recheck the exact head, outstanding feedback, required checks and authorization immediately before any separate landing action.
 
-## Reproduction and rollback
+## Verification
 
-Run `bun run verify` from a prepared source checkout. The suite includes 10,000 deterministic two-observation scenarios, cancellation of 1,000 real process trees, and a temporary Git checkout with a simulated provider and editor. It also builds the package, checks its file list and runs both upstream suites. These tests cannot certify an actual repository, model output or live permissions.
-
-To roll back, stop the active watch and preserve any uncommitted work. Build the original Pulse snapshot at `60ee2a114eb67db686fd95406220b5d71cc60409` in a separate checkout. Point the caller to that build and the original tool directories. Review the older Git defaults before running it. No schema migration or remote reversal is required to switch the local CLI. Inspect any prior external writes separately.
+Run `bun run verify` from a prepared source checkout. The suite includes deterministic two-observation scenarios, cancellation of 1,000 real process trees and temporary Git checkouts with simulated provider and editor responses. It checks package contents, CLI dispatch, PR scenarios and the native TypeScript gate against the Python reference. The reference runs only in tests. Live credentials and write permissions require separate verification.

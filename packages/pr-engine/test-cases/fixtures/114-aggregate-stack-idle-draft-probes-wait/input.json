@@ -1,0 +1,80 @@
+{
+  "description": "A clean upper draft stays held while a lower draft is still waiting on CI. The selector continues to wait only for the pending lower layer.",
+  "mode": "aggregate",
+  "args": [
+    "stack",
+    "owner/repo#44",
+    "--no-auto-mark-ready",
+    "--debounce",
+    "0s",
+    "--timeout",
+    "1s",
+    "--interval",
+    "2s"
+  ],
+  "expectedReason": "timeout",
+  "expectedExitCode": 10,
+  "expectedNextAction": "wait",
+  "aggregateSummary": {
+    "selection": {
+      "kind": "stack",
+      "anchor": 442,
+      "stackNumber": 44,
+      "stackSize": 2
+    },
+    "prs": [
+      {
+        "pr": 441,
+        "repo": "owner/repo",
+        "title": "Draft with pending CI",
+        "url": "https://github.com/owner/repo/pull/441",
+        "action": "wait",
+        "reasons": [
+          "pending-or-unknown"
+        ],
+        "state": "OPEN",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "UNSTABLE",
+        "headRefName": "draft-pending",
+        "headRefOid": "4411111111111111111111111111111111111111",
+        "baseRefName": "main",
+        "isDraft": true,
+        "stack": {
+          "number": 44,
+          "size": 2,
+          "position": 1,
+          "baseRefName": "main"
+        },
+        "owned": true, "pollCommand": "pulse engine https://github.com/owner/repo/pull/441 --timeout 1s --debounce 0s --no-auto-mark-ready",
+        "pollProbe": true,
+        "checks": {
+          "inProgress": 1
+        }
+      },
+      {
+        "pr": 442,
+        "repo": "owner/repo",
+        "title": "Upper draft",
+        "url": "https://github.com/owner/repo/pull/442",
+        "action": "cancel",
+        "reasons": [
+          "draft-auto-mark-ready-disabled"
+        ],
+        "state": "OPEN",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "headRefName": "draft-upper",
+        "headRefOid": "4421111111111111111111111111111111111111",
+        "baseRefName": "draft-pending",
+        "isDraft": true,
+        "stack": {
+          "number": 44,
+          "size": 2,
+          "position": 2,
+          "baseRefName": "main"
+        },
+        "owned": true
+      }
+    ]
+  }
+}

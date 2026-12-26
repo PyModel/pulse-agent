@@ -5,9 +5,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 
 const cli = resolve("src/cli.ts");
-const example = JSON.parse(
-  readFileSync("vendor/autonomous-pr/assets/gate-input.example.json", "utf8"),
-);
+const example = JSON.parse(readFileSync("examples/gate-input.example.json", "utf8"));
 let cwd: string;
 let head: string;
 const file = (name: string) => join(cwd, name);

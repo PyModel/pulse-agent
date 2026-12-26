@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MIT
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { DEFAULT_MAX_TEXT_BYTES } from "../../src/core/fs-guard.js";
 import { GateVerdictOutputSchema, PROTOCOL_SCHEMA_VERSION } from "../../src/core/protocol.js";
 import { InputError, decide, validate } from "../../src/pr/gate-engine.js";
 import { checkGate, evaluateOfflineGate } from "../../src/pr/gate.js";
 
 const HEAD = "1".repeat(40);
 const OLD = "2".repeat(40);
-const EXAMPLE = JSON.parse(
-  readFileSync("vendor/autonomous-pr/assets/gate-input.example.json", "utf8"),
-);
+const EXAMPLE = JSON.parse(readFileSync("examples/gate-input.example.json", "utf8"));
 
 function makeEvidence(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   const base = structuredClone(EXAMPLE) as Record<string, unknown>;
@@ -24,6 +24,72 @@ function makeEvidence(overrides: Record<string, unknown> = {}): Record<string, u
   }
   return { ...base, ...overrides };
 }
+
+describe("pulse gate policy-chain path streams", () => {
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "pulse-policy-"));
+    mkdirSync(join(root, "src"));
+    writeFileSync(join(root, "POLICY.md"), "# Root\n");
+    writeFileSync(join(root, "src/POLICY.md"), "# Source\n");
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  function run(input: string | Buffer, ...args: string[]) {
+    const result = spawnSync(
+      "bun",
+      ["src/cli.ts", "gate", "policy-chain", "--root", root, ...args],
+      {
+        input,
+        encoding: "utf8",
+        timeout: 4000,
+      },
+    );
+    if (result.error) throw result.error;
+    return result;
+  }
+
+  it("reads newline-delimited paths and preserves every nonempty NUL-delimited path", () => {
+    const lines = run("src/a.ts\r\n\nnotes.txt\n");
+    expect(lines.status, lines.stderr).toBe(0);
+    expect(JSON.parse(lines.stdout).paths).toEqual({
+      "src/a.ts": ["src/POLICY.md", "POLICY.md"],
+      "notes.txt": ["POLICY.md"],
+    });
+    const names = run("src/café x\nname.ts\0 -name \0", "-z");
+    expect(names.status, names.stderr).toBe(0);
+    expect(JSON.parse(names.stdout).paths).toEqual({
+      "src/café x\nname.ts": ["src/POLICY.md", "POLICY.md"],
+      " -name ": ["POLICY.md"],
+    });
+  });
+
+  it.each([
+    ["\r\n", false, "path"],
+    ["src/ok\0../outside\0", true, "outside"],
+    ['"quoted"\n', false, "quoted by git"],
+    ["src/ok\0other\0", false, "-z"],
+  ] as const)("rejects invalid paths from stdin (%s)", (input, nul, message) => {
+    const result = run(input, ...(nul ? ["-z"] : []));
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe("");
+    expect(JSON.parse(result.stderr).message).toContain(message);
+  });
+
+  it("rejects invalid UTF-8 before distinct names collapse to the same decoded path", () => {
+    const result = run(Buffer.from([0x61, 0xff, 0, 0x61, 0xfe, 0]), "-z");
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe("");
+    expect(JSON.parse(result.stderr).message).toContain("UTF-8");
+  });
+
+  it("rejects oversized input before resolving any path", () => {
+    const result = run("a".repeat(DEFAULT_MAX_TEXT_BYTES + 1), "-z");
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe("");
+    expect(JSON.parse(result.stderr).message).toContain("byte limit");
+  });
+});
 
 describe("Gate engine input validation (R104)", () => {
   it.each([true, false, 1.5, "", Number.NaN, Number.POSITIVE_INFINITY, {}, []])(

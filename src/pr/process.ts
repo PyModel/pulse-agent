@@ -10,7 +10,6 @@ import { resolveGitHubHost } from "./types.js";
 const here = dirname(fileURLToPath(import.meta.url));
 const inDist = existsSync(resolve(here, "../package.json"));
 const root = resolve(here, inDist ? ".." : "../..");
-export const shepherd = resolve(root, "vendor/pr-shepherd/bin/index.mjs");
 export const shepherdWorker = inDist
   ? resolve(here, "shepherd-worker.js")
   : existsSync(resolve(here, "shepherd-worker.ts"))

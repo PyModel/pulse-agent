@@ -1,0 +1,35 @@
+{
+  "name": "pr-shepherd",
+  "description": "Optional Pulse Agent adapter for pull requests, review feedback, CI and merge queues. Requires the pulse CLI.",
+  "version": "3.4.1",
+  "author": {
+    "name": "PyModel LLC"
+  },
+  "homepage": "https://github.com/PyModel/pulse-agent",
+  "repository": "https://github.com/PyModel/pulse-agent",
+  "license": "MIT",
+  "keywords": ["github", "pull-request", "ci", "code-review", "automation"],
+  "skills": "./plugins/pr-shepherd/skills/",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Monitor",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/plugins/pr-shepherd/hooks/poll-guard.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "userConfig": {
+    "poll_guard": {
+      "type": "string",
+      "title": "Poll guard",
+      "description": "Set the polling guard to advisory, fail or disabled. PR_SHEPHERD_POLL_GUARD takes precedence. The pipe guard still blocks filtered or redirected pulse engine output.",
+      "default": "advisory"
+    }
+  }
+}

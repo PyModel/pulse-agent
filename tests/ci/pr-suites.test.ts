@@ -11,9 +11,12 @@ function run(cores: number, mode = "pass") {
   const root = mkdtempSync(join(tmpdir(), "pulse-scheduler-"));
   try {
     const scratch = join(root, "scratch");
-    const vitest = join(root, "vendor/pr-shepherd/node_modules/vitest");
+    const engine = join(root, "packages/pr-engine");
+    const vitest = join(mode === "hoisted" ? root : engine, "node_modules/vitest");
     mkdirSync(scratch);
-    mkdirSync(join(root, "vendor/autonomous-pr"), { recursive: true });
+    mkdirSync(engine, { recursive: true });
+    writeFileSync(join(engine, "package.json"), '{"private":true}');
+    mkdirSync(join(root, "tests/gate-reference"), { recursive: true });
     mkdirSync(vitest, { recursive: true });
     const shim = join(root, "cores.mjs");
     writeFileSync(
@@ -28,7 +31,7 @@ function run(cores: number, mode = "pass") {
     const fixture = `
       const fs = process.getBuiltinModule("fs");
       const { TMPDIR, TMP, TEMP, MODE, ROOT } = process.env;
-      const name = process.cwd().endsWith("autonomous-pr") ? "gate" : "shepherd";
+      const name = process.cwd().endsWith("gate-reference") ? "gate" : "engine";
       if (TMPDIR !== TMP || TMP !== TEMP) process.exit(80);
       fs.writeFileSync(TMPDIR + "/state", name, { flag: "wx" });
       console.log(name, "start", ...process.argv.slice(2));
@@ -40,8 +43,8 @@ function run(cores: number, mode = "pass") {
       if (MODE.startsWith("SIG")) {
         process.on(MODE, () => {});
         setTimeout(() => process.exit(82), 1500);
-        if (name === "shepherd" && process.ppid > 1) process.kill(process.ppid, MODE);
-      } else if (MODE === "replace" && name === "shepherd") {
+        if (name === "engine" && process.ppid > 1) process.kill(process.ppid, MODE);
+      } else if (MODE === "replace" && name === "engine") {
         const root = process.getBuiltinModule("path").dirname(TMPDIR);
         fs.renameSync(root, ROOT + "/original");
         fs.mkdirSync(root);
@@ -50,7 +53,7 @@ function run(cores: number, mode = "pass") {
         fs.writeFileSync(ROOT + "/" + name, "");
         const limit = setTimeout(() => process.exit(83), 2000);
         const wait = setInterval(() => {
-          if (!fs.existsSync(ROOT + "/gate") || !fs.existsSync(ROOT + "/shepherd")) return;
+          if (!fs.existsSync(ROOT + "/gate") || !fs.existsSync(ROOT + "/engine")) return;
           clearInterval(wait);
           clearTimeout(limit);
           finish();
@@ -60,7 +63,11 @@ function run(cores: number, mode = "pass") {
     if (mode !== "missing") {
       writeFileSync(join(root, "python3"), `#!${process.execPath}\n${fixture}`, { mode: 0o700 });
     }
-    writeFileSync(join(vitest, "vitest.mjs"), fixture);
+    writeFileSync(
+      join(vitest, "package.json"),
+      JSON.stringify({ name: "vitest", exports: { "./package.json": "./package.json" } }),
+    );
+    if (mode !== "missing-cli") writeFileSync(join(vitest, "vitest.mjs"), fixture);
     const result = spawnSync(process.execPath, ["--import", shim, scheduler], {
       cwd: root,
       encoding: "utf8",
@@ -81,38 +88,53 @@ describe("PR suite scheduler", () => {
   ])("overlaps isolated suites on %i cores and caps workers", (cores, workers) => {
     const result = run(cores, "parallel");
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain("gate start -B -m unittest discover -s tests");
-    expect(result.stdout).toContain(`shepherd start run --maxWorkers=${workers}`);
+    expect(result.stdout).toContain("gate start -B -m unittest discover -s .");
+    expect(result.stdout).toContain(`engine start run --maxWorkers=${workers}`);
     expect(result.stdout.match(/finish/g)).toHaveLength(2);
+    expect(result.remaining).toEqual([]);
+  });
+
+  it("runs the workspace tests when Bun hoists Vitest to the repository root", () => {
+    const result = run(4, "hoisted");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("engine start run --maxWorkers=2");
+    expect(result.remaining).toEqual([]);
+  });
+
+  it("keeps the gate result and fails when the engine test binary is missing", () => {
+    const result = run(4, "missing-cli");
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("gate finish");
+    expect(result.stderr).toContain("vitest.mjs");
     expect(result.remaining).toEqual([]);
   });
 
   it("runs serially on smaller hosts", () => {
     const result = run(3);
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain("gate finish\nshepherd start run --maxWorkers=1");
+    expect(result.stdout).toContain("gate finish\nengine start run --maxWorkers=1");
     expect(result.remaining).toEqual([]);
   });
 
   it("stops serial verification when the first suite fails", () => {
     const result = run(2, "gate");
     expect(result.status).toBe(1);
-    expect(result.stdout).not.toContain("shepherd start");
-    expect(result.stderr).toContain("vendor/autonomous-pr tests failed: 9");
+    expect(result.stdout).not.toContain("engine start");
+    expect(result.stderr).toContain("tests/gate-reference tests failed: 9");
     expect(result.remaining).toEqual([]);
   });
 
-  it.each(["gate", "shepherd", "fail", "missing"])(
+  it.each(["gate", "engine", "fail", "missing"])(
     "preserves %s failure and joins the other suite",
     (mode) => {
       const result = run(4, mode);
       expect(result.status).toBe(1);
       if (mode === "missing") expect(result.stderr).toContain("ENOENT");
       if (mode === "gate" || mode === "fail")
-        expect(result.stderr).toContain("vendor/autonomous-pr tests failed: 9");
-      if (mode === "shepherd" || mode === "fail")
-        expect(result.stderr).toContain("vendor/pr-shepherd tests failed: 9");
-      expect(result.stdout).toContain("shepherd finish");
+        expect(result.stderr).toContain("tests/gate-reference tests failed: 9");
+      if (mode === "engine" || mode === "fail")
+        expect(result.stderr).toContain("packages/pr-engine tests failed: 9");
+      expect(result.stdout).toContain("engine finish");
       if (mode !== "missing") expect(result.stdout).toContain("gate finish");
       expect(result.remaining).toEqual([]);
     },

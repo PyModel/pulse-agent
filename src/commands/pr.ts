@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { isUtf8 } from "node:buffer";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Command } from "commander";
@@ -125,7 +126,7 @@ function parseTarget(repo: string, number: string) {
   return pr;
 }
 
-function readBoundedStdin(maxBytes: number, signal: AbortSignal): Promise<string> {
+function readBoundedStdin(maxBytes: number, signal: AbortSignal): Promise<Buffer> {
   return new Promise((resolveDone, reject) => {
     if (signal.aborted) return reject(new Error("aborted"));
     const chunks: Buffer[] = [];
@@ -155,7 +156,7 @@ function readBoundedStdin(maxBytes: number, signal: AbortSignal): Promise<string
       }
       chunks.push(buf);
     };
-    const onEnd = () => done(() => resolveDone(Buffer.concat(chunks, total).toString("utf8")));
+    const onEnd = () => done(() => resolveDone(Buffer.concat(chunks, total)));
     signal.addEventListener("abort", onAbort, { once: true });
     process.stdin.on("data", onData);
     process.stdin.once("end", onEnd);
@@ -166,13 +167,31 @@ function readBoundedStdin(maxBytes: number, signal: AbortSignal): Promise<string
 
 async function readGateInput(input: string, signal: AbortSignal): Promise<string> {
   if (input === "-") {
-    return readBoundedStdin(DEFAULT_MAX_TEXT_BYTES, signal);
+    return (await readBoundedStdin(DEFAULT_MAX_TEXT_BYTES, signal)).toString("utf8");
   }
   try {
     return readBoundedFile(resolve(input), DEFAULT_MAX_TEXT_BYTES);
   } catch (err) {
     throw new InputError([`input: ${err instanceof Error ? err.message : String(err)}`]);
   }
+}
+
+async function readPolicyPaths(signal: AbortSignal, nul: boolean): Promise<string[]> {
+  if (process.stdin.isTTY) throw new InputError(["Pass paths or pipe a path list to stdin"]);
+  const bytes = await readBoundedStdin(DEFAULT_MAX_TEXT_BYTES, signal);
+  if (!isUtf8(bytes)) throw new InputError(["Expected UTF-8 paths on stdin"]);
+  const input = bytes.toString("utf8");
+  if (!nul && input.includes("\0")) {
+    throw new InputError(["Use -z for NUL-separated paths"]);
+  }
+  const paths = nul
+    ? input.split("\0").filter(Boolean)
+    : input
+        .split(/\r\n|\r|\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+  if (!paths.length) throw new InputError(["Expected at least one path"]);
+  return [...new Set(paths)];
 }
 
 async function runGateDecide(
@@ -212,13 +231,11 @@ async function runGateDecide(
 function registerGateSubcommands(program: Command): void {
   const gateCmd = program
     .command("gate")
-    .description(
-      "Evaluate Autonomous PR approval gates, policy chains, revert health, and setup (pure TypeScript)",
-    );
+    .description("Evaluate PR approvals and inspect repository policy, revert history and setup");
 
   gateCmd
     .command("decide <input>", { isDefault: true })
-    .description("Evaluate local Autonomous PR evidence (offline by default; pass - for stdin)")
+    .description("Evaluate PR evidence offline by default. Pass - to read JSON from stdin")
     .option("--verify-pr", "Verify approvals and draft state against live GitHub PR", false)
     .option("--repo <path>", "Repository root for live PR verification", ".")
     .action((input: string, opts: { verifyPr?: boolean; repo?: string }) =>
@@ -265,14 +282,16 @@ function registerGateSubcommands(program: Command): void {
     );
 
   gateCmd
-    .command("policy-chain <paths...>")
-    .description("Resolve applicable POLICY.md files for one or more repository paths")
+    .command("policy-chain [paths...]")
+    .description("Resolve POLICY.md files for paths from arguments or one path per line on stdin")
+    .option("-z", "Read NUL-separated paths from stdin", false)
     .option("--root <path>", "Repository root directory", ".")
     .option("--ref <ref>", "Optional git ref (e.g. origin/main)")
-    .action((paths: string[], opts: { root: string; ref?: string }) =>
+    .action((paths: string[], opts: { root: string; ref?: string; z: boolean }) =>
       supervised(async (signal) => {
         const repoRoot = requireExistingDir(opts.root, "--root");
-        const result = await policyChainAsync(repoRoot, paths, opts.ref ?? null, signal);
+        const requested = paths.length ? paths : await readPolicyPaths(signal, opts.z);
+        const result = await policyChainAsync(repoRoot, requested, opts.ref ?? null, signal);
         console.log(JSON.stringify({ schema_version: PROTOCOL_SCHEMA_VERSION, ...result }));
         return 0;
       }),

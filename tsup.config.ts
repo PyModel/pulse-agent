@@ -15,7 +15,7 @@ const shared = {
   clean: false,
   splitting: true,
   shims: true,
-  external: ["@opentui/core"],
+  external: ["@opentui/core", "#engine-cli"],
   define: {
     __PULSE_VERSION__: JSON.stringify(pkg.version),
     __PULSE_SKILL__: JSON.stringify(

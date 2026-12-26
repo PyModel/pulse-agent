@@ -73,11 +73,24 @@ function configureCommandTree(cmd: Command): void {
 const program = new Command();
 
 program
+  .enablePositionalOptions()
   .name("pulse")
   .description("Run local CI, repair failures and check PR readiness.")
   .version(VERSION);
 
 registerPr(program);
+
+program
+  .command("engine [args...]")
+  .description("Use advanced PR operations, including writes, or start the engine MCP server")
+  .helpOption(false)
+  .allowUnknownOption()
+  .passThroughOptions()
+  .action(async (args: string[]) => {
+    if (args[0] === "mcp" && args.length !== 1) throw new CliUsageError("Usage: pulse engine mcp");
+    const { runEngineCli } = await import("#engine-cli");
+    await runEngineCli(args);
+  });
 
 program
   .command("run")

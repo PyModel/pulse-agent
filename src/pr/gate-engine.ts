@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MIT
-// Native TypeScript port of vendor/autonomous-pr/scripts/gate.py (verdict & PR verification).
-// Zero Python runtime dependency; 1:1 behavioral parity verified against test_gate.py.
 import { runProcess } from "../core/executor.js";
 
 export const SHA_RE = /^[0-9a-f]{40}$/;

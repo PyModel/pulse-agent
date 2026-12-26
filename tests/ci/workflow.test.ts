@@ -40,13 +40,12 @@ describe("GitHub verification workflow", () => {
     expect(steps[0]?.with).toEqual({ "persist-credentials": false });
   });
 
-  it("pins all five setup actions and uses stable, explicit tool versions", () => {
+  it("pins all four setup actions and uses stable, explicit tool versions", () => {
     const setup = steps.filter((step) => step.uses !== undefined);
     expect(setup.map((step) => step.uses)).toEqual([
       expect.stringMatching(/^actions\/checkout@[0-9a-f]{40}$/),
       expect.stringMatching(/^actions\/setup-node@[0-9a-f]{40}$/),
       expect.stringMatching(/^oven-sh\/setup-bun@[0-9a-f]{40}$/),
-      expect.stringMatching(/^pnpm\/action-setup@[0-9a-f]{40}$/),
       expect.stringMatching(/^actions\/setup-python@[0-9a-f]{40}$/),
     ]);
     expect(setup[1]?.with).toMatchObject({
@@ -55,16 +54,15 @@ describe("GitHub verification workflow", () => {
     expect(setup[2]?.with).toMatchObject({
       "bun-version": expect.stringMatching(/^\d+\.\d+\.\d+$/),
     });
-    expect(setup[3]?.with).toMatchObject({ version: expect.stringMatching(/^12\.\d+\.\d+$/) });
-    expect(setup[4]?.with).toMatchObject({
+    expect(setup[3]?.with).toMatchObject({
       "python-version": expect.stringMatching(/^3\.12\.\d+$/),
     });
   });
 
-  it("checks the bundled Shepherd source as well as its runtime tests", () => {
+  it("checks the PR engine source as well as its runtime tests", () => {
     const scripts = record.parse(JSON.parse(readFileSync("package.json", "utf8")).scripts);
     expect(scripts["check:pr"]).toBe(
-      "cd vendor/pr-shepherd && pnpm run lint && pnpm run format:check && pnpm run typecheck",
+      "cd packages/pr-engine && bun run lint && bun run format:check && bun run typecheck",
     );
     expect(steps.filter((step) => step.run === "bun run check:pr")).toHaveLength(1);
   });

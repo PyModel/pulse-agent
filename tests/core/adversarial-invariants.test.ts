@@ -35,9 +35,7 @@ import { job } from "../helpers.js";
 
 const HEAD = "a".repeat(40);
 const OTHER = "b".repeat(40);
-const EXAMPLE_GATE = JSON.parse(
-  readFileSync("vendor/autonomous-pr/assets/gate-input.example.json", "utf8"),
-);
+const EXAMPLE_GATE = JSON.parse(readFileSync("examples/gate-input.example.json", "utf8"));
 
 describe("Adversarial invariant 1: 10,000+ fuzzed gate & readiness transitions", () => {
   it("never allows landing when any required signal is missing/stale/failed, draft is true, or seats unfilled", () => {

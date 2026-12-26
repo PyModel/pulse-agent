@@ -37,7 +37,7 @@ import {
 } from "../../src/core/protocol.js";
 
 const CLI = resolve("src/cli.ts");
-const EXAMPLE_GATE = resolve("vendor/autonomous-pr/assets/gate-input.example.json");
+const EXAMPLE_GATE = resolve("examples/gate-input.example.json");
 
 function runCli(args: string[], options: { cwd?: string; input?: string } = {}) {
   const res = spawnSync("bun", [CLI, ...args], {

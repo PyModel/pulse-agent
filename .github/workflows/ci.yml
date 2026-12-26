@@ -37,11 +37,6 @@ jobs:
         with:
           bun-version: "1.5.0"
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: "12.31.0"
-
       - name: Set up Python 3
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -51,9 +46,9 @@ jobs:
         timeout-minutes: 5
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Set up PR engine
+      - name: Build PR engine
         timeout-minutes: 5
-        run: bun run setup:pr
+        run: bun run build:engine
 
       - name: Lint and check file sizes
         timeout-minutes: 3
@@ -63,7 +58,7 @@ jobs:
         timeout-minutes: 3
         run: bun run typecheck
 
-      - name: Check Shepherd source and types
+      - name: Check PR engine source and types
         timeout-minutes: 5
         run: bun run check:pr
 
@@ -83,6 +78,10 @@ jobs:
         timeout-minutes: 2
         run: node scripts/check-package.mjs
 
-      - name: Run upstream PR engine and gate suites
+      - name: Run PR engine and gate suites
         timeout-minutes: 8
         run: bun run test:pr
+
+      - name: Test PR scenarios and grading
+        timeout-minutes: 3
+        run: bun run test:evals

@@ -1,8 +1,0 @@
-{
-  "name": "pr-shepherd",
-  "description": "Autonomous PR CI monitor and review-comment resolver",
-  "source": {
-    "source": "npm",
-    "package": "pr-shepherd"
-  }
-}

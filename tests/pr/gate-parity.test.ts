@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 100% behavioral parity verification between native TypeScript gate-engine.ts
-// and vendor/autonomous-pr/scripts/gate.py (all test_gate.py vectors + differential fuzzing).
+// Compare Pulse gate decisions with the independent Python reference and generated vectors.
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,10 +25,8 @@ import {
 
 const HEAD = "1".repeat(40);
 const OLD = "2".repeat(40);
-const GATE_PY = resolve("vendor/autonomous-pr/scripts/gate.py");
-const EXAMPLE_JSON = JSON.parse(
-  readFileSync("vendor/autonomous-pr/assets/gate-input.example.json", "utf8"),
-);
+const GATE_PY = resolve("tests/gate-reference/gate.py");
+const EXAMPLE_JSON = JSON.parse(readFileSync("examples/gate-input.example.json", "utf8"));
 
 function example(): Record<string, unknown> {
   return structuredClone(EXAMPLE_JSON);

@@ -1,0 +1,29 @@
+{
+  "name": "pr-shepherd",
+  "version": "3.4.1",
+  "description": "Optional Pulse Agent adapter for pull requests, review feedback, CI and merge queues. Requires the pulse CLI.",
+  "author": {
+    "name": "PyModel LLC"
+  },
+  "homepage": "https://github.com/PyModel/pulse-agent",
+  "repository": "https://github.com/PyModel/pulse-agent",
+  "license": "MIT",
+  "keywords": ["github", "pull-request", "ci", "code-review", "automation", "codex"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Pulse Agent PR tools",
+    "shortDescription": "Monitor CI and review feedback with Pulse Agent",
+    "longDescription": "Use pulse engine to coordinate authorized pull request work, inspect review comments, and follow checks and merge queues.",
+    "developerName": "PyModel LLC",
+    "category": "Coding",
+    "capabilities": ["Interactive", "Write"],
+    "websiteURL": "https://github.com/PyModel/pulse-agent",
+    "defaultPrompt": [
+      "Inspect this PR with Pulse Agent",
+      "Report the failing checks on this PR",
+      "Show unresolved review feedback"
+    ],
+    "brandColor": "#2563EB",
+    "screenshots": []
+  }
+}

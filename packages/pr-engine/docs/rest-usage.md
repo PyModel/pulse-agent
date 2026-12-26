@@ -1,0 +1,117 @@
+# REST usage by command
+
+[← README](../README.md) | [rest.md](rest.md) | [github-api.md](github-api.md)
+
+What each command spends against GitHub's REST `core` pool on the REST transport (`--transport rest`, `github.transport: rest`, or `auto` in a Claude Code cloud session or after a GraphQL fallback). GraphQL points: [graphql-usage.md](graphql-usage.md). REST calls made in GraphQL mode: [graphql.md](graphql.md#rest-calls-in-graphql-mode).
+
+`core` is metered in requests per hour (5,000 for a typical user token). Every snapshot `GET` whose route returns an ETag is conditional ([conditional reads](rest.md#conditional-reads)); a `304` is free, so "sent" is an upper bound and "charged" counts reads whose resource changed. A cloud session's `GET /pulls/{n}/ccr/review_threads` sends no ETag and goes out fresh every tick, but the proxy answers without `X-RateLimit-*` headers, so it is not metered ([proxy routes](rest.md#claude-code-proxy-routes-and-unsupported-operations)). `--verbose` prints `apiUsage.rest.<resource>.requestCount` (charged), `notModified` (304s), and `apiUsage.unmeteredRestRequestCount`; those are authoritative for a live run.
+
+## Where the numbers come from
+
+Boundary tests assert these counts against fake servers that answer like GitHub's conditional reads (a request is charged exactly when it is not a 304). Change a test and this page together:
+
+- `src/github/rest-wait-tick-cost.test.mts`: cold and unchanged one-PR ticks, cloud thread read, base-push lower bound, CI settling, mark-ready escalation, 10-layer stack summary.
+- `src/github/rest-proxy-tick-cost.test.mts`: realistic cloud base push (live #566: 31 sent, 5 metered, 2 unmetered) and proxy token rotation (13 charged, then 0).
+- `src/github/rest-terminal-batch.test.mts`: merged PR is one pull read.
+- `src/github/rest-stack-layer-tick-cost.test.mts`: layer 2 of 2 is 25 reads, 18 charged cold (16 once the lower layer merged), 0 unchanged; cloud sends only the unmetered thread read.
+- `src/github/rest-changed-tick-cost.test.mts`: conflict after a base push is 3 charged; READY tick after an unchanged READY tick is 0 (cloud plus the unmetered thread read).
+- `src/commands/apply-merge-warm-cost.test.mts`: printing tick charges 0; `apply merge` sends 3 and charges 1 (the `PUT`), direct and queued.
+- `src/github/graphql-ready-refresh-cost.test.mts`: GraphQL mode charges the first READY mergeability read; later READY ticks on an unchanged pull are 304s.
+- `src/github/rest-stack-summary-sharing.test.mts`: 10 layers without validators is 126 requests; cloud adds 10 unmetered thread reads.
+- `src/commands/iterate/check-blocker-gate.rest.test.mts`: one `GET` per distinct check blocker.
+- `src/commands/iterate/mark-ready.rest.test.mts` and `src/comments/resolve.rest.test.mts`: cloud mark-ready (`ccr/ready_for_review`) and CCR resolve each send one write, counted as unmetered, 0 on `core`; reply, resolve, and dismissal each send one write.
+- `src/commands/iterate/rest-bot-comment-edit.test.mts`: an edited bot comment on a READY cloud PR keeps the countdown and is shown once at the elapsed cancel ([rest.md](rest.md#bot-status-comment-edits)).
+- `src/github/api-telemetry-proxy-samples.test.mts`: with two `core` windows in one tick, the later reset window is reported.
+
+The token bench models the same counts for whole sessions (`evals/tokens/lib.mjs`: `SHEPHERD_TICK_API_REST`, `SHEPHERD_TICK_API_CLOUD`, `stackTickApiRest`, `stackTickApiCloud`). A live cross-check in `evals/tokens/data/api-usage-check.json` (#548): 16 charged on a cold first tick (13 snapshot reads and 3 annotation reads) plus one free 304 pull re-read, then 0 charged with 14 not-modified reads on the unchanged second tick. Rows marked _modeled_ come from the bench, not a boundary test.
+
+## One PR
+
+The 14 reads ([snapshot coverage](rest.md#snapshot-coverage)) assume one page per list and a base summary reporting `protection.enabled: false`. Each extra list page adds one read; a protected base adds `GET /branches/{base}/protection`; a list whose last page holds exactly 100 items is re-read without a validator every tick, adding one charged read even when unchanged.
+
+| Tick                                                                   | Requests sent | Charged                                                                                                                     |
+| ---------------------------------------------------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Cold cache (first tick in a state directory)                           | 14            | 13 (the closing pull re-read is a 304)                                                                                      |
+| `pulse engine [PR]`, unchanged continuation tick                       | 14            | 0; the stored report is reused                                                                                              |
+| Tick returned to the caller, `iterate`, MCP `iterate`, nothing changed | 14            | 0; the report is rebuilt from 304 bodies                                                                                    |
+| Base branch moved, only the branch summary changed (lower bound)       | 14            | 1 (`GET /branches/{base}`)                                                                                                  |
+| Base branch moved, as observed in a cloud session                      | 31            | 5 metered, plus 2 unmetered `ccr/review_threads` reads                                                                      |
+| Claude Code proxy rotated its real token, nothing changed              | 14            | 13, as a cold cache; the next unchanged tick is 0                                                                           |
+| CI settles to a READY candidate                                        | 14 + 1        | 1 (check runs) when `mergeable_state` did not change; 2 when it did (the snapshot pull read is a 200 and the refresh a 304) |
+| Merged PR (a closed, unmerged PR reads the full snapshot)              | 1             | 1 (the pull; cloud too)                                                                                                     |
+| Base push makes the PR conflict                                        | 14 + 1        | 3 (the pull, `GET /branches/{base}`, and the merged-base lookup `GET /pulls?head=...`)                                      |
+| READY tick after an unchanged READY tick (ready delay elapses)         | 14 + 1        | 0; the READY report is rebuilt from 304 bodies                                                                              |
+| Changed tick, general case                                             | 14            | only the reads whose resource changed                                                                                       |
+| Claude Code cloud session, any of the above except a merged PR         | +1            | +0; `ccr/review_threads` has no ETag but is unmetered                                                                       |
+
+Unlike GraphQL, where every returned tick pays for `BatchPr`, a REST tick that rebuilds its report charges only changed reads.
+
+- **Configured ready delay:** the snapshot also reads the issue timeline and one page of the head branch's `activity` (`GET /repos/{owner}/{repo}/activity?ref=refs/heads/{branch}`), so a cold tick sends 2 more requests and charges 2 more; an unchanged tick answers both with 304. Neither is read without a delay, and the counts above exclude them.
+- **Real base push (live run #566, READY, ready delay counting):** `GET /branches/{base}`, the repository (`pushed_at`), and the first pull read (`base.sha`) answered 200. Mergeability was still recomputing, so the closing pull re-read returned another revision and the snapshot retried once. Two 15-read cloud snapshots plus the mergeability read sent 31 requests, 5 metered and 2 unmetered.
+- **Proxy token rotation:** the proxy swaps the placeholder `GH_TOKEN` for a real token, and GitHub's ETags vary with it (`Vary: Authorization`). On rotation every stored ETag misses, so the next tick charges the full snapshot (13 in the test, 14 in run #566). The tick after is free. Shepherd cannot see the rotation, because its credential fingerprint uses the placeholder.
+
+Supplements, one request each unless noted:
+
+| Supplement        | Cost                                                                                                                                                                                                                                   |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Annotations       | One read per uncached completed check run reporting annotations, plus one per page past 100 (_modeled_, `annotationBatchApi`)                                                                                                          |
+| Failed job log    | The run's jobs list (more pages past 100 jobs) and the job log, as on GraphQL                                                                                                                                                          |
+| Check blockers    | One `GET /issues/{n}` or `GET /pulls/{n}` per distinct blocker while a matching check fails                                                                                                                                            |
+| READY candidate   | One conditional mergeability `GET /pulls/{n}` sharing the pull's ETag: a free 304 unless the pull changed since the snapshot                                                                                                           |
+| Mark-ready        | Cloud: one `POST /pulls/{n}/ccr/ready_for_review`, answered `200` `{"draft":false}` with no rate-limit headers (unmetered, live #566). Standard REST has no route and escalates `transport-unsupported`                                |
+| Rule auto-resolve | Cloud: one unmetered `POST /pulls/{n}/ccr/comments/{id}/resolve` per matched thread (`200` `{"comment_ids":[...],"resolved":true}`). Successful mutations do not read or update the PR body. Rule auto-minimize is unsupported on REST |
+
+A non-root native-stack layer's one-PR tick also reads the stack, the trunk's branch summary, rules, and compare (plus `GET /branches/{trunk}/protection` when the trunk is protected), and the topology (stack list and stack read twice, each layer's pull, and the viewer):
+
+| Layer tick                                        | Extra sent                             | Charged in all                                                                                                   |
+| ------------------------------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Cold cache                                        | 9 + stack size (10 if trunk protected) | 16 + stack size (one more if trunk protected): only the stack read, trunk reads, and other layers' pulls are new |
+| Retargeted onto the trunk after its parent merged | same                                   | 14 + stack size (trunk summary and rules are the base's, so 304)                                                 |
+| Unchanged later tick                              | same                                   | 0 (cloud: only the unmetered thread read)                                                                        |
+
+`routedLayerTickApi` in `evals/tokens/scenarios.mjs` models the cold cost.
+
+## Several PRs
+
+`pulse engine stack PR` and `pr-shepherd` with two or more PRs read the summary, not per-layer snapshots.
+
+A `stack` summary shares evidence within one tick ([rest.md](rest.md#shared-stack-tick-evidence)): repository and viewer once, stack membership before and after the layers, and branch policy once per distinct target branch. Per layer: the pull three times; review comments, issue comments, and reviews once each; CI and branch-policy reads; and in cloud the unmetered `ccr/review_threads`.
+
+| Tick                                        | Requests sent                    | Charged                                    |
+| ------------------------------------------- | -------------------------------- | ------------------------------------------ |
+| 10-layer stack, no validators               | 126 (136 in a cloud session)     | 126 (cloud reads are unmetered)            |
+| 10-layer stack, cold cache                  | 126                              | 104 (repeat reads inside the tick are 304) |
+| 10-layer stack, unchanged                   | 126                              | 0                                          |
+| 10-layer stack, one shared resource changed | 126                              | 1                                          |
+| N-layer stack, no validators (_modeled_)    | 6 + 12 × N (6 + 13 × N in cloud) | 6 + 12 × N                                 |
+| N-layer stack, unchanged, cloud (_modeled_) | 6 + 13 × N                       | 0 (N unmetered `ccr/review_threads` reads) |
+
+`6 + 12 × N` is the bench's linear fit to the 10-layer count, not a per-endpoint breakdown.
+
+An explicit list (`pulse engine 12 34 56`) shares only the viewer; each PR reads its own repository settings, stack lookup, and branch policy. A tick sends about 1 + 13 × N requests for single-page lists and unprotected bases (plus one unmetered thread read per PR in cloud), and an unchanged tick charges 0 (_modeled_ from `src/github/rest-explicit-summary-read.mts`; no boundary test).
+
+## Mutations and one-shot reads
+
+| Command                         | What runs on REST                                                                                                                                                                                                                                   | Requests                                                                                      |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `apply review`, `--require-sha` | Pull read until the head matches (`apply.sha-poll-*`, default 2s × 10)                                                                                                                                                                              | 1 per poll                                                                                    |
+| `apply review`, with reply IDs  | Transcript read (review comments, issue comments, reviews, viewer; plus `ccr/review_threads` in cloud), then per reply the viewer, review comments, and the reply POST. Extra pages add one read each (review-comment pages also add one per reply) | 4, plus 3 per reply, single-page baseline (_modeled_); cloud adds 1 unmetered read            |
+| `apply review`, resolve IDs     | Cloud: `POST /pulls/{n}/ccr/comments/{id}/resolve`; unsupported on standard REST                                                                                                                                                                    | 1 unmetered write per thread, plus any read to locate the thread root                         |
+| `apply review`, dismiss IDs     | `PUT /pulls/{n}/reviews/{id}/dismissals`                                                                                                                                                                                                            | 1 write per review, plus any read to map the review ID                                        |
+| `apply review`, minimize IDs    | Unsupported; an error or one-look skip                                                                                                                                                                                                              | 0                                                                                             |
+| `apply files`                   | Unsupported (`markFileAsViewed` has no REST route)                                                                                                                                                                                                  | 0                                                                                             |
+| `apply journal`                 | Pull read, then `PATCH /pulls/{n}` when the body changes and this is not `--dry-run`                                                                                                                                                                | 1, plus 1 write                                                                               |
+| `apply merge` (REST only)       | See below                                                                                                                                                                                                                                           | Unstacked: 3 sent; 1 charged after the printing tick, 3 on a cold cache; 2 sent when resuming |
+| MCP `get_journal`               | Pull read                                                                                                                                                                                                                                           | 1                                                                                             |
+| `suggest`                       | Pull read plus the feedback read                                                                                                                                                                                                                    | 1 + 4, single-page baseline (cloud adds 1 unmetered read); one more per extra page            |
+| `show`                          | The feedback read                                                                                                                                                                                                                                   | 4, single-page baseline (cloud adds 1 unmetered read); one more per extra page                |
+| No PR number passed             | `GET /pulls?state=open`, paged, matched by head branch                                                                                                                                                                                              | 1 per 100 open PRs                                                                            |
+
+`apply merge` reads the pull and `GET /stacks?pull_request=` membership, then sends one `PUT /pulls/{n}/merge-async`. Both reads are conditional in the PR's ETag cache, so after the printing tick they are 304s (`src/commands/apply-merge-warm-cost.test.mts`; cold: `src/commands/apply-merge-cost.test.mts`). Resuming a recorded request reads `GET /pulls/{n}/merge-async/{uuid}` instead of submitting; if that read answers 403 or 404 it reads the pull; a stacked PR, or a failed `GET /stacks?pull_request=` membership lookup, keeps the UUID and sends nothing. For an unmerged `direct_merge` request with a method it reads membership right before the claim and, if the PR is standalone, sends one `PUT /pulls/{n}/merge` (SHA-guarded); if GitHub refuses it (4xx), it keeps the record and UUID when GitHub's 405 names the stack, and otherwise reads membership once more and keeps them when the PR is now stacked or the lookup fails. For an unmerged `default` request it first reads membership, then the base branch rules (up to `GET /branches/{b}`, `GET /branches/{b}/protection`, `GET /rules/branches/{b}`) to prove there is no merge queue, then `GET /repos/{o}/{r}`; exactly one allowed method reads membership again and, if the PR is still standalone, sends the same SHA-guarded `PUT /pulls/{n}/merge` and is cached in `<state>/<owner>/<repo>/merge-method.json`. With that cache, a later `default` request reads the pull, the stack, the branch rules, and `GET /repos/{o}/{r}` (the cached method must still be the only one allowed), then runs stack readiness validation again, since the PR can join a stack meanwhile, and sends the synchronous `PUT` instead of `merge-async` only if it is still standalone; a now-stacked PR is submitted through `merge-async` with the stack that validation returned; one whose synchronous `PUT` GitHub refuses after a late stack join is submitted that way on the next run. A `direct_merge` retry that replaces an unreadable `default` request, and a request that replaces an unreadable one recorded for an older head with no stack baseline or guard, read the pull request and stack membership, and no stack readiness data, before submitting. Replacing an unreadable stack request runs the full stack readiness reads below before it decides. A native-stack layer also reads the stack and its topology twice, membership twice more, and one summary snapshot per open prefix layer before submitting.
+
+`admin log-file`, `admin watch-status`, `journal extract`, MCP `extract_journal`, and `admin clean` with an explicit PR number or the `repo` or `all` target do not call GitHub. `admin clean` with `pr` and no number, `branch`, or `current` resolve the PR with the paged `GET /pulls?state=open` scan, even with `--dry-run`.
+
+Review-mutation rows are success-path costs:
+
+- A reply POST with an ambiguous network or 5xx result re-reads the review comments to recover the reply.
+- A reply, resolve, or dismissal denied with 403 or 404 triggers one full feedback read (4 requests plus extra pages; cloud adds the unmetered thread read), plus the thread-root lookup for a reply or resolve, so the item becomes a one-look skip.

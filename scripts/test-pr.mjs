@@ -1,21 +1,27 @@
 import { spawn } from "node:child_process";
 import { lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { availableParallelism, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const cores = availableParallelism();
 // Leave CPU headroom for subprocesses and the local HTTP fixtures.
 const workers = Math.max(1, Math.min(8, Math.floor(cores / 2)));
 const suites = [
   {
-    cwd: "vendor/autonomous-pr",
+    cwd: "tests/gate-reference",
     command: "python3",
-    args: ["-B", "-m", "unittest", "discover", "-s", "tests"],
+    args: () => ["-B", "-m", "unittest", "discover", "-s", "."],
   },
   {
-    cwd: "vendor/pr-shepherd",
+    cwd: "packages/pr-engine",
     command: process.execPath,
-    args: ["node_modules/vitest/vitest.mjs", "run", `--maxWorkers=${workers}`],
+    args(cwd) {
+      // Resolve from the workspace so Bun can install Vitest locally or hoist it.
+      const require = createRequire(resolve(cwd, "package.json"));
+      const vitest = dirname(require.resolve("vitest/package.json"));
+      return [join(vitest, "vitest.mjs"), "run", `--maxWorkers=${workers}`];
+    },
   },
 ];
 
@@ -39,14 +45,14 @@ process.on("SIGHUP", () => interrupt(129));
 process.on("SIGINT", () => interrupt(130));
 process.on("SIGTERM", () => interrupt(143));
 
-// Some upstream fixtures intentionally retain state for subsequent commands.
+// Some test fixtures intentionally retain state for subsequent commands.
 const root = mkdtempSync(join(realpathSync(tmpdir()), "pulse-tests-"));
 const original = lstatSync(root);
 
 function run({ cwd, command, args }) {
   return new Promise((resolve, reject) => {
     const temp = mkdtempSync(join(root, "suite-"));
-    const child = spawn(command, args, {
+    const child = spawn(command, args(cwd), {
       cwd,
       detached: true,
       stdio: "inherit",

@@ -643,7 +643,7 @@ function registerPrAndGateTools(server: McpServer, state: McpRuntimeState): void
   server.registerTool(
     "pulse_gate_decide",
     {
-      description: "Evaluate Autonomous PR approval gate evidence offline (pure TypeScript engine)",
+      description: "Evaluate PR approval evidence offline",
       inputSchema: {
         evidence: z.record(z.string(), z.unknown()).describe("Gate evidence object"),
       },

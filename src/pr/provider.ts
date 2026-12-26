@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { redact, stripTerminalControl } from "../util.js";
@@ -15,7 +15,7 @@ import {
   reviewDecision,
   reviewEvidenceProblems,
 } from "./evidence.js";
-import { capture, shepherd, shepherdWorker } from "./process.js";
+import { capture, shepherdWorker } from "./process.js";
 import { type Snapshot, isValidGitHubHost, isValidGitHubRepo, resolveGitHubHost } from "./types.js";
 
 export { isValidGitHubHost, isValidGitHubRepo, resolveGitHubHost };
@@ -342,7 +342,7 @@ export async function observe(
   if (!isValidGitHubRepo(repo) || !Number.isSafeInteger(pr) || pr < 1)
     throw new Error("Invalid repository or pull request number");
   signal.throwIfAborted();
-  const api = pathToFileURL(join(dirname(shepherd), "api.mjs")).href;
+  const api = pathToFileURL(createRequire(import.meta.url).resolve("pulse-agent/engine")).href;
   const raw = await capture("node", [shepherdWorker, api, `${repo}#${pr}`], signal, {
     ...process.env,
     GH_HOST: host,

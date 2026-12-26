@@ -14,7 +14,6 @@ import { steward } from "../../src/pr/steward.js";
 
 vi.mock("../../src/pr/process.js", () => ({
   capture: vi.fn(),
-  shepherd: "vendor/pr-shepherd/bin/index.mjs",
   shepherdWorker: resolve("src/pr/shepherd-worker.ts"),
 }));
 
@@ -105,9 +104,7 @@ describe("Shepherd snapshots", () => {
     const client = new Client({ name: "pulse-monitor", version: "1.0.0" });
     const [ct, st] = InMemoryTransport.createLinkedPair();
     try {
-      const input = JSON.parse(
-        readFileSync("vendor/autonomous-pr/assets/gate-input.example.json", "utf8"),
-      );
+      const input = JSON.parse(readFileSync("examples/gate-input.example.json", "utf8"));
       const gatePath = join(root, "gate.json");
       for (const item of Object.values(input.signals) as { sha: string }[]) item.sha = head;
       writeFileSync(gatePath, JSON.stringify({ ...input, head_sha: head, repo: ref, pr: 5 }));
@@ -526,7 +523,7 @@ it.each([
   "duplicate",
 ])("reads %s evidence from the real Shepherd API offline", async (scenario) => {
   const fixturesUrl = pathToFileURL(
-    resolve("vendor/pr-shepherd/test-helpers/github/batch-fixtures.mts"),
+    resolve("packages/pr-engine/test-helpers/github/batch-fixtures.mts"),
   ).href;
   const stub = String.raw`
     const scenario = "${scenario}";

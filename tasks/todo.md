@@ -266,3 +266,23 @@ GitHub accepted the public push of `a0d6d17`. The local suite passed. [Hosted CI
 
 - Keep the production doctor and its failure semantics. Exercise the real MCP client with Git alone, then with an executable agent fixture. Restore PATH before the other tools run.
 - Verify both host configurations, the packaged CLI and the full suite. Check the published revision on GitHub.
+
+## Native Pulse Agent monorepo
+
+Start from published `ac8f6ef` in the isolated `pr-loop` worktree. The owner requests full adoption of both engines and removal of the vendor trees. Preserve the original design checkout and existing MIT notices.
+
+- [x] F1 Use one root dependency install and lock, one build, one verification workflow and one distributable Pulse Agent package. Remove standalone publishing, hooks and nested CI.
+- [x] F2 Incorporate the PR engine as a private workspace. Support the full CLI, programmatic API, MCP, plugins, schemas and GraphQL assets. Preserve isolated observation and all review and repair safeguards.
+- [x] F3 Incorporate gate evidence, policy guidance and parity tests. Keep one production TypeScript gate and a test-only Python reference.
+- [x] F4 Check the clean package and installed CLI outside the repository. Reject missing resources or dependency on either old tree.
+- [ ] F5 Review, run all checks including both original suites, confirm removal and publish the verified task branch for hosted checks.
+
+### Decisions and evidence
+
+- Use one public executable, `pulse`, with advanced operations under `pulse engine`. Keep configuration, comment markers, watch state and plugin IDs stable. Only the explicit advanced server exposes engine write tools.
+- Keep repository-specific Sonar rules as examples. Remove separate installers, release workflows, site publishing and automatic plugin permission grants.
+- Preserve both MIT notices in `licenses/`. The TypeScript gate accepts newline or NUL path lists. Use the Python reference only to verify parity.
+- An isolated home prevented the native macOS keychain lookup. Preserve the original home for the GitHub CLI authentication child alone. A live read of merged PR 1 returned its correct head and `blocked` with reason `PR MERGED`.
+- Installing the tarball outside the checkout verified all four engine imports, strict consumer types, the offline gate, playbooks and separate stdio MCP tool lists.
+- The shorter adapter removed seven measured benchmark losses. Remove exactly those stale allowances. The original 92 accepted cases now total 85, with zero new allowances. Run the offline cost check in the default suite.
+- Verify the staged tree on a case-sensitive filesystem and record the final results on the pull request. No registry publication or live PR mutation belongs to the checks.

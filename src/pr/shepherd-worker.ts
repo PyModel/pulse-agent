@@ -4,7 +4,7 @@
 // Self-contained (node:* imports only) so Node 24 can execute src/pr/shepherd-worker.ts directly.
 import { chmodSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REDACTED_KEYS = new Set([
@@ -31,7 +31,10 @@ const SENSITIVE_ENV_KEY_RE =
 
 export interface ShepherdApiModule {
   createPrShepherd(options: { transport: "graphql"; cwd?: string }): {
-    status(input: { pr: string; reportResolvedThreadsSeparately: boolean }): Promise<unknown>;
+    status(
+      input: { pr: string; reportResolvedThreadsSeparately: boolean },
+      worker?: { ghAuthHome: string },
+    ): Promise<unknown>;
   };
 }
 
@@ -165,9 +168,14 @@ export async function runShepherdWorker(apiUrl: string, prRef: string): Promise<
     process.chdir(emptyDir);
 
     const mod = (await import(specifier)) as ShepherdApiModule;
+    // macOS Keychain needs the original home only in the gh auth token subprocess.
+    const worker =
+      process.platform === "darwin" && prevHome && isAbsolute(prevHome)
+        ? { ghAuthHome: prevHome }
+        : undefined;
     const result = await mod
       .createPrShepherd({ transport: "graphql", cwd: emptyDir })
-      .status({ pr: prRef, reportResolvedThreadsSeparately: true });
+      .status({ pr: prRef, reportResolvedThreadsSeparately: true }, worker);
     return JSON.stringify(result, (key, value) => (REDACTED_KEYS.has(key) ? undefined : value));
   } catch (err) {
     return formatErrorPayload(err);

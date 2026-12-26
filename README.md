@@ -6,21 +6,20 @@ The `pulse pr` command leaves fixes in your checkout for review. It never commit
 
 ## Get started
 
-Use Node.js 24+, Git, and Bash on a POSIX host. Building from source requires Bun and pnpm. Sign in with the GitHub CLI (`gh`) to read pull requests.
+Use Node.js 24+, Git, and Bash on a POSIX host. Building from source requires Bun. Sign in with the GitHub CLI (`gh`) to read pull requests.
 
 ```sh
 git clone https://github.com/PyModel/pulse-agent.git
 cd pulse-agent
 bun install --frozen-lockfile --ignore-scripts
-bun run setup:pr
-bun run build:pulse
+bun run build
 node dist/cli.js --help
 ```
 
 Try the bundled approval policy example offline. This command evaluates the supplied evidence without contacting GitHub.
 
 ```sh
-node dist/cli.js gate vendor/autonomous-pr/assets/gate-input.example.json
+node dist/cli.js gate examples/gate-input.example.json
 ```
 
 The examples below use `pulse` for the built CLI. From another checkout, substitute `node /absolute/path/to/pulse-agent/dist/cli.js`.
@@ -41,7 +40,7 @@ pulse pr owner/repository 123 --expect-head "$HEAD_SHA" \
 ```
 
 - Repeat `--require-check` to supplement GitHub rules. A missing check stays pending. Required checks must succeed.
-- Prepare a trusted [gate input](vendor/autonomous-pr/assets/gate-input.example.json) outside the PR checkout. Set `"repo": "owner/repository"` and replace all sample values with observed evidence.
+- Prepare a trusted [gate input](examples/gate-input.example.json) outside the PR checkout. Set `"repo": "owner/repository"` and replace all sample values with observed evidence.
 - Pulse Agent verifies the target, draft state, and counted GitHub approvals. It rejects waived signals, stale approvals, and session approvals. It reads GitHub again before reporting readiness.
 - On github.com, `--subscription ID` uses an existing GitHub CLI event subscription to wake the monitor. Polling still covers missed events. The monitor never creates or deletes subscriptions.
 
@@ -95,9 +94,17 @@ Custom agents use `binary`, `fix_args`, `read_only_args`, and `prompt_mode` (`ar
 
 Structured JSON and NDJSON responses include `schema_version: 1` on stdout. The CLI validates them with Zod and writes redacted JSON errors to stderr. Single-format exports emit the requested content directly.
 
+## Advanced PR operations
+
+Use `pulse engine --help` for stacks, review replies, merge queues, and the PR journal. List the built-in procedures offline with `pulse engine playbook`.
+
+**Use the engine only in a trusted checkout with permission to write.** It can run repository classifiers and change GitHub state. For read-only monitoring, use `pulse pr` or `pulse mcp`.
+
+See the [PR engine reference](packages/pr-engine/docs/README.md) and [approval policy](docs/policy/README.md).
+
 ## Verify Pulse Agent
 
-Run `bun run verify` for the full suite. Python 3 runs the upstream gate parity tests. The CLI evaluates gates in TypeScript and accepts `-` for standard input.
+Run `bun run verify` for the full suite. Python 3 runs the gate parity tests. The CLI evaluates gates in TypeScript and accepts `-` for standard input.
 
 ## License
 

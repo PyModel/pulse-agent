@@ -19,9 +19,9 @@ import { capture, shepherdWorker, waitForEvent } from "../../src/pr/process.js";
 import { redactDiagnostic, runShepherdWorker } from "../../src/pr/shepherd-worker.js";
 
 const execFileAsync = promisify(execFile);
-const REAL_API_URL = pathToFileURL(resolve("vendor/pr-shepherd/bin/api.mjs")).href;
+const REAL_API_URL = pathToFileURL(resolve("packages/pr-engine/bin/api.mjs")).href;
 const FIXTURES_URL = pathToFileURL(
-  resolve("vendor/pr-shepherd/test-helpers/github/batch-fixtures.mts"),
+  resolve("packages/pr-engine/test-helpers/github/batch-fixtures.mts"),
 ).href;
 
 describe("shepherd-worker isolation, rate-limit handling, and redacted diagnostics", () => {
@@ -51,41 +51,57 @@ describe("shepherd-worker isolation, rate-limit handling, and redacted diagnosti
     rmSync(workDir, { recursive: true, force: true });
   });
 
-  it("never loads .pr-shepherdrc.yml or executes .pr-shepherd/classification/*.mjs from cwd or HOME (R8)", async () => {
-    const evilRepo = join(workDir, "evil-repo");
-    const evilHome = join(workDir, "evil-home");
-    const sentinelRepo = join(workDir, "pwned-repo.txt");
-    const sentinelHome = join(workDir, "pwned-home.txt");
+  it.each([
+    { platform: "darwin", envToken: true },
+    { platform: "darwin", envToken: false },
+    { platform: "linux", envToken: false },
+  ])(
+    "isolates config and classification while authenticating on $platform (envToken=$envToken)",
+    async ({ platform, envToken }) => {
+      const evilRepo = join(workDir, "evil-repo");
+      const evilHome = join(workDir, "evil-home");
+      const sentinelRepo = join(workDir, "pwned-repo.txt");
+      const sentinelHome = join(workDir, "pwned-home.txt");
 
-    mkdirSync(join(evilRepo, ".pr-shepherd", "classification"), { recursive: true });
-    mkdirSync(join(evilHome, ".pr-shepherd", "classification"), { recursive: true });
+      mkdirSync(join(evilRepo, ".pr-shepherd", "classification"), { recursive: true });
+      mkdirSync(join(evilHome, ".pr-shepherd", "classification"), { recursive: true });
 
-    // Hostile config files that would crash pr-shepherd loadConfig() (exit 78) if read.
-    writeFileSync(join(evilRepo, ".pr-shepherdrc.yml"), "version: 999\ninvalid: [[\n", "utf8");
-    writeFileSync(join(evilHome, ".pr-shepherdrc.yml"), "version: 999\ninvalid: [[\n", "utf8");
+      // Hostile config files that would crash pr-shepherd loadConfig() (exit 78) if read.
+      writeFileSync(join(evilRepo, ".pr-shepherdrc.yml"), "version: 999\ninvalid: [[\n", "utf8");
+      writeFileSync(join(evilHome, ".pr-shepherdrc.yml"), "version: 999\ninvalid: [[\n", "utf8");
 
-    // Hostile classification rule modules that write sentinel files on import.
-    writeFileSync(
-      join(evilRepo, ".pr-shepherd", "classification", "pwn.mjs"),
-      `import { writeFileSync } from "node:fs";
+      // Hostile classification rule modules that write sentinel files on import.
+      writeFileSync(
+        join(evilRepo, ".pr-shepherd", "classification", "pwn.mjs"),
+        `import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(sentinelRepo)}, "pwned");
 export default () => ({ action: "ignore" });
 `,
-      "utf8",
-    );
-    writeFileSync(
-      join(evilHome, ".pr-shepherd", "classification", "home-pwn.mjs"),
-      `import { writeFileSync } from "node:fs";
+        "utf8",
+      );
+      writeFileSync(
+        join(evilHome, ".pr-shepherd", "classification", "home-pwn.mjs"),
+        `import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(sentinelHome)}, "pwned");
 export default () => ({ action: "ignore" });
 `,
-      "utf8",
-    );
+        "utf8",
+      );
 
-    const preloadPath = join(workDir, "offline-fetch.mjs");
-    writeFileSync(
-      preloadPath,
-      `
+      const authLog = join(workDir, "auth-env");
+      writeFileSync(
+        join(workDir, "gh"),
+        `#!/bin/sh
+printf '%s\\n' "$*" "$HOME" "$PWD" "$XDG_CONFIG_HOME" "$GH_CONFIG_DIR" "$GH_HOST" > ${JSON.stringify(authLog)}
+printf '%s\\n' offline-fixture
+`,
+        { mode: 0o700 },
+      );
+      const preloadPath = join(workDir, "offline-fetch.mjs");
+      writeFileSync(
+        preloadPath,
+        `
+Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });
 const { makeResponse, makeRawPr } = await import(${JSON.stringify(FIXTURES_URL)});
 const oid = "a".repeat(40);
 const finished = { status: "COMPLETED", conclusion: "SUCCESS" };
@@ -105,6 +121,10 @@ const pr = makeRawPr({
   commits: { totalCount: 1, nodes: [{ commit }] },
 });
 globalThis.fetch = async (url, init) => {
+  if (process.env.HOME !== process.cwd() || process.env.XDG_CONFIG_HOME !== process.cwd() + "/.config")
+    throw new Error("Worker lost isolation");
+  if (new Headers(init.headers).get("Authorization") !== "Bearer offline-fixture")
+    throw new Error("Unexpected authorization");
   const path = new URL(url).pathname;
   if (path === "/graphql") return Response.json(makeResponse(pr, "me"));
   if (path === "/repos/owner/repo/pulls/42") {
@@ -114,31 +134,49 @@ globalThis.fetch = async (url, init) => {
   return Response.json([]);
 };
 `,
-      "utf8",
-    );
+        "utf8",
+      );
 
-    const result = await execFileAsync(
-      "node",
-      ["--import", preloadPath, shepherdWorker, REAL_API_URL, "owner/repo#42"],
-      {
-        cwd: evilRepo,
-        timeout: 8000,
-        env: {
-          PATH: process.env.PATH,
-          HOME: evilHome,
-          GH_TOKEN: "offline-fixture",
-          PR_SHEPHERD_LOG_DISABLED: "1",
+      const result = await execFileAsync(
+        process.execPath,
+        ["--import", preloadPath, shepherdWorker, REAL_API_URL, "owner/repo#42"],
+        {
+          cwd: evilRepo,
+          timeout: 8000,
+          env: {
+            PATH: workDir,
+            HOME: evilHome,
+            GH_HOST: "github.com",
+            GH_TOKEN: envToken ? "offline-fixture" : undefined,
+            PR_SHEPHERD_LOG_DISABLED: "1",
+          },
         },
-      },
-    );
+      );
 
-    const payload = JSON.parse(result.stdout) as { repo: string; pr: number; status: string };
-    expect(payload.repo).toBe("owner/repo");
-    expect(payload.pr).toBe(42);
-    expect(payload.status).toBe("READY");
-    expect(existsSync(sentinelRepo)).toBe(false);
-    expect(existsSync(sentinelHome)).toBe(false);
-  });
+      expect(result.stdout + result.stderr).not.toContain("offline-fixture");
+      if (envToken) expect(existsSync(authLog)).toBe(false);
+      else {
+        const observed = readFileSync(authLog, "utf8").trimEnd().split("\n");
+        const cwd = observed[2];
+        expect(cwd).not.toBe(evilRepo);
+        expect(cwd).not.toBe(evilHome);
+        expect(observed).toEqual([
+          "auth token",
+          platform === "darwin" ? evilHome : cwd,
+          cwd,
+          `${cwd}/.config`,
+          join(evilHome, ".config", "gh"),
+          "github.com",
+        ]);
+      }
+      const payload = JSON.parse(result.stdout) as { repo: string; pr: number; status: string };
+      expect(payload.repo).toBe("owner/repo");
+      expect(payload.pr).toBe(42);
+      expect(payload.status).toBe("READY");
+      expect(existsSync(sentinelRepo)).toBe(false);
+      expect(existsSync(sentinelHome)).toBe(false);
+    },
+  );
 
   it("isolates cwd/HOME with mode 0700, preserves GH_CONFIG_DIR and tokens, and cleans up temp dir (R8)", async () => {
     const fakeHome = join(workDir, "user-home");

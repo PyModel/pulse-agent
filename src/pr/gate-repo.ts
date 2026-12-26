@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MIT
-// Native TypeScript git repository inspection for Autonomous PR gates:
-// health, setup, policyChain, landedChanges, and outcomes ledger parsing.
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
@@ -701,7 +699,7 @@ function buildSetupReport(
     "policy",
     policy !== null,
     policy !== null ? `${POLICY_FILE} is on ${ref}` : `no ${POLICY_FILE} at the root of ${ref}`,
-    "run policy mode and land the file with the owner seat",
+    "add a root POLICY.md with owner approval",
   );
   const text = policy ?? "";
   const owner = listValue(text, "humans", "owner");
