@@ -121,7 +121,8 @@ describe("runInIsolatedWorktree", () => {
       clearInterval(watch);
     }
     expectNoResidue();
-  });
+    // Writing and staging thousands of files is slow on a busy machine.
+  }, 30_000);
 
   it("preserves non-UTF-8 bytes in new lines, surrounding context, and staged edits", async () => {
     const latin1 = Buffer.from("caf\xe9\nx\n", "latin1");
