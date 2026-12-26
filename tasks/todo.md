@@ -240,3 +240,11 @@ Local results apply to tree `d2d9fe3d746e505563e7c5eace86123d165948d0` before th
 - PASS `bun run verify` on case-sensitive APFS in 153.35 seconds. All 805 Pulse, 11,388 Shepherd and 73 gate tests passed. Shepherd kept two existing Codecov exclusions. The stress test cancelled 1,000 process trees with 2,000 PIDs. Package validation covered 652 files. Biome reported 12 complexity warnings. Knip reported seven configuration hints.
 - PASS `GITHUB_ACTIONS=true bun run test` locally with all 805 tests. PASS compiled Node library, gate, CLI JSON and NDJSON, skill exports and stdio MCP with 12 tools. A disposable Git fixture used SIMULATED_PROVIDER for GitHub and the editor. A changed attempt stopped the edit. A stable failure produced one verified local change with no commit or remaining lock.
 - BLOCKED_INCOMPLETE / WAITING_AUTHORIZATION for publication and hosted CI. No remote is configured. The owner must identify the destination and authorize first publication of the existing history if needed. Live GitHub and real model runs remain NOT_RUN. No push, merge or deployment occurred.
+
+### Repeated local type checks
+
+Both worktrees were clean at `405ffec`. Enable TypeScript's incremental dependency tracking only in `tsconfig.typecheck.json`. The ignored build information stays in `node_modules/.cache`, outside the bundle. A fresh install without this file starts cold. No CI cache is shared.
+
+- PASS `bun run typecheck` and `bun run lint`. Before and after, `tsc --listFilesOnly` reported the same 612 files in the same order. A temporary producer changed its exported type. The unchanged consumer failed with TS2322 twice. Correction and removal each passed.
+- Three interleaved pairs with TypeScript 5.9.3 measured median wall time of 8.16 seconds with `--incremental false` and 3.36 seconds warm. Median user CPU fell from 4.07 to 1.36 seconds. The first cold check took 8.33 seconds. Host load varied. These measure repeated type checks only.
+- The full run above covers unchanged runtime, workflow, tests and builds. Only the typecheck configuration and this record changed in the retro.
