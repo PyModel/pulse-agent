@@ -1,7 +1,8 @@
 name: Release
 
 # Every push to main updates one release pull request. Merging it tags the commit, builds the
-# package from that commit, publishes the GitHub release with its assets, then publishes to npm.
+# package from that commit, publishes the GitHub release with its assets, then stages the package
+# on npm. Installed copies update themselves, so a maintainer must approve every npm release.
 on:
   push:
     branches: [main]
@@ -132,7 +133,7 @@ jobs:
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
 
   npm:
-    name: Release on npm
+    name: Stage on npm
     needs: [release-please, package, github]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -155,11 +156,19 @@ jobs:
           name: release
           path: release
 
-      - name: Publish unless npm already has this version
+      - name: Stage the package unless npm already has this version
         run: |
           published=$(npm view "@pymodel/pulse-agent@$VERSION" version 2>/dev/null || true)
           if [[ "$published" == "$VERSION" ]]; then
             echo "::notice::@pymodel/pulse-agent@$VERSION is already on npm."
             exit 0
           fi
-          npm publish ./release/*.tgz --access public
+          npm stage publish ./release/*.tgz --access public
+          {
+            echo "### Approve @pymodel/pulse-agent@$VERSION on npm"
+            echo "The version stays private until a maintainer approves it with a security key:"
+            echo '```sh'
+            echo "npm stage list @pymodel/pulse-agent"
+            echo "npm stage approve STAGE_ID"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
