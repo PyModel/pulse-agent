@@ -36,11 +36,11 @@ import {
   RunOutputSchema,
 } from "../../src/core/protocol.js";
 
-const CLI = resolve("src/cli.ts");
+const CLI = resolve("dist/cli.js");
 const EXAMPLE_GATE = resolve("examples/gate-input.example.json");
 
 function runCli(args: string[], options: { cwd?: string; input?: string } = {}) {
-  const res = spawnSync("bun", [CLI, ...args], {
+  const res = spawnSync(process.execPath, [CLI, ...args], {
     cwd: options.cwd,
     input: options.input,
     encoding: "utf8",
@@ -354,9 +354,9 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
         "      - run: grep -qx green target.txt",
         "  unsupported:",
         "    steps:",
-        "      - uses: actions/setup-node@v4",
+        "      - uses: actions/upload-artifact@v4",
         "        with:",
-        "          node-version: 24",
+        "          name: build-log",
         "      - run: echo unsupported-step",
       ].join("\n"),
     );
@@ -449,7 +449,7 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
     try {
       const tools = await client.listTools();
       const names = tools.tools.map((t) => t.name);
-      expect(names).toHaveLength(12);
+      expect(names).toHaveLength(13);
       expect(names).toEqual(
         expect.arrayContaining([
           "pulse_doctor",
@@ -460,6 +460,7 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
           "pulse_generate",
           "pulse_history",
           "pulse_pr_status",
+          "pulse_task",
           "pulse_gate_decide",
           "pulse_gate_policy_chain",
           "pulse_gate_health",
@@ -745,7 +746,7 @@ exec "${realGit}" "$@"
       "jobs:\n  hang:\n    steps:\n      - run: sleep 30\n",
     );
     const child = spawn(
-      "bun",
+      process.execPath,
       [CLI, "run", "--repo", cwd, "--jobs", "hang", "--max-attempts", "1", "--output", "ndjson"],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
@@ -769,6 +770,95 @@ exec "${realGit}" "$@"
     expect(aborted).toBeDefined();
     if (aborted && aborted.type === "run_aborted") {
       expect(aborted.exit_code).toBe(143);
+    }
+  });
+
+  it("supports async pulse_run task handles with status, result, and hard process cancellation via pulse_task", async () => {
+    const server = createPulseMcpServer({ allowedRoots: [cwd], allowAgentCmd: true });
+    const client = new Client({ name: "async-task-client", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      const mockAgent = join(cwd, "async-agent");
+      writeFileSync(mockAgent, "#!/bin/sh\necho green > target.txt\n", { mode: 0o700 });
+      const launched = await client.callTool({
+        name: "pulse_run",
+        arguments: {
+          repo: cwd,
+          jobs: ["unit"],
+          max_attempts: 2,
+          agent: "custom",
+          agent_cmd: `${mockAgent} {prompt}`,
+          async: true,
+        },
+      });
+      expect(launched.isError).toBe(false);
+      const handle = launched.structuredContent as { task_id: string; status: string };
+      expect(handle.status).toBe("working");
+      expect(handle.task_id).toBeTruthy();
+
+      const deadline = performance.now() + 5000;
+      let status = "working";
+      while (status === "working" && performance.now() < deadline) {
+        const check = await client.callTool({
+          name: "pulse_task",
+          arguments: { action: "status", task_id: handle.task_id },
+        });
+        status = (check.structuredContent as { status: string }).status;
+        if (status === "working") await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(status).toBe("completed");
+      const finalRes = await client.callTool({
+        name: "pulse_task",
+        arguments: { action: "result", task_id: handle.task_id },
+      });
+      expect(finalRes.isError).toBe(false);
+      expect(finalRes.structuredContent).toMatchObject({ overall_status: "passed" });
+
+      // Launch a hanging async job and prove pulse_task cancel kills the child process group
+      const pidFile = join(cwd, "async-slow.pid");
+      writeFileSync(
+        join(cwd, ".github/workflows/async-slow.yml"),
+        `jobs:\n  hang:\n    steps:\n      - run: echo $$ > "${pidFile}" && sleep 30\n`,
+      );
+      const slowLaunch = await client.callTool({
+        name: "pulse_run",
+        arguments: { repo: cwd, jobs: ["hang"], max_attempts: 1, async: true },
+      });
+      const slowId = (slowLaunch.structuredContent as { task_id: string }).task_id;
+      const pidDeadline = performance.now() + 3000;
+      while (!existsSync(pidFile) && performance.now() < pidDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const childPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(childPid).toBeGreaterThan(1);
+
+      const listRes = await client.callTool({
+        name: "pulse_task",
+        arguments: { action: "list" },
+      });
+      expect(
+        (listRes.structuredContent as { tasks: Array<{ task_id: string; status: string }> }).tasks,
+      ).toEqual(
+        expect.arrayContaining([expect.objectContaining({ task_id: slowId, status: "working" })]),
+      );
+
+      const cancelled = await client.callTool({
+        name: "pulse_task",
+        arguments: { action: "cancel", task_id: slowId },
+      });
+      expect(cancelled.structuredContent).toMatchObject({ task_id: slowId, status: "cancelled" });
+
+      const killDeadline = performance.now() + 3000;
+      while (existsSync(join(cwd, ".pulse", ".pulse.lock")) && performance.now() < killDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(existsSync(join(cwd, ".pulse", ".pulse.lock"))).toBe(false);
+      expect(() => process.kill(childPid, 0)).toThrow(/ESRCH/);
+    } finally {
+      await client.close().catch(() => {});
+      await shutdownPulseMcpServer(server);
     }
   });
 

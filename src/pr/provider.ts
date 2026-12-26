@@ -15,10 +15,10 @@ import {
   reviewDecision,
   reviewEvidenceProblems,
 } from "./evidence.js";
-import { capture, shepherdWorker } from "./process.js";
+import { type ShepherdSession, capture, shepherdWorker } from "./process.js";
 import { type Snapshot, isValidGitHubHost, isValidGitHubRepo, resolveGitHubHost } from "./types.js";
 
-export { isValidGitHubHost, isValidGitHubRepo, resolveGitHubHost };
+export { isValidGitHubRepo };
 
 const name = z
   .string()
@@ -337,17 +337,29 @@ export async function observe(
   {
     host = resolveGitHubHost(),
     requiredChecks = [],
-  }: { host?: string; requiredChecks?: readonly string[] } = {},
+    session,
+  }: { host?: string; requiredChecks?: readonly string[]; session?: ShepherdSession } = {},
 ): Promise<Snapshot> {
   if (!isValidGitHubRepo(repo) || !Number.isSafeInteger(pr) || pr < 1)
     throw new Error("Invalid repository or pull request number");
   signal.throwIfAborted();
-  const api = pathToFileURL(createRequire(import.meta.url).resolve("pulse-agent/engine")).href;
-  const raw = await capture("node", [shepherdWorker, api, `${repo}#${pr}`], signal, {
-    ...process.env,
-    GH_HOST: host,
-    GH_PROMPT_DISABLED: "1",
-  });
+  const prRef = `${repo}#${pr}`;
+  const raw = session
+    ? await session.query(prRef, signal)
+    : await capture(
+        "node",
+        [
+          shepherdWorker,
+          pathToFileURL(createRequire(import.meta.url).resolve("pulse-agent/engine")).href,
+          prRef,
+        ],
+        signal,
+        {
+          ...process.env,
+          GH_HOST: host,
+          GH_PROMPT_DISABLED: "1",
+        },
+      );
   signal.throwIfAborted();
   let value: unknown;
   try {

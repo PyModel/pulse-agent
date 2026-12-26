@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
+import { createHash } from "node:crypto";
 import { buildBatchPrompt } from "../drivers/prompt.js";
 import type { AgentDriver } from "../drivers/types.js";
 import { LocalExecutor } from "./executor.js";
@@ -13,6 +14,32 @@ interface JobExecutor {
 const ERROR_LOG_TAIL_CHARS = 4_000;
 // Bash can surface a child interruption as 128 + SIGHUP, SIGINT, SIGKILL or SIGTERM.
 const BLOCKED_EXIT_CODES = new Set([-1, 124, 126, 127, 129, 130, 137, 143]);
+// oxlint-disable-next-line no-control-regex
+const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+const TIMESTAMP_RE = /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g;
+const DURATION_RE = /\b\d+(?:\.\d+)?(?:ms|s)\b/g;
+
+function normalizeFailureLog(log: string): string {
+  return log
+    .slice(-ERROR_LOG_TAIL_CHARS)
+    .replace(ANSI_RE, "")
+    .replace(TIMESTAMP_RE, "<ts>")
+    .replace(DURATION_RE, "<dur>")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function computeFailureSignature(failed: [CIJob, string][]): string | null {
+  if (failed.length === 0) return null;
+  const parts: string[] = [];
+  let hasContent = false;
+  for (const [job, log] of [...failed].sort((a, b) => a[0].name.localeCompare(b[0].name))) {
+    const norm = normalizeFailureLog(log);
+    if (norm.length > 0) hasContent = true;
+    parts.push(`${job.name}:${norm}`);
+  }
+  return hasContent ? createHash("sha256").update(parts.join("\0")).digest("hex") : null;
+}
 
 function isBlockedFailure(er: ExecResult): boolean {
   return (
@@ -72,6 +99,7 @@ export class Runner {
   private appliedJobs: Set<string> = new Set();
   private invokedJobs: Set<string> = new Set();
   private executedAttempts: Map<string, number> = new Map();
+  private lastFailureSignature: string | null = null;
 
   constructor(
     repoRoot: string,
@@ -100,6 +128,7 @@ export class Runner {
       this.appliedJobs = new Set<string>();
       this.invokedJobs = new Set<string>();
       this.executedAttempts = new Map<string, number>();
+      this.lastFailureSignature = null;
       const runnable = this.partitionJobs(jobs, dryRun, results);
 
       if (runnable.length !== 0) {
@@ -170,6 +199,20 @@ export class Runner {
       this.markAborted(cancelled, results);
       return false;
     }
+
+    const sig = computeFailureSignature(failed);
+    if (sig !== null && sig === this.lastFailureSignature) {
+      this.emitFinished(passed);
+      this.escalateJobs(
+        failed,
+        attempt,
+        results,
+        "identical failure signature repeated across attempts",
+      );
+      this.markAborted(cancelled, results);
+      return false;
+    }
+    this.lastFailureSignature = sig;
 
     for (const [job, result] of passed) {
       this.cb.jobAttemptFinished?.(job.name, result);

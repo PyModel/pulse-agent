@@ -24,7 +24,7 @@ export const DoctorCheckSchema = z
   })
   .strict();
 
-export const DoctorAgentsSchema = z
+const DoctorAgentsSchema = z
   .object({
     available: z.array(z.string()),
     configured: z.array(z.string()),

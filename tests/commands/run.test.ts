@@ -7,7 +7,6 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runRunCommand } from "../../src/commands/run.js";
 import { RunReport } from "../../src/core/models.js";
-import { TuiState, buildStatusText } from "../../src/core/ui/state.js";
 
 function git(args: string, cwd: string) {
   execSync(`git ${args}`, {
@@ -278,8 +277,8 @@ lint:
       "jobs:\n  lint:\n    steps:\n      - run: echo ok\n",
     );
     const unknown = spawnSync(
-      "bun",
-      [resolve("src/cli.ts"), "run", "--unknown-flag", "--output", "json"],
+      process.execPath,
+      [resolve("dist/cli.js"), "run", "--unknown-flag", "--output", "json"],
       {
         encoding: "utf8",
         timeout: 10_000,
@@ -289,24 +288,24 @@ lint:
     expect(JSON.parse(unknown.stderr)).toMatchObject({ status: "error" });
 
     const sciNum = spawnSync(
-      "bun",
-      [resolve("src/cli.ts"), "run", "--repo", tmp, "--max-attempts", "1e2", "--output", "json"],
+      process.execPath,
+      [resolve("dist/cli.js"), "run", "--repo", tmp, "--max-attempts", "1e2", "--output", "json"],
       { encoding: "utf8", timeout: 10_000 },
     );
     expect(sciNum.status).toBe(2);
     expect(JSON.parse(sciNum.stderr)).toMatchObject({ status: "error" });
 
     const emptyDebounce = spawnSync(
-      "bun",
-      [resolve("src/cli.ts"), "run", "--repo", tmp, "--debounce", "", "--output", "json"],
+      process.execPath,
+      [resolve("dist/cli.js"), "run", "--repo", tmp, "--debounce", "", "--output", "json"],
       { encoding: "utf8", timeout: 10_000 },
     );
     expect(emptyDebounce.status).toBe(2);
 
     const agentAfterFixPath = spawnSync(
-      "bun",
+      process.execPath,
       [
-        resolve("src/cli.ts"),
+        resolve("dist/cli.js"),
         "run",
         "--dry-run",
         "--commit",
@@ -388,8 +387,8 @@ lint:
     writeFileSync(join(tmp, "dirty.txt"), "dirty\n");
 
     const res = spawnSync(
-      "bun",
-      [resolve("src/cli.ts"), "run", "--repo", tmp, "--jobs", "lint", "--max-attempts", "1"],
+      process.execPath,
+      [resolve("dist/cli.js"), "run", "--repo", tmp, "--jobs", "lint", "--max-attempts", "1"],
       { encoding: "utf8", timeout: 10_000 },
     );
     expect(res.status, res.stderr).toBe(0);
@@ -400,8 +399,7 @@ lint:
     expect(notices).toHaveLength(1);
   });
 
-  it("reports aborted TuiState runs accurately instead of showing all passed", () => {
-    const tui = new TuiState();
+  it("reports aborted RunReport runs accurately instead of showing all passed", () => {
     const report = new RunReport(
       [
         {
@@ -425,14 +423,8 @@ lint:
       ],
       "claude",
     );
-    tui.markDone(report, null, false, "run_failed");
-    expect(tui.state.lastReport?.overallStatus).toBe("failed");
-    expect(tui.state.lastReport?.aborted).toBe(1);
-    const allPassed =
-      tui.state.phase === "done" && tui.state.lastReport?.overallStatus === "passed";
-    expect(allPassed).toBe(false);
-    expect(buildStatusText(false, true, allPassed, tui.state.lastReport)).toBe(
-      "PULSE - Aborted (1 passed, 1 not run)",
-    );
+    expect(report.overallStatus).toBe("failed");
+    expect(report.jobs.filter((j) => j.status === "passed")).toHaveLength(1);
+    expect(report.jobs.filter((j) => j.status === "not_run")).toHaveLength(1);
   });
 });

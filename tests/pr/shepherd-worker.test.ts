@@ -15,7 +15,12 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { capture, shepherdWorker, waitForEvent } from "../../src/pr/process.js";
+import {
+  capture,
+  createShepherdSession,
+  shepherdWorker,
+  waitForEvent,
+} from "../../src/pr/process.js";
 import { redactDiagnostic, runShepherdWorker } from "../../src/pr/shepherd-worker.js";
 
 const execFileAsync = promisify(execFile);
@@ -465,5 +470,108 @@ exit 1
     expect(err.message).toContain("[redacted]");
     expect(err.message).not.toContain("ghp_0123456789abcdef012345");
     expect(statSync(ghPath).isFile()).toBe(true);
+  });
+
+  it("createShepherdSession reuses one warm isolated worker across ticks and cleans up on close and abort", async () => {
+    const apiPath = join(workDir, "warm-api.mjs");
+    const homeLog = join(workDir, "warm-home.txt");
+    writeFileSync(
+      apiPath,
+      `import { statSync, writeFileSync } from "node:fs";
+let inits = 0;
+let calls = 0;
+export function createPrShepherd(opts) {
+  inits += 1;
+  writeFileSync(${JSON.stringify(homeLog)}, opts.cwd);
+  return {
+    async status({ pr }) {
+      calls += 1;
+      return {
+        pr,
+        inits,
+        calls,
+        mode: statSync(opts.cwd).mode & 0o777,
+        homeIsolated: process.env.HOME === opts.cwd,
+        body: "stripped-body",
+      };
+    },
+  };
+}
+`,
+      "utf8",
+    );
+
+    const session = createShepherdSession(pathToFileURL(apiPath).href, {
+      PATH: process.env.PATH,
+      HOME: workDir,
+      TMPDIR: workDir,
+    });
+    const stop = new AbortController();
+    try {
+      const r1 = JSON.parse(await session.query("owner/repo#10", stop.signal)) as Record<
+        string,
+        unknown
+      >;
+      const r2 = JSON.parse(await session.query("owner/repo#10", stop.signal)) as Record<
+        string,
+        unknown
+      >;
+      const r3 = JSON.parse(await session.query("owner/repo#10", stop.signal)) as Record<
+        string,
+        unknown
+      >;
+      expect(r1).toEqual({
+        pr: "owner/repo#10",
+        inits: 1,
+        calls: 1,
+        mode: 0o700,
+        homeIsolated: true,
+      });
+      expect(r2.inits).toBe(1);
+      expect(r2.calls).toBe(2);
+      expect(r3.inits).toBe(1);
+      expect(r3.calls).toBe(3);
+    } finally {
+      session.close();
+    }
+    const warmHome = readFileSync(homeLog, "utf8").trim();
+    expect(warmHome).toBeTruthy();
+    await vi.waitFor(() => expect(existsSync(warmHome)).toBe(false), { timeout: 3000 });
+
+    // Hard abort during an in-flight session status call cleans up the isolated worker dir.
+    const hangApi = join(workDir, "hang-session-api.mjs");
+    const hangHomeFile = join(workDir, "hang-session-home.txt");
+    writeFileSync(
+      hangApi,
+      `import { writeFileSync } from "node:fs";
+export function createPrShepherd(opts) {
+  return {
+    status() {
+      writeFileSync(${JSON.stringify(hangHomeFile)}, opts.cwd);
+      return new Promise(() => {});
+    },
+  };
+}
+`,
+      "utf8",
+    );
+    const hangSession = createShepherdSession(pathToFileURL(hangApi).href, {
+      PATH: process.env.PATH,
+      HOME: workDir,
+      TMPDIR: workDir,
+    });
+    const abortCtrl = new AbortController();
+    const pending = hangSession.query("owner/repo#99", abortCtrl.signal);
+    try {
+      await vi.waitFor(() => expect(existsSync(hangHomeFile)).toBe(true), { timeout: 3000 });
+      const hangHome = readFileSync(hangHomeFile, "utf8").trim();
+      expect(existsSync(hangHome)).toBe(true);
+      abortCtrl.abort(new Error("abort warm session"));
+      await expect(pending).rejects.toThrow("abort warm session");
+      await vi.waitFor(() => expect(existsSync(hangHome)).toBe(false), { timeout: 3000 });
+    } finally {
+      hangSession.close();
+      await pending.catch(() => {});
+    }
   });
 });

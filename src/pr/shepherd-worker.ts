@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-// Typed worker entrypoint for read-only PR Shepherd status queries.
-// Runs in an isolated child process so POSIX process-group SIGKILL interrupts hung network waits.
+// Isolated PR Shepherd status worker (one-shot CLI and persistent `--session` NDJSON mode).
 // Self-contained (node:* imports only) so Node 24 can execute src/pr/shepherd-worker.ts directly.
 import { chmodSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REDACTED_KEYS = new Set([
@@ -14,7 +14,6 @@ const REDACTED_KEYS = new Set([
   "summaryText",
   "humanMessage",
 ]);
-
 const MAX_DIAGNOSTIC_CHARS = 500;
 const PEM_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
@@ -30,7 +29,7 @@ const SENSITIVE_ENV_KEY_RE =
   /(?:token|password|passwd|secret|api_?key|private_?key|access_?key|credential|auth(?:_?config)?|_key)$|^(?:database|redis|postgres(?:ql)?|mysql|mongodb|amqp)_url$/i;
 
 export interface ShepherdApiModule {
-  createPrShepherd(options: { transport: "graphql"; cwd?: string }): {
+  createPrShepherd(options: { transport: "graphql" | "auto"; cwd?: string }): {
     status(
       input: { pr: string; reportResolvedThreadsSeparately: boolean },
       worker?: { ghAuthHome: string },
@@ -46,54 +45,23 @@ interface ShepherdErrorLike {
   rateLimit?: { remaining?: unknown; resetAt?: unknown };
 }
 
-function normalizeExitCode(value: unknown): number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 70;
-}
-
-function normalizePositiveFinite(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-}
-
-function skipOsc(text: string, start: number): number {
-  let i = start;
-  while (i < text.length) {
-    const c = text.charCodeAt(i);
-    if (c === 0x07) return i + 1;
-    if (c === 0x1b && text.charCodeAt(i + 1) === 0x5c) return i + 2;
-    i++;
-  }
-  return text.length;
-}
-
-function skipCsi(text: string, start: number): number {
-  let i = start;
-  while (i < text.length && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x3f) i++;
-  while (i < text.length && text.charCodeAt(i) >= 0x20 && text.charCodeAt(i) <= 0x2f) i++;
-  if (i < text.length && text.charCodeAt(i) >= 0x40 && text.charCodeAt(i) <= 0x7e) return i + 1;
-  return i;
-}
-
-function skipEscape(text: string, escIndex: number): number {
-  const next = text.charCodeAt(escIndex + 1);
-  if (next === 0x5b) return skipCsi(text, escIndex + 2);
-  if (next === 0x5d) return skipOsc(text, escIndex + 2);
-  return escIndex + (next >= 0x30 && next <= 0x7e ? 2 : 1);
-}
+const normalizeExitCode = (value: unknown): number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 70;
+const normalizePositiveFinite = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 
 function stripControlChars(text: string): string {
-  const out: string[] = [];
-  let i = 0;
-  while (i < text.length) {
-    const c = text.charCodeAt(i);
-    if (c === 0x1b) {
-      i = skipEscape(text, i);
-      continue;
-    }
-    if (c === 0x0a || c === 0x0d || c === 0x09) out.push(" ");
-    else if (c >= 0x20 && c !== 0x7f) out.push(text[i] ?? "");
-    i++;
-  }
-  return out.join("");
+  const esc = String.fromCharCode(0x1b);
+  const bel = String.fromCharCode(0x07);
+  return (
+    text
+      .replace(new RegExp(`${esc}\\][^${bel}${esc}]*(?:${bel}|${esc}\\\\|$)`, "g"), "")
+      .replace(new RegExp(`${esc}\\[[0-?]*[ -/]*[@-~]`, "g"), "")
+      .replace(new RegExp(`${esc}[ -~]`, "g"), "")
+      .replace(/[\r\n\t]/g, " ")
+      // oxlint-disable-next-line no-control-regex
+      .replace(/[\x00-\x1f\x7f]/g, "")
+  );
 }
 
 export function redactDiagnostic(text: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -112,15 +80,15 @@ export function redactDiagnostic(text: string, env: NodeJS.ProcessEnv = process.
   return result.replace(/\s+/g, " ").trim().slice(0, MAX_DIAGNOSTIC_CHARS);
 }
 
-function restoreEnv(key: string, previous: string | undefined): void {
-  if (previous === undefined) Reflect.deleteProperty(process.env, key);
-  else process.env[key] = previous;
-}
+const restoreEnv = (key: string, prev: string | undefined) => {
+  if (prev === undefined) Reflect.deleteProperty(process.env, key);
+  else process.env[key] = prev;
+};
 
-function resolveImportSpecifier(apiUrl: string): string {
-  if (apiUrl.startsWith("file:") || apiUrl.startsWith("data:")) return apiUrl;
-  return pathToFileURL(resolve(apiUrl)).href;
-}
+const resolveImportSpecifier = (apiUrl: string): string =>
+  apiUrl.startsWith("file:") || apiUrl.startsWith("data:")
+    ? apiUrl
+    : pathToFileURL(resolve(apiUrl)).href;
 
 function formatErrorPayload(err: unknown): string {
   const error = err as ShepherdErrorLike | null;
@@ -148,59 +116,107 @@ function formatErrorPayload(err: unknown): string {
   });
 }
 
-export async function runShepherdWorker(apiUrl: string, prRef: string): Promise<string> {
-  const specifier = resolveImportSpecifier(apiUrl);
+async function openIsolatedShepherd(apiUrl: string) {
   const prevCwd = process.cwd();
   const prevHome = process.env.HOME;
   const prevXdg = process.env.XDG_CONFIG_HOME;
   const prevGhConfigDir = process.env.GH_CONFIG_DIR;
+  const prevStateDir = process.env.PR_SHEPHERD_STATE_DIR;
   const emptyDir = mkdtempSync(join(realpathSync(tmpdir()), "pulse-shepherd-"));
   chmodSync(emptyDir, 0o700);
-  try {
-    // Preserve gh CLI auth config before isolating HOME so `gh auth token` still works
-    // when neither GH_TOKEN nor GITHUB_TOKEN is set.
-    if (!prevGhConfigDir) {
-      if (prevXdg) process.env.GH_CONFIG_DIR = join(prevXdg, "gh");
-      else if (prevHome) process.env.GH_CONFIG_DIR = join(prevHome, ".config", "gh");
-    }
-    process.env.HOME = emptyDir;
-    process.env.XDG_CONFIG_HOME = join(emptyDir, ".config");
-    process.chdir(emptyDir);
 
-    const mod = (await import(specifier)) as ShepherdApiModule;
-    // macOS Keychain needs the original home only in the gh auth token subprocess.
-    const worker =
-      process.platform === "darwin" && prevHome && isAbsolute(prevHome)
-        ? { ghAuthHome: prevHome }
-        : undefined;
-    const result = await mod
-      .createPrShepherd({ transport: "graphql", cwd: emptyDir })
-      .status({ pr: prRef, reportResolvedThreadsSeparately: true }, worker);
-    return JSON.stringify(result, (key, value) => (REDACTED_KEYS.has(key) ? undefined : value));
-  } catch (err) {
-    return formatErrorPayload(err);
-  } finally {
+  if (!prevGhConfigDir) {
+    if (prevXdg) process.env.GH_CONFIG_DIR = join(prevXdg, "gh");
+    else if (prevHome) process.env.GH_CONFIG_DIR = join(prevHome, ".config", "gh");
+  }
+  process.env.HOME = emptyDir;
+  process.env.XDG_CONFIG_HOME = join(emptyDir, ".config");
+  if (!prevStateDir) process.env.PR_SHEPHERD_STATE_DIR = join(emptyDir, ".state");
+  process.chdir(emptyDir);
+
+  const worker =
+    process.platform === "darwin" && prevHome && isAbsolute(prevHome)
+      ? { ghAuthHome: prevHome }
+      : undefined;
+
+  let client: ReturnType<ShepherdApiModule["createPrShepherd"]> | null = null;
+  const query = async (prRef: string): Promise<string> => {
+    try {
+      if (!client) {
+        const mod = (await import(resolveImportSpecifier(apiUrl))) as ShepherdApiModule;
+        client = mod.createPrShepherd({ transport: "graphql", cwd: emptyDir });
+      }
+      const result = await client.status(
+        { pr: prRef, reportResolvedThreadsSeparately: true },
+        worker,
+      );
+      return JSON.stringify(result, (key, value) => (REDACTED_KEYS.has(key) ? undefined : value));
+    } catch (err) {
+      return formatErrorPayload(err);
+    }
+  };
+
+  const close = () => {
     try {
       process.chdir(prevCwd);
     } catch {
-      // Best-effort restore if previous working directory was removed.
+      // Best-effort restore.
     }
     restoreEnv("HOME", prevHome);
     restoreEnv("XDG_CONFIG_HOME", prevXdg);
     restoreEnv("GH_CONFIG_DIR", prevGhConfigDir);
+    restoreEnv("PR_SHEPHERD_STATE_DIR", prevStateDir);
     rmSync(emptyDir, { recursive: true, force: true });
+  };
+
+  return { query, close };
+}
+
+export async function runShepherdWorker(apiUrl: string, prRef: string): Promise<string> {
+  const session = await openIsolatedShepherd(apiUrl);
+  try {
+    return await session.query(prRef);
+  } finally {
+    session.close();
+  }
+}
+
+async function runSessionLoop(apiUrl: string): Promise<void> {
+  const session = await openIsolatedShepherd(apiUrl);
+  const rl = createInterface({ input: process.stdin });
+  try {
+    for await (const line of rl) {
+      if (!line.trim()) continue;
+      let req: { id?: number | string; pr?: string };
+      try {
+        req = JSON.parse(line) as { id?: number | string; pr?: string };
+      } catch {
+        continue;
+      }
+      const payload =
+        typeof req.pr === "string" && req.pr
+          ? await session.query(req.pr)
+          : formatErrorPayload(new Error("Missing pr reference"));
+      process.stdout.write(`${JSON.stringify({ id: req.id ?? 0, payload })}\n`);
+    }
+  } finally {
+    rl.close();
+    session.close();
   }
 }
 
 async function runCli(): Promise<void> {
+  if (process.argv[2] === "--session" && process.argv[3]) {
+    await runSessionLoop(process.argv[3]);
+    return;
+  }
   const apiUrl = process.argv[2];
   const prRef = process.argv[3];
   if (!apiUrl || !prRef) {
     process.stderr.write("Usage: shepherd-worker <api-url> <owner/repo#pr>\n");
     process.exit(2);
   }
-  const output = await runShepherdWorker(apiUrl, prRef);
-  process.stdout.write(output);
+  process.stdout.write(await runShepherdWorker(apiUrl, prRef));
 }
 
 function isDirectEntry(): boolean {

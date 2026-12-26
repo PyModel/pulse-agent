@@ -23,38 +23,14 @@ import { evaluateOfflineGate } from "../pr/gate.js";
 import { monitorPr } from "../pr/monitor.js";
 import { type StewardProgressEvent, isValidGitHubRepo, resolveGitHubHost } from "../pr/types.js";
 import { redact } from "../util.js";
+import {
+  bindSignalAbort,
+  collectRepeatable,
+  parseNonNegativeNumber,
+  parsePositiveInt,
+} from "./cli-util.js";
 
-const STRICT_NON_NEGATIVE_NUM_RE = /^\d+(?:\.\d+)?$/;
-const STRICT_POSITIVE_INT_RE = /^\d+$/;
-
-function parseNonNegativeNumber(val: string, flag: string): number {
-  const trimmed = val.trim();
-  if (!STRICT_NON_NEGATIVE_NUM_RE.test(trimmed)) {
-    throw new InputError([`Expected ${flag} to be a non-negative number`]);
-  }
-  const n = Number(trimmed);
-  if (!Number.isFinite(n) || n < 0) {
-    throw new InputError([`Expected ${flag} to be a non-negative number`]);
-  }
-  return n;
-}
-
-function parsePositiveInt(val: string, flag: string): number {
-  const trimmed = val.trim();
-  if (!STRICT_POSITIVE_INT_RE.test(trimmed)) {
-    throw new InputError([`Expected ${flag} to be a positive integer`]);
-  }
-  const n = Number(trimmed);
-  if (!Number.isSafeInteger(n) || n <= 0) {
-    throw new InputError([`Expected ${flag} to be a positive integer`]);
-  }
-  return n;
-}
-
-function collectRepeatable(val: string, prev: string[]): string[] {
-  prev.push(val);
-  return prev;
-}
+const inputErr = (msg: string) => new InputError([msg]);
 
 function requireExistingDir(rawDir: string, flag: string): string {
   const dir = resolve(rawDir);
@@ -66,19 +42,8 @@ function requireExistingDir(rawDir: string, flag: string): string {
 
 async function supervised(work: (signal: AbortSignal) => Promise<number>) {
   const controller = new AbortController();
-  const handlers = (
-    [
-      ["SIGINT", 130],
-      ["SIGTERM", 143],
-      ["SIGHUP", 129],
-    ] as const
-  ).map(([sig, code]) => {
-    const abort = () => {
-      process.exitCode = code;
-      controller.abort(new Error(sig));
-    };
-    process.on(sig, abort);
-    return () => process.off(sig, abort);
+  const { unbind } = bindSignalAbort(controller, (_sig, code) => {
+    process.exitCode = code;
   });
   try {
     const code = await work(controller.signal);
@@ -93,7 +58,7 @@ async function supervised(work: (signal: AbortSignal) => Promise<number>) {
     );
     if (!controller.signal.aborted) process.exitCode = 2;
   } finally {
-    for (const remove of handlers) remove();
+    unbind();
   }
 }
 
@@ -252,12 +217,12 @@ function registerGateSubcommands(program: Command): void {
     .option("--until <when>", "End timestamp")
     .option("--outcomes <path>", "Path to outcomes JSONL ledger")
     .option("--max-per-1000 <n>", "Maximum reverts per 1,000 merges", (v) =>
-      parseNonNegativeNumber(v, "--max-per-1000"),
+      parseNonNegativeNumber(v, "--max-per-1000", inputErr),
     )
     .option(
       "--min-merges <n>",
       "Minimum merges before judging rate",
-      (v) => parsePositiveInt(v, "--min-merges"),
+      (v) => parsePositiveInt(v, "--min-merges", inputErr),
       1,
     )
     .action((opts) =>
@@ -387,7 +352,7 @@ export function registerPr(program: Command) {
     .option(
       "--wait <seconds>",
       "Bound the CI wait including final confirmation",
-      (v) => parseNonNegativeNumber(v, "--wait"),
+      (v) => parseNonNegativeNumber(v, "--wait", inputErr),
       0,
     )
     .option("--expect-head <sha>", "Stop as stale if the PR head differs from this commit")

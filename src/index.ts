@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 export { VERSION } from "./version.js";
+export { type RunProcessOptions, type RunProcessResult, runProcess } from "./core/executor.js";
 export type {
   CIJob,
   CommitPushReason,

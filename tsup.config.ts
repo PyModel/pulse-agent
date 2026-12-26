@@ -15,7 +15,7 @@ const shared = {
   clean: false,
   splitting: true,
   shims: true,
-  external: ["@opentui/core", "#engine-cli"],
+  external: ["#engine-cli"],
   define: {
     __PULSE_VERSION__: JSON.stringify(pkg.version),
     __PULSE_SKILL__: JSON.stringify(
@@ -44,6 +44,5 @@ export default defineConfig([
       index: "src/index.ts",
       "shepherd-worker": "src/pr/shepherd-worker.ts",
     },
-    dts: { entry: "src/index.ts" },
   },
 ]);

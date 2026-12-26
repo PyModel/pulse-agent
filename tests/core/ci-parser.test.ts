@@ -684,6 +684,65 @@ jobs:
       const selected = applyFilter(jobs, { only: ["lint"] });
       expect(selected.filter((j) => !j.skipReason).map((j) => j.name)).toEqual(["lint"]);
     });
+
+    it("supports hardened timeout-minutes, actions/checkout persist-credentials: false, and host-matched actions/setup-node", () => {
+      const hostMajor = process.versions.node.split(".")[0];
+      mkdirSync(join(tmp, ".github", "workflows"), { recursive: true });
+      writeFileSync(
+        join(tmp, ".github", "workflows", "hardened.yml"),
+        `
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "${hostMajor}.0.0"
+          package-manager-cache: false
+      - timeout-minutes: 3
+        run: echo ok
+  bad_node:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "16"
+      - run: echo mismatch
+  bad_checkout:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: evil/other
+      - run: echo bad
+  bad_timeout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 0
+    steps:
+      - run: echo bad
+`,
+      );
+      const jobs = parseCIConfig(tmp, "github");
+      const verify = jobs.find((j) => j.name === "verify");
+      expect(verify?.skipReason).toBeNull();
+      expect(verify?.timeoutSeconds).toBe(900);
+      expect(verify?.stepTimeouts).toEqual([180]);
+      expect(jobs.find((j) => j.name === "bad_node")?.skipReason).toContain("Unsupported Node.js");
+      expect(jobs.find((j) => j.name === "bad_checkout")?.skipReason).toContain("uses");
+      expect(jobs.find((j) => j.name === "bad_timeout")?.skipReason).toContain("timeout-minutes");
+
+      // Self-host check against pulse-agent's own hardened .github/workflows/ci.yml
+      const selfJobs = parseCIConfig(process.cwd(), "github");
+      expect(selfJobs.length).toBeGreaterThanOrEqual(1);
+      expect(selfJobs.every((j) => j.skipReason === null)).toBe(true);
+    });
   });
 
   describe("Bitbucket Pipelines", () => {

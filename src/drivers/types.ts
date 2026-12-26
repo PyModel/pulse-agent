@@ -5,6 +5,9 @@ import type { FixContext, FixOutcome } from "../core/models.js";
 /** How the prompt text is passed to a CLI agent process. */
 export type AgentPromptMode = "arg" | "stdin";
 
+/** Transport protocol used to communicate with the coding agent. */
+export type AgentProtocol = "cli" | "acp";
+
 /** Output stream parser used while an agent driver executes. */
 export type AgentOutputParser = "plain" | "claude-stream-json";
 
@@ -38,10 +41,11 @@ export interface FixOptions {
   retryDiff?: string;
 }
 
-/** Declarative specification for any CLI coding agent backend. */
+/** Declarative specification for any CLI or ACP coding agent backend. */
 export interface AgentDriverSpec {
   name: string;
   binary: string;
+  protocol?: AgentProtocol;
   fixArgs: string[];
   readOnlyArgs: string[];
   promptMode?: AgentPromptMode;
@@ -54,7 +58,7 @@ export interface AgentDriverSpec {
   modelFlag?: string;
 }
 
-/** Contract that every agent backend (built-in or custom CLI) must implement. */
+/** Contract that every agent backend (built-in, custom CLI, or ACP) must implement. */
 export interface AgentDriver {
   name: string;
   onOutput: ((log: string) => void) | null;

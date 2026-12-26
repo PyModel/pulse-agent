@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { strict as assert } from "node:assert";
-import { runProcess } from "../../src/core/executor.js";
+import { runProcess } from "../../dist/index.js";
 
 async function cancelTree() {
   const controller = new AbortController();
@@ -22,7 +22,7 @@ async function cancelTree() {
       try {
         process.kill(id, 0);
       } catch (e) {
-        assert.equal((e as NodeJS.ErrnoException).code, "ESRCH");
+        assert.equal(e.code, "ESRCH");
         break;
       }
       assert.ok(performance.now() < deadline, "process still active after cancellation");
@@ -30,9 +30,11 @@ async function cancelTree() {
     }
   }
 }
+
 const start = performance.now();
-for (let batch = 0; batch < 250; batch++)
+for (let batch = 0; batch < 250; batch++) {
   await Promise.all(Array.from({ length: 4 }, () => cancelTree()));
+}
 console.log(
   JSON.stringify({
     cancelledTrees: 1000,

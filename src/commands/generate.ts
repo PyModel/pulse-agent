@@ -17,6 +17,7 @@ import { analyzeRepo, repoContextSummary } from "../core/repo-context.js";
 import { editEnvironment } from "../drivers/process.js";
 import { listBuiltinAgents, resolveReadOnlyInvocation } from "../drivers/registry.js";
 import { redact, which } from "../util.js";
+import { bindSignalAbort } from "./cli-util.js";
 
 export interface GenerateOptions {
   agent: string;
@@ -290,30 +291,24 @@ export async function runGenerateCommand(opts: GenerateOptions): Promise<number>
   }
   if (opts.signal?.aborted) return 130;
   const controller = new AbortController();
-  let interrupted: number | undefined;
-  const cancel = (code: number) => {
-    interrupted ??= code;
-    controller.abort();
+  let externalAborted = false;
+  const onExternal = () => {
+    externalAborted = true;
+    controller.abort(new Error("SIGINT"));
   };
-  const onAbort = () => cancel(130);
-  const onTerm = () => cancel(143);
-  const onHangup = () => cancel(129);
-  opts.signal?.addEventListener("abort", onAbort, { once: true });
-  process.on("SIGINT", onAbort);
-  process.on("SIGTERM", onTerm);
-  process.on("SIGHUP", onHangup);
+  opts.signal?.addEventListener("abort", onExternal, { once: true });
+  const { getSignalCode, unbind } = bindSignalAbort(controller);
   try {
     return await generate(opts, realpathSync(repoRoot), setup.config, controller.signal);
   } catch (error) {
-    if (interrupted !== undefined && error === controller.signal.reason) return interrupted;
+    const code = getSignalCode() ?? (externalAborted ? 130 : undefined);
+    if (code !== undefined && error === controller.signal.reason) return code;
     const detail =
       error instanceof YAMLParseError ? "Invalid CI YAML from generator" : redact(String(error));
     emitCommandError(opts.output, `Generation failed: ${detail}`);
     return 1;
   } finally {
-    process.off("SIGINT", onAbort);
-    process.off("SIGTERM", onTerm);
-    process.off("SIGHUP", onHangup);
-    opts.signal?.removeEventListener("abort", onAbort);
+    unbind();
+    opts.signal?.removeEventListener("abort", onExternal);
   }
 }

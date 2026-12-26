@@ -5,7 +5,7 @@ import type { PulseConfig } from "../core/config.js";
 import { isPathInsideRoot, resolveRealPathLexical } from "../core/fs-guard.js";
 import { type RunSnapshot, type VerifiedFiles, captureFiles, commit, push } from "../core/git.js";
 import type { CIJob, CommitPushReason, RunReport } from "../core/models.js";
-import { isCommittable } from "../core/models.js";
+import { isCommittable, serializeJobResult } from "../core/models.js";
 import {
   PROTOCOL_SCHEMA_VERSION,
   RunDryRunOutputSchema,
@@ -110,7 +110,7 @@ export function resolveOptions(opts: RunOptions, cfg: PulseConfig | null): Resol
   };
 }
 
-export function validateFixPath(repoRoot: string, rawPath: string): string | null {
+function validateFixPath(repoRoot: string, rawPath: string): string | null {
   if (!rawPath || rawPath.trim() !== rawPath || /[\0\r\n]/.test(rawPath)) {
     return `Invalid --fix-path value: ${JSON.stringify(rawPath)}`;
   }
@@ -278,17 +278,7 @@ export function buildReportPayload(report: RunReport, result: CommitPushResult) 
     schema_version: PROTOCOL_SCHEMA_VERSION,
     agent: report.agent,
     overall_status: report.overallStatus,
-    jobs: report.jobs.map((j) => ({
-      name: j.name,
-      status: j.status,
-      attempts: j.attempts,
-      driver: j.driver,
-      skip_reason: j.skipReason,
-      error_log: j.errorLog,
-      files_modified: j.filesModified,
-      ...(j.durationSeconds !== undefined ? { duration_seconds: j.durationSeconds } : {}),
-      ...(j.exitCode !== undefined ? { exit_code: j.exitCode } : {}),
-    })),
+    jobs: report.jobs.map(serializeJobResult),
     delivery: result,
     ...(report.durationSeconds !== undefined ? { duration_seconds: report.durationSeconds } : {}),
   };
@@ -316,19 +306,7 @@ export function createNdjsonCallback(): RunnerCallback {
         schema_version: PROTOCOL_SCHEMA_VERSION,
         type: "job_finish",
         timestamp: new Date().toISOString(),
-        job: {
-          name: result.name,
-          status: result.status,
-          attempts: result.attempts,
-          driver: result.driver,
-          skip_reason: result.skipReason,
-          error_log: result.errorLog,
-          files_modified: result.filesModified,
-          ...(result.durationSeconds !== undefined
-            ? { duration_seconds: result.durationSeconds }
-            : {}),
-          ...(result.exitCode !== undefined ? { exit_code: result.exitCode } : {}),
-        },
+        job: serializeJobResult(result),
       });
     },
     driverStarted(jobName, driverName) {
@@ -358,7 +336,7 @@ export function printUncommittedNotice(): void {
   );
 }
 
-export function serializeDryRunJobs(jobs: CIJob[]) {
+function serializeDryRunJobs(jobs: CIJob[]) {
   return jobs.map((j) => ({
     name: j.name,
     stage: j.stage,

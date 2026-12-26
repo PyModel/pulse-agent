@@ -706,6 +706,28 @@ describe("repair requires a failed command", () => {
     expect(driver.calls).toHaveLength(0);
     expect(report.jobs[0]).toMatchObject({ status: "not_run", skipReason: "aborted" });
   });
+
+  it("halts immediately when consecutive attempts produce an identical normalized failure signature", async () => {
+    const exec = new StubExecutor();
+    exec.results.set("lint", [
+      execResult({
+        log: "\x1b[31mError: missing export foo\x1b[0m at 2026-01-01T10:00:00Z (120ms)",
+        exitCode: 1,
+      }),
+      execResult({
+        log: "\x1b[31mError: missing export foo\x1b[0m at 2026-01-01T10:01:05Z (480ms)",
+        exitCode: 1,
+      }),
+      execResult({ log: "should never run", exitCode: 1 }),
+    ]);
+    const drv = new StubDriver();
+    const report = await runner(drv, exec, { maxAttempts: 4 }).run([job("lint")]);
+    expect(report.jobs[0]?.status).toBe("escalated");
+    expect(report.jobs[0]?.attempts).toBe(2);
+    expect(report.jobs[0]?.errorLog).toContain("identical failure signature");
+    expect(drv.calls).toHaveLength(1);
+    expect(exec.calls.get("lint")).toBe(2);
+  });
 });
 
 it.each(["HUP", "INT", "KILL", "TERM"])(

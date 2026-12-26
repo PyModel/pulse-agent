@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 import { runProcess } from "../core/executor.js";
 
-export const SHA_RE = /^[0-9a-f]{40}$/;
-export const SIGNAL_STATES = ["pass", "fail", "pending", "not_run"] as const;
-export const BASE_SIGNALS = ["tests", "review", "security", "scope"] as const;
-export const REVIEW_SIGNALS = ["review", "second_review"] as const;
-export const NEVER_WAIVED = ["tests", "scope"] as const;
+const SHA_RE = /^[0-9a-f]{40}$/;
+const SIGNAL_STATES = ["pass", "fail", "pending", "not_run"] as const;
+const BASE_SIGNALS = ["tests", "review", "security", "scope"] as const;
+const REVIEW_SIGNALS = ["review", "second_review"] as const;
+const NEVER_WAIVED = ["tests", "scope"] as const;
 export const REQUIRED_FLOORS = [
   "billing",
   "user_data",
@@ -15,8 +15,8 @@ export const REQUIRED_FLOORS = [
   "compliance",
   "policy",
 ] as const;
-export const REQUIRED_CLASSIFIERS = ["risk", "architecture", "decisions"] as const;
-export const DEFAULT_SHORT_SEAT_SIGNALS = ["second_review"] as const;
+const REQUIRED_CLASSIFIERS = ["risk", "architecture", "decisions"] as const;
+const DEFAULT_SHORT_SEAT_SIGNALS = ["second_review"] as const;
 export const OUTCOME_KINDS = [
   "incident",
   "user_issue",
@@ -32,7 +32,6 @@ export const GIT_TIMEOUT_SECONDS = 120;
 
 export class InputError extends Error {
   readonly problems: string[];
-
   constructor(problems: string[]) {
     super(problems.join("; "));
     this.name = "InputError";
@@ -65,7 +64,7 @@ export interface VerifiedGateVerdict extends GateVerdict {
   session_approvals: string[];
 }
 
-export interface PrReviewState {
+interface PrReviewState {
   author?: { login?: string | null } | null;
   state?: string | null;
   commit?: { oid?: string | null } | null;
@@ -86,246 +85,205 @@ export interface OutcomeRow {
   [key: string]: unknown;
 }
 
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+export const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
 
-function isStrList(value: unknown, allowEmpty = true): value is string[] {
-  if (!Array.isArray(value) || !value.every((v) => typeof v === "string" && v.length > 0)) {
-    return false;
-  }
-  return allowEmpty || value.length > 0;
-}
+const isStrList = (v: unknown, allowEmpty = true): v is string[] =>
+  Array.isArray(v) &&
+  v.every((x) => typeof x === "string" && x.length > 0) &&
+  (allowEmpty || v.length > 0);
 
-function normalizeHandle(handle: string): string {
-  return handle.replace(/^@+/, "").toLowerCase();
-}
+const isSha = (v: unknown): v is string => typeof v === "string" && SHA_RE.test(v);
+const normHandle = (h: string) => h.replace(/^@+/, "").toLowerCase();
 
-function checkFloors(floors: unknown, problems: string[]): void {
-  if (!Array.isArray(floors)) {
-    problems.push("floors: must be a list");
-    return;
-  }
+function checkFloors(floors: unknown, out: string[]): void {
+  if (!Array.isArray(floors)) return void out.push("floors: must be a list");
   const seen = new Set<string>();
-  for (let i = 0; i < floors.length; i++) {
-    const floor = floors[i];
-    if (!isPlainObject(floor)) {
-      problems.push(`floors[${i}]: must be an object`);
-      continue;
-    }
-    const kind = floor.kind;
-    if (typeof kind !== "string" || !kind) {
-      problems.push(`floors[${i}].kind: must be a non-empty string`);
-      continue;
-    }
-    if (seen.has(kind)) problems.push(`floors: kind ${kind} answered twice`);
-    seen.add(kind);
-    if (floor.class !== 1 && floor.class !== 2) {
-      problems.push(`floors[${kind}].class: must be 1 or 2`);
-    }
-    if (typeof floor.hit !== "boolean") {
-      problems.push(`floors[${kind}].hit: must be true or false`);
-    }
-    if (floor.why !== undefined && typeof floor.why !== "string") {
-      problems.push(`floors[${kind}].why: must be a string`);
-    }
-  }
-  for (const kind of REQUIRED_FLOORS) {
-    if (!seen.has(kind)) problems.push(`floors: built-in kind ${kind} has no answer`);
-  }
+  floors.forEach((f, i) => {
+    if (!isPlainObject(f)) return void out.push(`floors[${i}]: must be an object`);
+    if (typeof f.kind !== "string" || !f.kind)
+      return void out.push(`floors[${i}].kind: must be a non-empty string`);
+    if (seen.has(f.kind)) out.push(`floors: kind ${f.kind} answered twice`);
+    seen.add(f.kind);
+    if (f.class !== 1 && f.class !== 2) out.push(`floors[${f.kind}].class: must be 1 or 2`);
+    if (typeof f.hit !== "boolean") out.push(`floors[${f.kind}].hit: must be true or false`);
+    if (f.why !== undefined && typeof f.why !== "string")
+      out.push(`floors[${f.kind}].why: must be a string`);
+  });
+  for (const k of REQUIRED_FLOORS)
+    if (!seen.has(k)) out.push(`floors: built-in kind ${k} has no answer`);
 }
 
-function checkClassifiers(classifiers: unknown, problems: string[]): void {
-  if (!isPlainObject(classifiers)) {
-    problems.push("classifiers: must be an object");
-    return;
-  }
+function checkClassifiers(classifiers: unknown, out: string[]): void {
+  if (!isPlainObject(classifiers)) return void out.push("classifiers: must be an object");
   for (const name of REQUIRED_CLASSIFIERS) {
-    if (!Object.hasOwn(classifiers, name)) {
-      problems.push(`classifiers: ${name} has no answer`);
-    }
+    if (!Object.hasOwn(classifiers, name)) out.push(`classifiers: ${name} has no answer`);
   }
-  for (const [name, answer] of Object.entries(classifiers)) {
-    if (!isPlainObject(answer) || typeof answer.needs_human !== "boolean") {
-      problems.push(`classifiers[${name}].needs_human: must be true or false`);
+  for (const [name, a] of Object.entries(classifiers)) {
+    if (!isPlainObject(a) || typeof a.needs_human !== "boolean") {
+      out.push(`classifiers[${name}].needs_human: must be true or false`);
       continue;
     }
-    const humans = answer.humans === undefined ? 1 : answer.humans;
-    if (humans !== 1 && humans !== 2) {
-      problems.push(`classifiers[${name}].humans: must be 1 or 2`);
-    }
-    if (answer.why !== undefined && typeof answer.why !== "string") {
-      problems.push(`classifiers[${name}].why: must be a string`);
-    }
+    const humans = a.humans === undefined ? 1 : a.humans;
+    if (humans !== 1 && humans !== 2) out.push(`classifiers[${name}].humans: must be 1 or 2`);
+    if (a.why !== undefined && typeof a.why !== "string")
+      out.push(`classifiers[${name}].why: must be a string`);
   }
 }
 
-function checkSignals(signals: unknown, problems: string[]): void {
-  if (!isPlainObject(signals)) {
-    problems.push("signals: must be an object");
-    return;
-  }
-  for (const [name, signal] of Object.entries(signals)) {
-    if (!isPlainObject(signal)) {
-      problems.push(`signals[${name}]: must be an object`);
+function checkSignals(signals: unknown, out: string[]): void {
+  if (!isPlainObject(signals)) return void out.push("signals: must be an object");
+  for (const [name, s] of Object.entries(signals)) {
+    if (!isPlainObject(s)) {
+      out.push(`signals[${name}]: must be an object`);
       continue;
     }
-    const state = signal.state;
-    if (typeof state !== "string" || !(SIGNAL_STATES as readonly string[]).includes(state)) {
-      problems.push(`signals[${name}].state: must be one of ${SIGNAL_STATES.join(", ")}`);
+    if (typeof s.state !== "string" || !(SIGNAL_STATES as readonly string[]).includes(s.state)) {
+      out.push(`signals[${name}].state: must be one of ${SIGNAL_STATES.join(", ")}`);
     }
-    const sha = signal.sha;
-    if (state === "pass" && !(typeof sha === "string" && SHA_RE.test(sha))) {
-      problems.push(`signals[${name}].sha: a pass must name the 40-hex SHA it ran on`);
+    if (s.state === "pass" && !isSha(s.sha)) {
+      out.push(`signals[${name}].sha: a pass must name the 40-hex SHA it ran on`);
     }
-    const mustFix = signal.open_must_fix;
+    const mf = s.open_must_fix;
     if (
-      mustFix !== undefined &&
-      mustFix !== null &&
-      (typeof mustFix !== "number" || !Number.isInteger(mustFix) || mustFix < 0)
+      mf !== undefined &&
+      mf !== null &&
+      (typeof mf !== "number" || !Number.isInteger(mf) || mf < 0)
     ) {
-      problems.push(`signals[${name}].open_must_fix: must be a count`);
+      out.push(`signals[${name}].open_must_fix: must be a count`);
     }
   }
 }
 
-function checkApprovals(approvals: unknown, problems: string[]): void {
-  if (!Array.isArray(approvals)) {
-    problems.push("approvals: must be a list");
-    return;
-  }
-  for (let i = 0; i < approvals.length; i++) {
-    const approval = approvals[i];
-    if (!isPlainObject(approval)) {
-      problems.push(`approvals[${i}]: must be an object`);
-      continue;
-    }
-    if (typeof approval.human !== "string" || !approval.human) {
-      problems.push(`approvals[${i}].human: must be a non-empty string`);
-    }
-    const sha = approval.sha;
-    if (!(typeof sha === "string" && SHA_RE.test(sha))) {
-      problems.push(`approvals[${i}].sha: must be the 40-hex SHA the approval was given on`);
-    }
-    if (Object.hasOwn(approval, "carry") && !isPlainObject(approval.carry)) {
-      problems.push(`approvals[${i}].carry: must be an object`);
-    }
-  }
+function checkApprovals(approvals: unknown, out: string[]): void {
+  if (!Array.isArray(approvals)) return void out.push("approvals: must be a list");
+  approvals.forEach((a, i) => {
+    if (!isPlainObject(a)) return void out.push(`approvals[${i}]: must be an object`);
+    if (typeof a.human !== "string" || !a.human)
+      out.push(`approvals[${i}].human: must be a non-empty string`);
+    if (!isSha(a.sha))
+      out.push(`approvals[${i}].sha: must be the 40-hex SHA the approval was given on`);
+    if (Object.hasOwn(a, "carry") && !isPlainObject(a.carry))
+      out.push(`approvals[${i}].carry: must be an object`);
+  });
 }
 
-function checkBreakGlass(data: Record<string, unknown>, problems: string[]): void {
+function checkBreakGlass(data: Record<string, unknown>, out: string[]): void {
   const glass = data.break_glass;
-  if (glass === undefined || glass === null) return;
+  if (glass == null) return;
   if (!isPlainObject(glass) || typeof glass.active !== "boolean") {
-    problems.push("break_glass.active: must be true or false");
-    return;
+    return void out.push("break_glass.active: must be true or false");
   }
   if (!glass.active) return;
   const humans = isStrList(data.humans) ? data.humans : [];
   if (typeof glass.declared_by !== "string" || !humans.includes(glass.declared_by)) {
-    problems.push("break_glass.declared_by: must be a human listed in humans");
+    out.push("break_glass.declared_by: must be a human listed in humans");
   }
   if (!isStrList(glass.waive === undefined ? [] : glass.waive)) {
-    problems.push("break_glass.waive: must be a list of signal names");
+    out.push("break_glass.waive: must be a list of signal names");
   }
   if (!isStrList(data.waivable_signals === undefined ? [] : data.waivable_signals)) {
-    problems.push("waivable_signals: must be a list of signal names");
+    out.push("waivable_signals: must be a list of signal names");
   }
 }
 
 export function validate(data: unknown): string[] {
   if (!isPlainObject(data)) return ["input: must be a JSON object"];
-  const problems: string[] = [];
+  const out: string[] = [];
   if (
-    data.pr !== undefined &&
-    data.pr !== null &&
+    data.pr != null &&
     !(typeof data.pr === "number" && Number.isSafeInteger(data.pr)) &&
     !(typeof data.pr === "string" && data.pr.length > 0)
   ) {
-    problems.push("pr: must be an integer, a non-empty string, or null");
+    out.push("pr: must be an integer, a non-empty string, or null");
   }
-  if (data.why !== undefined && typeof data.why !== "string") {
-    problems.push("why: must be a string");
+  if (data.why !== undefined && typeof data.why !== "string") out.push("why: must be a string");
+  if (!isSha(data.head_sha)) out.push("head_sha: must be a 40-hex commit SHA");
+  for (const f of ["draft", "tripwire"] as const) {
+    if (typeof data[f] !== "boolean") out.push(`${f}: must be true or false`);
   }
-  const head = data.head_sha;
-  if (!(typeof head === "string" && SHA_RE.test(head))) {
-    problems.push("head_sha: must be a 40-hex commit SHA");
-  }
-  for (const flag of ["draft", "tripwire"] as const) {
-    if (typeof data[flag] !== "boolean") {
-      problems.push(`${flag}: must be true or false`);
-    }
-  }
-  const humans = data.humans;
-  if (!isStrList(humans, false) || new Set(humans.map(normalizeHandle)).size !== humans.length) {
-    problems.push("humans: must list at least one distinct human");
+  if (
+    !isStrList(data.humans, false) ||
+    new Set(data.humans.map(normHandle)).size !== data.humans.length
+  ) {
+    out.push("humans: must list at least one distinct human");
   }
   if (!isStrList(data.policy_files)) {
-    problems.push("policy_files: must be a list of paths (empty when no POLICY.md applies)");
+    out.push("policy_files: must be a list of paths (empty when no POLICY.md applies)");
   }
-  const rawExtra = data.extra_signals === undefined ? [] : data.extra_signals;
-  if (!isStrList(rawExtra)) {
-    problems.push("extra_signals: must be a list of signal names");
-  }
+  const extra = data.extra_signals === undefined ? [] : data.extra_signals;
+  if (!isStrList(extra)) out.push("extra_signals: must be a list of signal names");
   if (Object.hasOwn(data, "short_seat_signals")) {
-    const shortSignals = data.short_seat_signals;
-    if (!isStrList(shortSignals, false)) {
-      problems.push("short_seat_signals: must name at least one signal");
-    } else if (isStrList(rawExtra)) {
-      const extras = rawExtra;
-      const always: string[] = [
+    const short = data.short_seat_signals;
+    if (!isStrList(short, false)) out.push("short_seat_signals: must name at least one signal");
+    else if (isStrList(extra)) {
+      const always = [
         ...BASE_SIGNALS,
-        ...extras.filter((s) => !(BASE_SIGNALS as readonly string[]).includes(s)),
+        ...extra.filter((s) => !(BASE_SIGNALS as readonly string[]).includes(s)),
       ];
-      const alwaysSet = new Set(always);
-      if (!shortSignals.some((s) => !alwaysSet.has(s))) {
-        problems.push(`short_seat_signals: must name a signal beyond ${always.join(", ")}`);
-      }
+      const set = new Set<string>(always);
+      if (!short.some((s) => !set.has(s)))
+        out.push(`short_seat_signals: must name a signal beyond ${always.join(", ")}`);
     }
   }
-  checkFloors(data.floors, problems);
-  checkClassifiers(data.classifiers, problems);
-  checkSignals(data.signals, problems);
-  checkApprovals(data.approvals, problems);
-  checkBreakGlass(data, problems);
-  return problems;
+  checkFloors(data.floors, out);
+  checkClassifiers(data.classifiers, out);
+  checkSignals(data.signals, out);
+  checkApprovals(data.approvals, out);
+  checkBreakGlass(data, out);
+  return out;
+}
+
+interface ApprovalRecord {
+  human: string;
+  sha: string;
+  via?: string;
+  class_at_approval?: unknown;
+  carry?: Record<string, unknown>;
+}
+
+function approvalHolds(a: ApprovalRecord, head: string, cls: number): boolean {
+  if (a.sha === head) return true;
+  const c = a.carry ?? {};
+  return (
+    c.within_comments === true &&
+    c.adds_scope === false &&
+    c.adds_risk === false &&
+    typeof a.class_at_approval === "number" &&
+    Number.isInteger(a.class_at_approval) &&
+    a.class_at_approval >= cls
+  );
 }
 
 function changeClass(data: Record<string, unknown>): { cls: number; reasons: string[] } {
   let cls = 0;
   const reasons: string[] = [];
-  const floors = data.floors as Array<{
+  for (const f of data.floors as Array<{
     kind: string;
     class: number;
     hit: boolean;
     why?: string;
-  }>;
-  for (const floor of floors) {
-    if (floor.hit) {
-      cls = Math.max(cls, floor.class);
-      const why = floor.why ? `: ${floor.why}` : "";
-      reasons.push(`floor ${floor.kind} asks for ${floor.class}${why}`);
-    }
+  }>) {
+    if (!f.hit) continue;
+    cls = Math.max(cls, f.class);
+    reasons.push(`floor ${f.kind} asks for ${f.class}${f.why ? `: ${f.why}` : ""}`);
   }
   const classifiers = data.classifiers as Record<
     string,
     { needs_human: boolean; humans?: number; why?: string }
   >;
   for (const name of Object.keys(classifiers).sort()) {
-    const answer = classifiers[name];
-    if (answer?.needs_human) {
-      const want = answer.humans ?? 1;
-      cls = Math.max(cls, want);
-      const why = answer.why ? `: ${answer.why}` : "";
-      reasons.push(`classifier ${name} asks for ${want}${why}`);
-    }
+    const a = classifiers[name];
+    if (!a?.needs_human) continue;
+    const want = a.humans ?? 1;
+    cls = Math.max(cls, want);
+    reasons.push(`classifier ${name} asks for ${want}${a.why ? `: ${a.why}` : ""}`);
   }
   if (data.tripwire) {
     cls = Math.max(cls, 1);
     reasons.push("tripwire is set: zero-human landing is paused");
   }
-  const policyFiles = data.policy_files as string[];
-  if (!policyFiles.length) {
+  if (!(data.policy_files as string[]).length) {
     cls = Math.max(cls, 1);
     reasons.push("no POLICY.md applies: the owner seat is required");
   }
@@ -337,85 +295,19 @@ function changeClass(data: Record<string, unknown>): { cls: number; reasons: str
   return { cls, reasons };
 }
 
-interface ApprovalRecord {
-  human: string;
-  sha: string;
-  via?: string;
-  class_at_approval?: unknown;
-  carry?: Record<string, unknown>;
-}
-
-function approvalHolds(approval: ApprovalRecord, head: string, cls: number): boolean {
-  if (approval.sha === head) return true;
-  const carry = approval.carry ?? {};
-  const classAt = approval.class_at_approval;
-  return (
-    carry.within_comments === true &&
-    carry.adds_scope === false &&
-    carry.adds_risk === false &&
-    typeof classAt === "number" &&
-    Number.isInteger(classAt) &&
-    classAt >= cls
-  );
-}
-
-function countHumans(
-  data: Record<string, unknown>,
-  cls: number,
-): { counted: string[]; stale: string[] } {
-  const head = data.head_sha as string;
-  const listed = new Set(data.humans as string[]);
-  const counted: string[] = [];
-  const stale: string[] = [];
-  const approvals = data.approvals as ApprovalRecord[];
-  for (const approval of approvals) {
-    const who = approval.human;
-    if (!listed.has(who) || counted.includes(who)) continue;
-    if (approvalHolds(approval, head, cls)) {
-      counted.push(who);
-      const idx = stale.indexOf(who);
-      if (idx !== -1) stale.splice(idx, 1);
-    } else if (!stale.includes(who)) {
-      stale.push(who);
-    }
-  }
-  return { counted, stale };
-}
-
 function signalBlocker(
   name: string,
-  signal: Record<string, unknown> | undefined,
+  s: Record<string, unknown> | undefined,
   head: string,
 ): string | null {
-  if (!signal) return `signal ${name}: not_run`;
-  if (signal.state !== "pass") return `signal ${name}: ${String(signal.state)}`;
-  if (signal.sha !== head) {
-    return `signal ${name}: stale, ran on ${String(signal.sha).slice(0, 12)}`;
-  }
-  const mustFix = signal.open_must_fix;
-  if (
-    (REVIEW_SIGNALS as readonly string[]).includes(name) &&
-    (mustFix === undefined || mustFix === null)
-  ) {
+  if (!s) return `signal ${name}: not_run`;
+  if (s.state !== "pass") return `signal ${name}: ${String(s.state)}`;
+  if (s.sha !== head) return `signal ${name}: stale, ran on ${String(s.sha).slice(0, 12)}`;
+  const mf = s.open_must_fix;
+  if ((REVIEW_SIGNALS as readonly string[]).includes(name) && mf == null) {
     return `signal ${name}: open_must_fix count missing`;
   }
-  if (typeof mustFix === "number" && mustFix > 0) {
-    return `signal ${name}: ${mustFix} must-fix finding(s) open`;
-  }
-  return null;
-}
-
-function inlineReads(data: Record<string, unknown>): string[] {
-  const marked: string[] = [];
-  const signals = data.signals as Record<string, { source?: unknown }>;
-  for (const [name, signal] of Object.entries(signals)) {
-    if (signal.source === "inline") marked.push(`signal ${name}`);
-  }
-  const classifiers = data.classifiers as Record<string, { source?: unknown }>;
-  for (const [name, answer] of Object.entries(classifiers)) {
-    if (answer.source === "inline") marked.push(`classifier ${name}`);
-  }
-  return marked.sort();
+  return typeof mf === "number" && mf > 0 ? `signal ${name}: ${mf} must-fix finding(s) open` : null;
 }
 
 export function decide(data: unknown): GateVerdict {
@@ -425,22 +317,19 @@ export function decide(data: unknown): GateVerdict {
   const head = input.head_sha as string;
   const { cls, reasons } = changeClass(input);
   const humans = input.humans as string[];
-  const available = humans.length;
-  const required = Math.min(cls, available);
+  const required = Math.min(cls, humans.length);
   const short = cls - required;
   const needed: string[] = [...BASE_SIGNALS];
   for (const s of (input.extra_signals as string[] | undefined) ?? []) {
     if (!needed.includes(s)) needed.push(s);
   }
   if (short) {
-    const shortSignals = (input.short_seat_signals as string[] | undefined) ?? [
+    const shortSigs = (input.short_seat_signals as string[] | undefined) ?? [
       ...DEFAULT_SHORT_SEAT_SIGNALS,
     ];
-    for (const s of shortSignals) {
-      if (!needed.includes(s)) needed.push(s);
-    }
+    for (const s of shortSigs) if (!needed.includes(s)) needed.push(s);
     reasons.push(
-      `${short} seat(s) short of class ${cls}: ${shortSignals.join(", ")} required instead`,
+      `${short} seat(s) short of class ${cls}: ${shortSigs.join(", ")} required instead`,
     );
   }
 
@@ -452,9 +341,10 @@ export function decide(data: unknown): GateVerdict {
     waive?: string[];
   };
   if (glass.active) {
-    const neverSet = new Set<string>(NEVER_WAIVED);
     const waivable = new Set(
-      ((input.waivable_signals as string[] | undefined) ?? []).filter((s) => !neverSet.has(s)),
+      ((input.waivable_signals as string[] | undefined) ?? []).filter(
+        (s) => !(NEVER_WAIVED as readonly string[]).includes(s),
+      ),
     );
     for (const name of glass.waive ?? []) {
       if (waivable.has(name) && needed.includes(name)) waived.push(name);
@@ -465,35 +355,52 @@ export function decide(data: unknown): GateVerdict {
   const signals = input.signals as Record<string, Record<string, unknown>>;
   for (const name of needed) {
     if (waived.includes(name)) continue;
-    const signal = Object.hasOwn(signals, name) ? signals[name] : undefined;
-    const blocker = signalBlocker(name, signal, head);
-    if (blocker) blocked.push(blocker);
+    const b = signalBlocker(name, Object.hasOwn(signals, name) ? signals[name] : undefined, head);
+    if (b) blocked.push(b);
   }
-  const { counted, stale } = countHumans(input, cls);
-  if (counted.length < required) {
+  const listed = new Set(humans);
+  const counted: string[] = [];
+  const stale: string[] = [];
+  for (const a of input.approvals as ApprovalRecord[]) {
+    if (!listed.has(a.human) || counted.includes(a.human)) continue;
+    if (approvalHolds(a, head, cls)) {
+      counted.push(a.human);
+      const idx = stale.indexOf(a.human);
+      if (idx !== -1) stale.splice(idx, 1);
+    } else if (!stale.includes(a.human)) stale.push(a.human);
+  }
+  if (counted.length < required)
     blocked.push(`humans: ${counted.length} of ${required} seat(s) filled`);
-  }
   if (glass.active && glass.declared_by && !counted.includes(glass.declared_by)) {
     blocked.push(`break glass: ${glass.declared_by} has no approval that holds at this head`);
   }
+  const inline = [
+    ...Object.entries(signals)
+      .filter(([, v]) => v.source === "inline")
+      .map(([k]) => `signal ${k}`),
+    ...Object.entries(input.classifiers as Record<string, { source?: unknown }>)
+      .filter(([, v]) => v.source === "inline")
+      .map(([k]) => `classifier ${k}`),
+  ].sort();
+
   return {
     pr: (input.pr === undefined ? null : input.pr) as number | string | null,
     head_sha: head,
     verdict: `${cls}_HUMAN` as "0_HUMAN" | "1_HUMAN" | "2_HUMAN",
     class: cls,
     humans_required: required,
-    humans_available: available,
+    humans_available: humans.length,
     seats_short: short,
     humans_counted: counted,
     reapproval_needed: counted.length < required ? stale : [],
     signals_required: needed,
     waived,
-    follow_up: waived.map((name) => `run ${name} on ${head.slice(0, 12)} after landing`),
+    follow_up: waived.map((n) => `run ${n} on ${head.slice(0, 12)} after landing`),
     may_land: blocked.length === 0,
     blocked_by: blocked,
     reasons,
     policy_files: input.policy_files as string[],
-    inline_reads: inlineReads(input),
+    inline_reads: inline,
   };
 }
 
@@ -504,7 +411,7 @@ export async function fetchPrState(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<PrViewState> {
   try {
-    const result = await runProcess(
+    const res = await runProcess(
       "gh",
       ["pr", "view", String(number), "--json", "headRefOid,isDraft,reviews"],
       {
@@ -515,29 +422,23 @@ export async function fetchPrState(
       },
     );
     signal?.throwIfAborted();
-    if (result.timedOut) {
+    if (res.timedOut)
       throw new InputError([`gh pr view ${number} timed out after ${GIT_TIMEOUT_SECONDS} s`]);
-    }
-    if (result.exitCode !== 0) {
-      throw new InputError([
-        `gh pr view ${number} failed: ${result.stderr.trim() || result.exitCode}`,
-      ]);
-    }
+    if (res.exitCode !== 0)
+      throw new InputError([`gh pr view ${number} failed: ${res.stderr.trim() || res.exitCode}`]);
     let parsed: unknown;
     try {
-      parsed = JSON.parse(result.stdout);
+      parsed = JSON.parse(res.stdout);
     } catch {
       throw new InputError([`gh pr view ${number}: output is not JSON`]);
     }
-    if (!isPlainObject(parsed)) {
+    if (!isPlainObject(parsed))
       throw new InputError([`gh pr view ${number}: output must be a JSON object`]);
-    }
     return parsed as PrViewState;
   } catch (err) {
     if (err instanceof InputError) throw err;
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT")
       throw new InputError(["gh: not found on PATH"]);
-    }
     throw err;
   }
 }
@@ -564,23 +465,19 @@ export function verifyPr(
       `pr head is ${String(state.headRefOid).slice(0, 12)}, the input judged ${head.slice(0, 12)}`,
     );
   }
-  if (state.isDraft && !data.draft) {
-    blocked.push("draft: GitHub shows the PR as a draft");
-  }
+  if (state.isDraft && !data.draft) blocked.push("draft: GitHub shows the PR as a draft");
   const latest = new Map<string, PrReviewState>();
   if (state.reviews !== undefined && !Array.isArray(state.reviews)) {
     blocked.push("reviews: GitHub returned a non-list review payload");
   } else {
-    for (const review of state.reviews ?? []) {
-      if (!isPlainObject(review)) continue;
+    for (const r of state.reviews ?? []) {
       if (
-        review.state === "APPROVED" ||
-        review.state === "CHANGES_REQUESTED" ||
-        review.state === "DISMISSED"
+        isPlainObject(r) &&
+        (r.state === "APPROVED" || r.state === "CHANGES_REQUESTED" || r.state === "DISMISSED")
       ) {
-        const rawLogin = isPlainObject(review.author) ? review.author.login : undefined;
+        const rawLogin = isPlainObject(r.author) ? r.author.login : undefined;
         const login = typeof rawLogin === "string" ? rawLogin.trim().toLowerCase() : "";
-        if (login.length > 0) latest.set(login, review);
+        if (login) latest.set(login, r);
       }
     }
   }
@@ -594,14 +491,12 @@ export function verifyPr(
       session.push(who);
       continue;
     }
-    const handle = normalizeHandle(who);
-    const review = handle ? latest.get(handle) : undefined;
-    const shas = new Set(holding.map((a) => a.sha));
-    const reviewOid =
+    const review = latest.get(normHandle(who));
+    const oid =
       isPlainObject(review?.commit) && typeof review.commit.oid === "string"
         ? review.commit.oid
         : "";
-    if (review?.state !== "APPROVED" || !reviewOid || !shas.has(reviewOid)) {
+    if (review?.state !== "APPROVED" || !oid || !holding.some((a) => a.sha === oid)) {
       blocked.push(
         `approval by ${who}: GitHub shows no approving review at the SHA the input names`,
       );
@@ -620,10 +515,8 @@ export {
   type HealthOptions,
   health,
   healthAsync,
-  isRevert,
   landedChanges,
   landedChangesAsync,
-  parseOutcomes,
   policyChain,
   policyChainAsync,
   readOutcomes,

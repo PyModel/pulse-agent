@@ -147,19 +147,6 @@ function formatJobsForPrompt(jobs: readonly ClassifiableJob[]): string {
   return `<${tag}>\n${body}\n</${tag}>`;
 }
 
-export function readOnlyArgs(
-  agent: string,
-  prompt: string,
-  config?: AgentRegistryConfig | null,
-  agentCmd?: string,
-  repoRoot = process.cwd(),
-  options: ResolveDriverOptions = { trustRepoAgents: false },
-): string[] {
-  const invocation = resolveReadOnlyInvocation(agent, prompt, repoRoot, config, agentCmd, options);
-  if (!invocation) throw new Error(`Unknown agent: ${agent}`);
-  return invocation.args;
-}
-
 export async function classifyWithLLM(
   jobs: readonly ClassifiableJob[],
   agent = "claude",

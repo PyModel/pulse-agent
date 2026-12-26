@@ -57,7 +57,10 @@ describe("lock-signals (R44)", () => {
       process.kill(process.pid, "SIGTERM");
       setTimeout(() => process.exit(99), 2000);
     `;
-    const res = spawnSync("bun", ["-e", script], { encoding: "utf8", timeout: 5000 });
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
     expect(res.status).toBe(42);
     const log = readFileSync(marker, "utf8");
     expect(log).toContain("lock-released");
@@ -77,7 +80,10 @@ describe("lock-signals (R44)", () => {
       process.kill(process.pid, "SIGTERM");
       setTimeout(() => process.exit(99), 2000);
     `;
-    const res = spawnSync("bun", ["-e", script], { encoding: "utf8", timeout: 5000 });
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
     expect(res.signal === "SIGTERM" || res.status === 143).toBe(true);
     expect(readFileSync(marker, "utf8")).toBe("solo-lock-released\n");
   });

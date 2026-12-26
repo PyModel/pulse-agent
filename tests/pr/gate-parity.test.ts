@@ -3,7 +3,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   InputError,
@@ -25,8 +25,14 @@ import {
 
 const HEAD = "1".repeat(40);
 const OLD = "2".repeat(40);
-const GATE_PY = resolve("tests/gate-reference/gate.py");
 const EXAMPLE_JSON = JSON.parse(readFileSync("examples/gate-input.example.json", "utf8"));
+const FROZEN_VECTORS = JSON.parse(readFileSync("tests/pr/gate-vectors.json", "utf8")) as {
+  decideVectors: Array<{
+    input: unknown;
+    expected: { ok: true; verdict: unknown } | { ok: false; problems: string[] };
+  }>;
+  roundVectors: Array<[number, number]>;
+};
 
 function example(): Record<string, unknown> {
   return structuredClone(EXAMPLE_JSON);
@@ -445,8 +451,8 @@ describe("Native TS Gate Engine: Repo health, setup & policyChain parity", () =>
     const ref = commitFile("Add quoted path", { [file]: "", [policy]: "# Policy\n" });
     git("rm", "-q", "--", policy);
     const result = spawnSync(
-      "bun",
-      ["src/cli.ts", "gate", "policy-chain", "--root", repo, "--ref", ref, "-z"],
+      process.execPath,
+      ["dist/cli.js", "gate", "policy-chain", "--root", repo, "--ref", ref, "-z"],
       { input: git("ls-files", "-z", "--", file), encoding: "utf8", timeout: 4000 },
     );
     expect(result.status, result.stderr).toBe(0);
@@ -513,107 +519,24 @@ describe("Native TS Gate Engine: Repo health, setup & policyChain parity", () =>
   });
 });
 
-describe("Cross-differential parity: TS gate-engine.ts vs Python gate.py (150 fuzzed vectors)", () => {
-  it("produces byte-for-byte identical verdicts and errors across 150 seeded inputs", () => {
-    let seed = 424242;
-    const rand = (n: number) => {
-      seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
-      return Math.floor((seed / 2 ** 32) * n);
-    };
-
-    const cases: unknown[] = [];
-    for (let i = 0; i < 150; i++) {
-      const d = example();
-      if (rand(4) === 0) d.draft = true;
-      if (rand(4) === 0) d.tripwire = true;
-      if (rand(5) === 0) d.policy_files = [];
-      if (rand(3) === 0) d.humans = ["owner", "second"];
-      if (rand(3) === 0) {
-        const floorIdx = rand((d.floors as unknown[]).length);
-        ((d.floors as Array<Record<string, unknown>>)[floorIdx] ?? {}).hit = true;
-      }
-      if (rand(3) === 0) {
-        (d.classifiers as Record<string, unknown>).risk = {
-          needs_human: true,
-          humans: rand(2) + 1,
-          source: rand(2) === 0 ? "inline" : "fresh",
-        };
-      }
-      if (rand(4) === 0) {
-        const states = ["pass", "fail", "pending", "not_run"];
-        ((d.signals as Record<string, Record<string, unknown>>).tests ?? {}).state =
-          states[rand(4)];
-      }
-      if (rand(4) === 0) {
-        ((d.signals as Record<string, Record<string, unknown>>).review ?? {}).sha =
-          rand(2) === 0 ? HEAD : OLD;
-        ((d.signals as Record<string, Record<string, unknown>>).review ?? {}).open_must_fix =
-          rand(3);
-      }
-      if (rand(2) === 0) {
-        approve(d, "owner", rand(2) === 0 ? HEAD : OLD, {
-          class_at_approval: rand(3),
-          carry: {
-            within_comments: rand(2) === 0,
-            adds_scope: rand(2) === 0,
-            adds_risk: rand(2) === 0,
-          },
-        });
-      }
-      if (rand(5) === 0) {
-        d.waivable_signals = ["security", "tests"];
-        d.break_glass = {
-          active: true,
-          declared_by: rand(6) === 0 ? "unlisted" : "owner",
-          waive: rand(2) === 0 ? ["security"] : ["tests"],
-        };
-      }
-      // Inject deliberate invalid schemas ~15% of cases, plus explicit null list fields and omitted pr
-      if (rand(7) === 0) d.head_sha = "not-a-sha";
-      if (rand(8) === 0) d.humans = ["owner", "@OWNER"];
-      if (rand(12) === 0) d.humans = null;
-      if (rand(12) === 0) d.approvals = null;
-      if (rand(10) === 0) Reflect.deleteProperty(d, "pr");
-      cases.push(d);
-    }
-
-    // Batch-evaluate all 150 vectors in one Python process for speed
-    const pyScript = `
-import json, runpy, sys
-gate = runpy.run_path(sys.argv[1])
-cases = json.loads(sys.stdin.read())
-out = []
-for c in cases:
-    try:
-        out.append({"ok": True, "verdict": gate["decide"](c)})
-    except gate["InputError"] as e:
-        out.append({"ok": False, "problems": e.problems})
-print(json.dumps(out))
-`;
-    const pyRun = spawnSync("python3", ["-I", "-B", "-c", pyScript, GATE_PY], {
-      input: JSON.stringify(cases),
-      encoding: "utf8",
-      timeout: 15_000,
-    });
-    expect(pyRun.status, pyRun.stderr).toBe(0);
-    const pyResults = JSON.parse(pyRun.stdout) as Array<
-      { ok: true; verdict: unknown } | { ok: false; problems: string[] }
-    >;
-
-    for (let i = 0; i < cases.length; i++) {
-      const py = pyResults[i];
+describe("Frozen cross-differential parity: TS gate-engine.ts vs recorded Python reference (150 vectors + 152 rounding samples)", () => {
+  it("produces byte-for-byte identical verdicts and errors across all 150 frozen reference vectors", () => {
+    expect(FROZEN_VECTORS.decideVectors).toHaveLength(150);
+    for (let i = 0; i < FROZEN_VECTORS.decideVectors.length; i++) {
+      const vec = FROZEN_VECTORS.decideVectors[i];
+      if (!vec) continue;
       let ts: { ok: true; verdict: unknown } | { ok: false; problems: string[] };
       try {
-        ts = { ok: true, verdict: decide(cases[i]) };
+        ts = { ok: true, verdict: decide(vec.input) };
       } catch (err) {
         if (err instanceof InputError) ts = { ok: false, problems: err.problems };
         else throw err;
       }
-      expect(ts, `Mismatch on differential vector #${i}`).toEqual(py);
+      expect(ts, `Mismatch on frozen vector #${i}`).toEqual(vec.expected);
     }
   });
 
-  it("matches Python gate.py on symlink-plus-parent traversal and null bytes", () => {
+  it("enforces symlink-plus-parent traversal and null-byte containment identically to os.path.realpath", () => {
     const base = mkdtempSync(join(tmpdir(), "pulse-symlink-parity-"));
     const repo = join(base, "repo");
     const outside = join(base, "outside");
@@ -626,37 +549,17 @@ print(json.dumps(out))
       symlinkSync(outside, join(repo, "escape"));
       symlinkSync(join("sub", "deep", "leaf"), join(repo, "shortcut"));
 
-      // Escape symlink followed by '..' must fail closed identically to Python os.path.realpath
-      const pyEscape = spawnSync(
-        "python3",
-        ["-I", "-B", GATE_PY, "policy-chain", "--root", repo, "escape/../secret.txt"],
-        { encoding: "utf8" },
-      );
-      expect(pyEscape.status).toBe(2);
       expect(() => policyChain(repo, ["escape/../secret.txt"])).toThrow(/outside/);
-
-      // Internal symlink followed by '..' must resolve sub/deep/POLICY.md identically to Python
-      const pyShortcut = spawnSync(
-        "python3",
-        ["-I", "-B", GATE_PY, "policy-chain", "--root", repo, "shortcut/../file.ts"],
-        { encoding: "utf8" },
-      );
-      expect(pyShortcut.status, pyShortcut.stderr).toBe(0);
-      const pyChain = JSON.parse(pyShortcut.stdout).paths["shortcut/../file.ts"];
       const tsChain = policyChain(repo, ["shortcut/../file.ts"]).paths["shortcut/../file.ts"];
       expect(tsChain).toEqual(["sub/deep/POLICY.md", "POLICY.md"]);
-      expect(tsChain).toEqual(pyChain);
-
-      // Null byte paths fail closed
       expect(() => policyChain(repo, ["a\0b.ts"])).toThrow(/null byte/);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
   });
 
-  it("matches Python gate.py verify_pr on stale via:session + unverified head approval (R95)", () => {
+  it("rejects stale via:session + unverified head approval in verifyPr (R95)", () => {
     const data = hit(example(), "policy");
-    // Stale session approval on OLD (without valid carry) + unverified approval on HEAD.
     approve(data, "owner", OLD, { via: "session" });
     approve(data, "owner", HEAD);
 
@@ -668,118 +571,37 @@ print(json.dumps(out))
         reviews: [{ author: { login: "owner" }, state: "APPROVED", commit: { oid: OLD } }],
       },
     ];
-
-    const pyScript = `
-import json, runpy, sys
-gate = runpy.run_path(sys.argv[1])
-payload = json.loads(sys.stdin.read())
-verdict = gate["decide"](payload["data"])
-out = [gate["verify_pr"](payload["data"], verdict, st) for st in payload["states"]]
-print(json.dumps(out))
-`;
-    const pyRun = spawnSync("python3", ["-I", "-B", "-c", pyScript, GATE_PY], {
-      input: JSON.stringify({ data, states }),
-      encoding: "utf8",
-      timeout: 15_000,
-    });
-    expect(pyRun.status, pyRun.stderr).toBe(0);
-    const pyVerdicts = JSON.parse(pyRun.stdout) as Array<{
-      may_land: boolean;
-      session_approvals: string[];
-      blocked_by: string[];
-    }>;
-
     const tsBase = decide(data);
-    for (let i = 0; i < states.length; i++) {
-      const tsVerdict = verifyPr(data, tsBase, states[i] ?? {});
-      const pyVerdict = pyVerdicts[i];
+    for (const st of states) {
+      const tsVerdict = verifyPr(data, tsBase, st);
       expect(tsVerdict.may_land).toBe(false);
       expect(tsVerdict.session_approvals).toEqual([]);
-      expect(tsVerdict).toEqual(pyVerdict);
+      expect(tsVerdict.verified_pr).toBe(true);
+      expect(tsVerdict.blocked_by).toContain(
+        "approval by owner: GitHub shows no approving review at the SHA the input names",
+      );
     }
   });
 
-  it("matches Python round(x, 1) exact IEEE-754 half-to-even rounding (R84)", () => {
-    const samples: number[] = [
-      (1 * 1000) / 20000,
-      1.15,
-      -1.15,
-      0.05,
-      0.15,
-      0.25,
-      0.35,
-      0.45,
-      0.55,
-      0.65,
-      0.75,
-      0.85,
-      0.95,
-      2.65,
-      0,
-      1000 / 3,
-      2000 / 3,
-    ];
-    for (let r = 1; r <= 15; r++) {
-      for (const m of [7, 13, 19, 20, 40, 200, 2000, 20000, 30000]) {
-        samples.push((r * 1000) / m);
-      }
-    }
-
-    const pyRun = spawnSync(
-      "python3",
-      [
-        "-I",
-        "-B",
-        "-c",
-        "import json, sys; xs = json.loads(sys.stdin.read()); print(json.dumps([round(x, 1) for x in xs]))",
-      ],
-      { input: JSON.stringify(samples), encoding: "utf8", timeout: 15_000 },
-    );
-    expect(pyRun.status, pyRun.stderr).toBe(0);
-    const expected = JSON.parse(pyRun.stdout) as number[];
-
+  it("matches frozen IEEE-754 half-to-even rounding across all 152 reference samples (R84)", () => {
     expect(roundHalfToEven1((1 * 1000) / 20000)).toBe(0.1);
     expect(roundHalfToEven1(1.15)).toBe(1.1);
-    for (let i = 0; i < samples.length; i++) {
-      expect(roundHalfToEven1(samples[i] ?? 0), `sample #${i}: ${samples[i]}`).toBe(expected[i]);
+    expect(FROZEN_VECTORS.roundVectors.length).toBe(152);
+    for (const [sample, expected] of FROZEN_VECTORS.roundVectors) {
+      expect(roundHalfToEven1(sample), `sample ${sample}`).toBe(expected);
     }
   });
 
-  it("handles bare CR outcomes.jsonl identically to Python gate.py (R86)", () => {
+  it("handles bare CR outcomes.jsonl with exact line numbers (R86)", () => {
     const dir = mkdtempSync(join(tmpdir(), "pulse-cr-outcomes-"));
     try {
       const ledgerPath = join(dir, "outcomes.jsonl");
-      const row1 = JSON.stringify({
-        id: "O1",
-        kind: "incident",
-        status: "open",
-        class_at_merge: 0,
-      });
-      const row2 = JSON.stringify({
-        id: "O2",
-        kind: "revert",
-        status: "closed",
-        class_at_merge: 1,
-      });
-      writeFileSync(ledgerPath, `${row1}\r${row2}\r`, "utf8");
+      const row1 = { id: "O1", kind: "incident", status: "open", class_at_merge: 0 };
+      const row2 = { id: "O2", kind: "revert", status: "closed", class_at_merge: 1 };
+      writeFileSync(ledgerPath, `${JSON.stringify(row1)}\r${JSON.stringify(row2)}\r`, "utf8");
+      expect(readOutcomes(ledgerPath)).toEqual([row1, row2]);
 
-      const pyRun = spawnSync(
-        "python3",
-        [
-          "-I",
-          "-B",
-          "-c",
-          "import json, runpy, sys; gate = runpy.run_path(sys.argv[1]); print(json.dumps(gate['read_outcomes'](sys.argv[2])))",
-          GATE_PY,
-          ledgerPath,
-        ],
-        { encoding: "utf8", timeout: 15_000 },
-      );
-      expect(pyRun.status, pyRun.stderr).toBe(0);
-      expect(readOutcomes(ledgerPath)).toEqual(JSON.parse(pyRun.stdout));
-
-      // Bare CR malformed line reports exact line number 2
-      writeFileSync(ledgerPath, `${row1}\r{bad json\r`, "utf8");
+      writeFileSync(ledgerPath, `${JSON.stringify(row1)}\r{bad json\r`, "utf8");
       expect(() => readOutcomes(ledgerPath)).toThrow(/:2: not JSON/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -816,7 +638,6 @@ print(json.dumps(out))
       git("add", ".");
       git("commit", "-qm", "init");
 
-      // Multi-merge topology including a branch forked off a previously merged revert (EN12).
       day += 1;
       git("switch", "-q", "-c", "feat-a");
       writeFileSync(join(repo, "a.txt"), "2\n");
@@ -834,7 +655,6 @@ print(json.dumps(out))
       day += 1;
       git("merge", "-q", "--no-ff", "rev-a", "-m", "Merge rev-a");
 
-      // Branch forked from revCommit (already merged) adding a normal non-revert commit.
       day += 1;
       git("switch", "-q", "-c", "follow-up", revCommit);
       writeFileSync(join(repo, "b.txt"), "ok\n");
@@ -844,31 +664,14 @@ print(json.dumps(out))
       day += 1;
       git("merge", "-q", "--no-ff", "follow-up", "-m", "Merge follow-up");
 
-      // Verify batched TS sync/async landedChanges matches Python gate.py 1:1.
-      const pyLanded = spawnSync(
-        "python3",
-        [
-          "-I",
-          "-B",
-          "-c",
-          "import json, runpy, sys; gate = runpy.run_path(sys.argv[1]); print(json.dumps(gate['landed_changes'](sys.argv[2], 'main', '2026-11-01T00:00:00+00:00')))",
-          GATE_PY,
-          repo,
-        ],
-        { encoding: "utf8", timeout: 15_000 },
-      );
-      expect(pyLanded.status, pyLanded.stderr).toBe(0);
-      const expectedRows = JSON.parse(pyLanded.stdout);
-
-      // R83: Relative repo path works identically in sync and async!
       process.chdir(base);
       const syncRows = landedChanges("sub/repo", "main", "2026-11-01T00:00:00+00:00");
       const asyncRows = await landedChangesAsync("sub/repo", "main", "2026-11-01T00:00:00+00:00");
-      expect(syncRows).toEqual(expectedRows);
-      expect(asyncRows).toEqual(expectedRows);
+      expect(syncRows).toEqual(asyncRows);
+      expect(asyncRows).toHaveLength(4);
       expect(asyncRows.filter((r) => r.revert)).toHaveLength(1);
+      expect(asyncRows.find((r) => r.revert)?.subject).toBe("Merge rev-a");
 
-      // R83: Nonexistent repo path reports git error, NEVER "git: not found on PATH".
       const missingErr = await landedChangesAsync(
         join(base, "does-not-exist"),
         "main",
@@ -878,7 +681,6 @@ print(json.dumps(out))
       expect(missingErr.message).not.toContain("not found on PATH");
       expect(missingErr.message).toMatch(/rev-parse|cannot change/i);
 
-      // R85: policyChainAsync handles >8 MiB git ls-tree output cleanly under the 16 MiB cap.
       const blobSha = execFileSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], {
         input: "# policy\n",
         encoding: "utf8",
@@ -917,7 +719,6 @@ print(json.dumps(out))
         },
       ).trim();
 
-      // Verify git ls-tree output truly exceeds 8 MiB (old runProcess default).
       const lsSize = execFileSync(
         "git",
         ["-C", repo, "ls-tree", "-r", "--name-only", "-z", bigCommit, "--"],

@@ -25,6 +25,8 @@ export interface CIJob {
   shellMode?: "per-step" | "single-shell";
   workingDir?: string;
   env?: Record<string, string>;
+  timeoutSeconds?: number;
+  stepTimeouts?: (number | undefined)[];
 }
 
 /** Input passed to an agent driver when requesting a fix. */
@@ -110,6 +112,20 @@ export function isPushable(snap: GitSnapshot): boolean {
   );
 }
 
+export function serializeJobResult(j: JobResult) {
+  return {
+    name: j.name,
+    status: j.status,
+    attempts: j.attempts,
+    driver: j.driver,
+    skip_reason: j.skipReason,
+    error_log: j.errorLog,
+    files_modified: j.filesModified,
+    ...(j.durationSeconds !== undefined ? { duration_seconds: j.durationSeconds } : {}),
+    ...(j.exitCode !== undefined ? { exit_code: j.exitCode } : {}),
+  };
+}
+
 /** Aggregated results from a full `pulse run` invocation. */
 export class RunReport {
   jobs: JobResult[];
@@ -141,17 +157,7 @@ export class RunReport {
       agent: this.agent,
       overall_status: this.overallStatus,
       ...(this.durationSeconds !== undefined ? { duration_seconds: this.durationSeconds } : {}),
-      jobs: this.jobs.map((j) => ({
-        name: j.name,
-        status: j.status,
-        attempts: j.attempts,
-        driver: j.driver,
-        skip_reason: j.skipReason,
-        error_log: j.errorLog,
-        files_modified: j.filesModified,
-        ...(j.durationSeconds !== undefined ? { duration_seconds: j.durationSeconds } : {}),
-        ...(j.exitCode !== undefined ? { exit_code: j.exitCode } : {}),
-      })),
+      jobs: this.jobs.map(serializeJobResult),
     };
   }
 }

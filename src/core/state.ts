@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 
-export const DEFAULT_MAX_STATE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_STATE_BYTES = 16 * 1024 * 1024;
 const IGNORED_DIR_FSYNC_CODES = new Set(["EINVAL", "EBADF", "EISDIR", "ENOTSUP", "EOPNOTSUPP"]);
 const STATE_OPEN_FLAGS =
   constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);

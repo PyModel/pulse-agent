@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { PROTOCOL_SCHEMA_VERSION, PrOutputSchema } from "../core/protocol.js";
 import { checkName, requireRepairEvidence, revalidateFailure } from "./evidence.js";
 import { checkGate } from "./gate.js";
-import { waitForEvent } from "./process.js";
+import { createShepherdSession, waitForEvent } from "./process.js";
 import { observe } from "./provider.js";
 import { type RepairPlan, repair } from "./repair.js";
 import { steward } from "./steward.js";
@@ -33,40 +35,55 @@ export async function monitorPr(request: MonitorRequest, signal: AbortSignal) {
     if (!checkName.safeParse(name).success)
       throw new Error("Expected a nonempty check name without control characters");
   }
-  const policy = { host, requiredChecks: [...required] };
+
+  // Keep a persistent warm Shepherd worker across multi-tick waits to eliminate per-tick
+  // Node boot + engine import overhead and preserve conditional REST ETag caches.
+  const session =
+    waitSeconds > 0
+      ? createShepherdSession(
+          pathToFileURL(createRequire(import.meta.url).resolve("pulse-agent/engine")).href,
+          { ...process.env, GH_HOST: host, GH_PROMPT_DISABLED: "1" },
+        )
+      : undefined;
+
+  const policy = { host, requiredChecks: [...required], session };
   const read = (stop: AbortSignal) => observe(repo, pr, stop, policy);
-  const result = await steward(
-    {
-      observe: read,
-      event: subscription ? (ms, stop) => waitForEvent(subscription, ms, stop, host) : undefined,
-      gate: gate
-        ? (head, stop) =>
-            checkGate({ repo, pr }, head, gate.filePath, stop, {
-              root: gate.root ?? undefined,
-              host,
-            })
-        : undefined,
-      repair: plan && {
-        check: plan.check,
-        run(snapshot, stop) {
-          requireRepairEvidence(snapshot, repo, plan.check);
-          return repair(
-            snapshot,
-            {
-              ...plan,
-              repo,
-              host,
-              beforeFix: async (active) =>
-                revalidateFailure(snapshot, await read(active), plan.check),
-            },
-            stop,
-          );
+  try {
+    const result = await steward(
+      {
+        observe: read,
+        event: subscription ? (ms, stop) => waitForEvent(subscription, ms, stop, host) : undefined,
+        gate: gate
+          ? (head, stop) =>
+              checkGate({ repo, pr }, head, gate.filePath, stop, {
+                root: gate.root ?? undefined,
+                host,
+              })
+          : undefined,
+        repair: plan && {
+          check: plan.check,
+          run(snapshot, stop) {
+            requireRepairEvidence(snapshot, repo, plan.check);
+            return repair(
+              snapshot,
+              {
+                ...plan,
+                repo,
+                host,
+                beforeFix: async (active) =>
+                  revalidateFailure(snapshot, await read(active), plan.check),
+              },
+              stop,
+            );
+          },
         },
       },
-    },
-    waitSeconds,
-    signal,
-    { expectedHead: request.expectedHead, onEvent: request.onEvent },
-  );
-  return PrOutputSchema.parse({ schema_version: PROTOCOL_SCHEMA_VERSION, repo, pr, ...result });
+      waitSeconds,
+      signal,
+      { expectedHead: request.expectedHead, onEvent: request.onEvent },
+    );
+    return PrOutputSchema.parse({ schema_version: PROTOCOL_SCHEMA_VERSION, repo, pr, ...result });
+  } finally {
+    session?.close();
+  }
 }

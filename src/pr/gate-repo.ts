@@ -22,10 +22,9 @@ import {
 
 const REVERTS_RE = /This reverts commit [0-9a-f]{7,40}/;
 const PLACEHOLDER_RE = /^(<[^>]*>|none|none yet|n\/a|tbd|todo|-)?$/i;
-const GIT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
-const LINE_SPLIT_RE = /\r\n|\r|\n/;
-const FLOAT64_BUF = new ArrayBuffer(8);
-const FLOAT64_VIEW = new DataView(FLOAT64_BUF);
+const GIT_MAX_BYTES = 16 * 1024 * 1024;
+const LOG_FMT = "--format=%H%x1f%P%x1f%s%x1f%b%x1e";
+const F64 = new DataView(new ArrayBuffer(8));
 
 interface GitLogEntry {
   sha: string;
@@ -33,19 +32,20 @@ interface GitLogEntry {
   subject: string;
   body: string;
 }
-
-function splitLines(text: string): string[] {
-  return text.split(LINE_SPLIT_RE);
+interface GitRes {
+  status: number | null;
+  stdout: string;
+  stderr: string;
 }
+type LandedRow = { sha: string; subject: string; revert: boolean };
 
-/**
- * Exact IEEE-754 binary64 round-half-to-even to 1 decimal place, matching Python `round(x, 1)`.
- * Decomposes `value` into its exact dyadic rational `(-1)^s * m * 2^e` using `BigInt`.
- */
+const splitLines = (text: string) => text.split(/\r\n|\r|\n/);
+
+/** Exact IEEE-754 binary64 round-half-to-even to 1 decimal place (matches Python `round(x, 1)`). */
 export function roundHalfToEven1(value: number): number {
   if (!Number.isFinite(value) || value === 0) return value;
-  FLOAT64_VIEW.setFloat64(0, value, false);
-  const bits = FLOAT64_VIEW.getBigUint64(0, false);
+  F64.setFloat64(0, value, false);
+  const bits = F64.getBigUint64(0, false);
   const sign = bits >> 63n;
   const expBits = Number((bits >> 52n) & 0x7ffn);
   const fracBits = bits & 0x000f_ffff_ffff_ffffn;
@@ -55,39 +55,47 @@ export function roundHalfToEven1(value: number): number {
   const num = mantissa * 10n;
   const den = 1n << BigInt(-exp);
   let q = num / den;
-  const remTwice = (num % den) << 1n;
-  if (remTwice > den || (remTwice === den && (q & 1n) === 1n)) {
-    q += 1n;
-  }
+  const rem2 = (num % den) << 1n;
+  if (rem2 > den || (rem2 === den && (q & 1n) === 1n)) q += 1n;
   return Number(`${sign ? "-" : ""}${q}e-1`);
 }
 
-function runGitSync(repo: string, args: string[]) {
+function throwGitErr(args: string[], err: unknown): never {
+  if (err instanceof InputError) throw err;
+  const code = (err as NodeJS.ErrnoException)?.code;
+  const cmd = args.slice(0, 2).join(" ");
+  if (code === "ENOENT") throw new InputError(["git: not found on PATH"]);
+  if (code === "ETIMEDOUT")
+    throw new InputError([`git ${cmd} timed out after ${GIT_TIMEOUT_SECONDS} s`]);
+  throw new InputError([`git ${cmd} failed: ${err instanceof Error ? err.message : String(err)}`]);
+}
+
+function assertGitOk(args: string[], done: GitRes): string {
+  if (done.status !== 0) {
+    throw new InputError([
+      `git ${args.slice(0, 2).join(" ")} failed: ${done.stderr.trim() || done.status}`,
+    ]);
+  }
+  return done.stdout;
+}
+
+function runGitSync(repo: string, args: string[]): GitRes {
   const done = spawnSync("git", ["-C", repo, ...args], {
     encoding: "utf8",
     timeout: GIT_TIMEOUT_SECONDS * 1000,
-    maxBuffer: GIT_MAX_OUTPUT_BYTES,
+    maxBuffer: GIT_MAX_BYTES,
   });
-  if (done.error) {
-    const code = (done.error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") throw new InputError(["git: not found on PATH"]);
-    if (code === "ETIMEDOUT") {
-      throw new InputError([
-        `git ${args.slice(0, 2).join(" ")} timed out after ${GIT_TIMEOUT_SECONDS} s`,
-      ]);
-    }
-    throw new InputError([`git ${args.slice(0, 2).join(" ")} failed: ${done.error.message}`]);
-  }
+  if (done.error) throwGitErr(args, done.error);
   return done;
 }
 
-async function runGitAsync(repo: string, args: string[], signal?: AbortSignal) {
+async function runGitAsync(repo: string, args: string[], signal?: AbortSignal): Promise<GitRes> {
   signal?.throwIfAborted();
   try {
     const res = await runProcess("git", ["-C", repo, ...args], {
       cwd: process.cwd(),
       timeoutMs: GIT_TIMEOUT_SECONDS * 1000,
-      maxOutputBytes: GIT_MAX_OUTPUT_BYTES,
+      maxOutputBytes: GIT_MAX_BYTES,
       signal,
     });
     if (res.cancelled) throw new InputError(["git operation aborted"]);
@@ -98,157 +106,96 @@ async function runGitAsync(repo: string, args: string[], signal?: AbortSignal) {
     }
     return { status: res.exitCode, stdout: res.stdout, stderr: res.stderr };
   } catch (err) {
-    if (err instanceof InputError) throw err;
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      throw new InputError(["git: not found on PATH"]);
-    }
-    throw new InputError([
-      `git ${args.slice(0, 2).join(" ")} failed: ${err instanceof Error ? err.message : String(err)}`,
-    ]);
+    throwGitErr(args, err);
   }
 }
 
-function gitOrThrow(repo: string, ...args: string[]): string {
-  const done = runGitSync(repo, args);
-  if (done.status !== 0) {
-    throw new InputError([
-      `git ${args.slice(0, 2).join(" ")} failed: ${done.stderr.trim() || done.status}`,
-    ]);
-  }
-  return done.stdout;
-}
+const gitOrThrow = (repo: string, ...args: string[]) => assertGitOk(args, runGitSync(repo, args));
+const gitOrThrowAsync = async (repo: string, args: string[], signal?: AbortSignal) =>
+  assertGitOk(args, await runGitAsync(repo, args, signal));
 
-async function gitOrThrowAsync(
-  repo: string,
-  args: string[],
-  signal?: AbortSignal,
-): Promise<string> {
-  const done = await runGitAsync(repo, args, signal);
-  if (done.status !== 0) {
-    throw new InputError([
-      `git ${args.slice(0, 2).join(" ")} failed: ${done.stderr.trim() || done.status}`,
-    ]);
-  }
-  return done.stdout;
-}
-
-export function isRevert(subject: string, body: string): boolean {
+function isRevert(subject: string, body: string): boolean {
   let depth = 0;
   let rest = subject;
   while (rest.startsWith('Revert "')) {
     depth += 1;
-    rest = rest.slice('Revert "'.length);
+    rest = rest.slice(8);
   }
-  if (rest.startsWith('Reapply "')) {
-    depth += 2;
-  }
-  if (depth > 0) return depth % 2 === 1;
-  return REVERTS_RE.test(body);
+  if (rest.startsWith('Reapply "')) depth += 2;
+  return depth > 0 ? depth % 2 === 1 : REVERTS_RE.test(body);
 }
 
 function parseGitLog(out: string): GitLogEntry[] {
   const rows: GitLogEntry[] = [];
   for (const raw of out.split("\x1e")) {
-    const record = raw.replace(/^\n+|\n+$/g, "");
-    if (!record) continue;
-    const parts = record.split("\x1f");
-    const sha = parts[0] ?? "";
-    const parentsRaw = parts[1] ?? "";
-    const subject = parts[2] ?? "";
-    const body = parts.slice(3).join("\x1f");
+    const rec = raw.replace(/^\n+|\n+$/g, "");
+    if (!rec) continue;
+    const [sha = "", parents = "", subject = "", ...body] = rec.split("\x1f");
     rows.push({
       sha,
-      parents: parentsRaw ? parentsRaw.split(" ").filter(Boolean) : [],
+      parents: parents ? parents.split(" ").filter(Boolean) : [],
       subject,
-      body,
+      body: body.join("\x1f"),
     });
   }
   return rows;
 }
 
-function gitLog(repo: string, ...args: string[]): GitLogEntry[] {
-  return parseGitLog(gitOrThrow(repo, "log", "--format=%H%x1f%P%x1f%s%x1f%b%x1e", ...args));
-}
-
-async function gitLogAsync(
-  repo: string,
-  args: string[],
-  signal?: AbortSignal,
-): Promise<GitLogEntry[]> {
-  return parseGitLog(
-    await gitOrThrowAsync(repo, ["log", "--format=%H%x1f%P%x1f%s%x1f%b%x1e", ...args], signal),
-  );
-}
-
-function collectFirstParentSpine(
-  newestMergeSha: string,
-  bySha: Map<string, GitLogEntry>,
-): { spine: GitLogEntry[]; covered: Set<string> } {
+function computeMergeReverts(newestSha: string, batch: GitLogEntry[]) {
+  const bySha = new Map(batch.map((e) => [e.sha, e]));
   const spine: GitLogEntry[] = [];
   const covered = new Set<string>();
-  let cur: string | undefined = newestMergeSha;
-  while (cur && !covered.has(cur)) {
+  for (let cur: string | undefined = newestSha; cur && !covered.has(cur);) {
     const entry = bySha.get(cur);
     if (!entry) break;
     covered.add(cur);
     spine.push(entry);
     cur = entry.parents[0];
   }
-  return { spine, covered };
-}
-
-function markBroughtInReverts(
-  startSha: string,
-  bySha: Map<string, GitLogEntry>,
-  ancestors: Set<string>,
-): boolean {
-  let hasRevert = false;
-  const stack: string[] = [startSha];
-  while (stack.length > 0) {
-    const sha = stack.pop();
-    if (!sha || ancestors.has(sha)) continue;
-    const node = bySha.get(sha);
-    if (!node) continue;
-    ancestors.add(sha);
-    if (isRevert(node.subject, node.body)) hasRevert = true;
-    for (const parent of node.parents) {
-      if (!ancestors.has(parent) && bySha.has(parent)) stack.push(parent);
-    }
-  }
-  return hasRevert;
-}
-
-function computeMergeReverts(
-  newestMergeSha: string,
-  batchEntries: GitLogEntry[],
-): { mergeReverts: Set<string>; covered: Set<string> } {
-  const bySha = new Map<string, GitLogEntry>();
-  for (const entry of batchEntries) bySha.set(entry.sha, entry);
-  const { spine, covered } = collectFirstParentSpine(newestMergeSha, bySha);
   const ancestors = new Set<string>();
   const mergeReverts = new Set<string>();
   for (let i = spine.length - 1; i >= 0; i--) {
     const commit = spine[i];
-    if (commit && markBroughtInReverts(commit.sha, bySha, ancestors)) {
-      mergeReverts.add(commit.sha);
+    if (!commit) continue;
+    let hasRevert = false;
+    const stack = [commit.sha];
+    while (stack.length > 0) {
+      const sha = stack.pop();
+      if (!sha || ancestors.has(sha)) continue;
+      const node = bySha.get(sha);
+      if (!node) continue;
+      ancestors.add(sha);
+      if (isRevert(node.subject, node.body)) hasRevert = true;
+      for (const p of node.parents) if (!ancestors.has(p) && bySha.has(p)) stack.push(p);
     }
+    if (hasRevert) mergeReverts.add(commit.sha);
   }
   return { mergeReverts, covered };
 }
 
-function buildLandedRows(
-  firstParents: GitLogEntry[],
-  mergeReverts: Set<string>,
-): Array<{ sha: string; subject: string; revert: boolean }> {
-  return firstParents.map(({ sha, subject, body }) => ({
+const buildLandedRows = (first: GitLogEntry[], mergeReverts: Set<string>): LandedRow[] =>
+  first.map(({ sha, subject, body }) => ({
     sha,
     subject,
     revert: isRevert(subject, body) || mergeReverts.has(sha),
   }));
+
+function validateBranch(branch: string): void {
+  if (branch.startsWith("-"))
+    throw new InputError([`branch: ${JSON.stringify(branch)} is not a branch name`]);
 }
 
-function pendingMergeCommits(firstParents: GitLogEntry[]): GitLogEntry[] {
-  return firstParents.filter((c) => !isRevert(c.subject, c.body) && c.parents.length > 1);
+function validateRef(ref: string): void {
+  if (!ref.trim() || ref.startsWith("-") || ref.includes("\0")) {
+    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
+  }
+}
+
+function mergeBatchPlan(first: GitLogEntry[]) {
+  const merges = first.filter((c) => !isRevert(c.subject, c.body) && c.parents.length > 1);
+  const newest = merges[0];
+  const rangeStart = merges[merges.length - 1]?.parents[0];
+  return newest && rangeStart ? { merges, newest, rangeStart } : null;
 }
 
 export function landedChanges(
@@ -256,32 +203,36 @@ export function landedChanges(
   branch: string,
   since: string,
   until?: string | null,
-): Array<{ sha: string; subject: string; revert: boolean }> {
-  if (branch.startsWith("-")) {
-    throw new InputError([`branch: ${JSON.stringify(branch)} is not a branch name`]);
-  }
+): LandedRow[] {
+  validateBranch(branch);
   gitOrThrow(repo, "rev-parse", "--git-dir");
   if (runGitSync(repo, ["rev-parse", "--verify", "--quiet", `${branch}^{commit}`]).status !== 0) {
     throw new InputError([`branch: ${branch} does not resolve to a commit in ${repo}`]);
   }
-  const windowArgs = [`--since=${since}`, ...(until ? [`--until=${until}`] : [])];
-  const firstParents = gitLog(repo, "--first-parent", ...windowArgs, branch, "--");
-  const merges = pendingMergeCommits(firstParents);
-  if (!merges.length) return buildLandedRows(firstParents, new Set());
-
-  const newest = merges[0];
-  const oldest = merges[merges.length - 1];
-  const rangeStart = oldest?.parents[0];
-  if (!newest || !rangeStart) return buildLandedRows(firstParents, new Set());
-
-  const batch = gitLog(repo, `${rangeStart}..${newest.sha}`, "--");
-  const { mergeReverts, covered } = computeMergeReverts(newest.sha, batch);
-  for (const m of merges) {
-    if (covered.has(m.sha) || !m.parents[0]) continue;
-    const broughtIn = gitLog(repo, `${m.parents[0]}..${m.sha}`, "--");
-    if (broughtIn.some((c) => isRevert(c.subject, c.body))) mergeReverts.add(m.sha);
+  const log = (...a: string[]) => parseGitLog(gitOrThrow(repo, "log", LOG_FMT, ...a));
+  const first = log(
+    "--first-parent",
+    `--since=${since}`,
+    ...(until ? [`--until=${until}`] : []),
+    branch,
+    "--",
+  );
+  const plan = mergeBatchPlan(first);
+  if (!plan) return buildLandedRows(first, new Set());
+  const { mergeReverts, covered } = computeMergeReverts(
+    plan.newest.sha,
+    log(`${plan.rangeStart}..${plan.newest.sha}`, "--"),
+  );
+  for (const m of plan.merges) {
+    if (
+      !covered.has(m.sha) &&
+      m.parents[0] &&
+      log(`${m.parents[0]}..${m.sha}`, "--").some((c) => isRevert(c.subject, c.body))
+    ) {
+      mergeReverts.add(m.sha);
+    }
   }
-  return buildLandedRows(firstParents, mergeReverts);
+  return buildLandedRows(first, mergeReverts);
 }
 
 export async function landedChangesAsync(
@@ -290,95 +241,78 @@ export async function landedChangesAsync(
   since: string,
   until?: string | null,
   signal?: AbortSignal,
-): Promise<Array<{ sha: string; subject: string; revert: boolean }>> {
-  if (branch.startsWith("-")) {
-    throw new InputError([`branch: ${JSON.stringify(branch)} is not a branch name`]);
-  }
+): Promise<LandedRow[]> {
+  validateBranch(branch);
   await gitOrThrowAsync(repo, ["rev-parse", "--git-dir"], signal);
-  const verify = await runGitAsync(
-    repo,
-    ["rev-parse", "--verify", "--quiet", `${branch}^{commit}`],
-    signal,
-  );
-  if (verify.status !== 0) {
+  if (
+    (await runGitAsync(repo, ["rev-parse", "--verify", "--quiet", `${branch}^{commit}`], signal))
+      .status !== 0
+  ) {
     throw new InputError([`branch: ${branch} does not resolve to a commit in ${repo}`]);
   }
-  const windowArgs = [`--since=${since}`, ...(until ? [`--until=${until}`] : [])];
-  const firstParents = await gitLogAsync(
-    repo,
-    ["--first-parent", ...windowArgs, branch, "--"],
-    signal,
+  const log = async (...a: string[]) =>
+    parseGitLog(await gitOrThrowAsync(repo, ["log", LOG_FMT, ...a], signal));
+  const first = await log(
+    "--first-parent",
+    `--since=${since}`,
+    ...(until ? [`--until=${until}`] : []),
+    branch,
+    "--",
   );
-  const merges = pendingMergeCommits(firstParents);
-  if (!merges.length) return buildLandedRows(firstParents, new Set());
-
-  const newest = merges[0];
-  const oldest = merges[merges.length - 1];
-  const rangeStart = oldest?.parents[0];
-  if (!newest || !rangeStart) return buildLandedRows(firstParents, new Set());
-
-  const batch = await gitLogAsync(repo, [`${rangeStart}..${newest.sha}`, "--"], signal);
-  const { mergeReverts, covered } = computeMergeReverts(newest.sha, batch);
-  for (const m of merges) {
-    if (covered.has(m.sha) || !m.parents[0]) continue;
-    const broughtIn = await gitLogAsync(repo, [`${m.parents[0]}..${m.sha}`, "--"], signal);
-    if (broughtIn.some((c) => isRevert(c.subject, c.body))) mergeReverts.add(m.sha);
+  const plan = mergeBatchPlan(first);
+  if (!plan) return buildLandedRows(first, new Set());
+  const { mergeReverts, covered } = computeMergeReverts(
+    plan.newest.sha,
+    await log(`${plan.rangeStart}..${plan.newest.sha}`, "--"),
+  );
+  for (const m of plan.merges) {
+    if (
+      !covered.has(m.sha) &&
+      m.parents[0] &&
+      (await log(`${m.parents[0]}..${m.sha}`, "--")).some((c) => isRevert(c.subject, c.body))
+    ) {
+      mergeReverts.add(m.sha);
+    }
   }
-  return buildLandedRows(firstParents, mergeReverts);
+  return buildLandedRows(first, mergeReverts);
 }
 
-function validateOutcomeRow(
-  parsed: unknown,
-  label: string,
-  number: number,
-  problems: string[],
-): OutcomeRow | null {
-  if (!isPlainObject(parsed) || typeof parsed.id !== "string") {
-    problems.push(`${label}:${number}: needs a string id`);
-    return null;
-  }
-  if (
-    typeof parsed.kind !== "string" ||
-    !(OUTCOME_KINDS as readonly string[]).includes(parsed.kind)
-  ) {
-    problems.push(`${label}:${number}: kind must be one of ${OUTCOME_KINDS.join(", ")}`);
-  }
-  if (
-    typeof parsed.status !== "string" ||
-    !(OUTCOME_STATUSES as readonly string[]).includes(parsed.status)
-  ) {
-    problems.push(`${label}:${number}: status must be open or closed`);
-  }
-  if (!Object.hasOwn(parsed, "class_at_merge")) {
-    problems.push(`${label}:${number}: class_at_merge is missing (0, 1, 2 or null)`);
-  } else if (
-    parsed.class_at_merge !== 0 &&
-    parsed.class_at_merge !== 1 &&
-    parsed.class_at_merge !== 2 &&
-    parsed.class_at_merge !== null
-  ) {
-    problems.push(`${label}:${number}: class_at_merge must be 0, 1, 2 or null`);
-  }
-  return parsed as OutcomeRow;
-}
-
-export function parseOutcomes(lines: Iterable<string>, label: string): OutcomeRow[] {
+function parseOutcomes(lines: Iterable<string>, label: string): OutcomeRow[] {
   const rows: OutcomeRow[] = [];
   const problems: string[] = [];
-  let number = 0;
+  let n = 0;
   for (const line of lines) {
-    number += 1;
+    n += 1;
     if (!line.trim()) continue;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
     } catch {
-      // Never echo raw file content from V8/JSC SyntaxError.message into errors.
-      problems.push(`${label}:${number}: not JSON`);
+      problems.push(`${label}:${n}: not JSON`);
       continue;
     }
-    const row = validateOutcomeRow(parsed, label, number, problems);
-    if (row) rows.push(row);
+    if (!isPlainObject(parsed) || typeof parsed.id !== "string") {
+      problems.push(`${label}:${n}: needs a string id`);
+      continue;
+    }
+    if (
+      typeof parsed.kind !== "string" ||
+      !(OUTCOME_KINDS as readonly string[]).includes(parsed.kind)
+    ) {
+      problems.push(`${label}:${n}: kind must be one of ${OUTCOME_KINDS.join(", ")}`);
+    }
+    if (
+      typeof parsed.status !== "string" ||
+      !(OUTCOME_STATUSES as readonly string[]).includes(parsed.status)
+    ) {
+      problems.push(`${label}:${n}: status must be open or closed`);
+    }
+    if (!Object.hasOwn(parsed, "class_at_merge")) {
+      problems.push(`${label}:${n}: class_at_merge is missing (0, 1, 2 or null)`);
+    } else if (![0, 1, 2, null].includes(parsed.class_at_merge as never)) {
+      problems.push(`${label}:${n}: class_at_merge must be 0, 1, 2 or null`);
+    }
+    rows.push(parsed as OutcomeRow);
   }
   if (problems.length) throw new InputError(problems);
   return rows;
@@ -386,38 +320,29 @@ export function parseOutcomes(lines: Iterable<string>, label: string): OutcomeRo
 
 export function readOutcomes(path?: string | null): OutcomeRow[] {
   if (!path || !existsSync(path)) return [];
-  let text: string;
   try {
-    text = readBoundedFile(path, DEFAULT_MAX_TEXT_BYTES);
+    return parseOutcomes(splitLines(readBoundedFile(path, DEFAULT_MAX_TEXT_BYTES)), path);
   } catch (err) {
+    if (err instanceof InputError) throw err;
     throw new InputError([`${path}: ${err instanceof Error ? err.message : String(err)}`]);
   }
-  return parseOutcomes(splitLines(text), path);
 }
 
-function isRecorded(sha: string, rows: OutcomeRow[]): boolean {
-  return rows.some(
-    (row) =>
-      typeof row.revert_sha === "string" &&
-      row.revert_sha.length >= 7 &&
-      sha.startsWith(row.revert_sha),
+const isRecorded = (sha: string, rows: OutcomeRow[]) =>
+  rows.some(
+    (r) =>
+      typeof r.revert_sha === "string" && r.revert_sha.length >= 7 && sha.startsWith(r.revert_sha),
   );
-}
 
-function showAtRef(repo: string, ref: string, path: string): string | null {
-  const done = runGitSync(repo, ["show", `${ref}:${path}`]);
-  return done.status === 0 ? done.stdout : null;
-}
+const showAtRef = (repo: string, ref: string, path: string): string | null => {
+  const d = runGitSync(repo, ["show", `${ref}:${path}`]);
+  return d.status === 0 ? d.stdout : null;
+};
 
-async function showAtRefAsync(
-  repo: string,
-  ref: string,
-  path: string,
-  signal?: AbortSignal,
-): Promise<string | null> {
-  const done = await runGitAsync(repo, ["show", `${ref}:${path}`], signal);
-  return done.status === 0 ? done.stdout : null;
-}
+const showAtRefAsync = async (repo: string, ref: string, path: string, signal?: AbortSignal) => {
+  const d = await runGitAsync(repo, ["show", `${ref}:${path}`], signal);
+  return d.status === 0 ? d.stdout : null;
+};
 
 export interface HealthOptions {
   repo: string;
@@ -430,37 +355,39 @@ export interface HealthOptions {
   ref?: string | null;
 }
 
-function buildHealthReport(
+function finalizeHealth(
   opts: HealthOptions,
   branch: string,
-  changes: Array<{ sha: string; subject: string; revert: boolean }>,
-  rows: OutcomeRow[],
-  ledgerFound: string | null,
+  changes: LandedRow[],
+  refText: string | null,
 ) {
+  let rows: OutcomeRow[];
+  let ledgerFound: string | null;
+  if (opts.ref != null) {
+    rows =
+      refText !== null ? parseOutcomes(splitLines(refText), `${opts.ref}:${opts.outcomes}`) : [];
+    ledgerFound = refText !== null ? `${opts.ref}:${opts.outcomes}` : null;
+  } else {
+    rows = readOutcomes(opts.outcomes);
+    ledgerFound = opts.outcomes && existsSync(opts.outcomes) ? opts.outcomes : null;
+  }
   const minMerges = opts.minMerges ?? 1;
   const reverts = changes.filter((c) => c.revert).map((c) => c.sha);
   const merged = changes.length;
   const per1000 = merged ? roundHalfToEven1((reverts.length * 1000) / merged) : null;
   const reasons: string[] = [];
   if (opts.outcomes && ledgerFound === null) {
-    const label = opts.ref ? `${opts.ref}:${opts.outcomes}` : opts.outcomes;
-    reasons.push(`outcomes ledger ${label} not found`);
+    reasons.push(
+      `outcomes ledger ${opts.ref ? `${opts.ref}:${opts.outcomes}` : opts.outcomes} not found`,
+    );
   }
   const openZero = rows.filter((r) => r.status === "open" && r.class_at_merge === 0);
-  for (const row of openZero) {
-    reasons.push(`outcome ${row.id} (${row.kind}) from a 0_HUMAN landing is open`);
-  }
+  for (const r of openZero)
+    reasons.push(`outcome ${r.id} (${r.kind}) from a 0_HUMAN landing is open`);
   const unrecorded = reverts.filter((sha) => !isRecorded(sha, rows));
-  for (const sha of unrecorded) {
-    reasons.push(`revert ${sha.slice(0, 12)} has no outcome row`);
-  }
+  for (const sha of unrecorded) reasons.push(`revert ${sha.slice(0, 12)} has no outcome row`);
   let rateBreach: boolean | null = null;
-  if (
-    opts.maxPer1000 !== undefined &&
-    opts.maxPer1000 !== null &&
-    merged >= minMerges &&
-    per1000 !== null
-  ) {
+  if (opts.maxPer1000 != null && merged >= minMerges && per1000 !== null) {
     rateBreach = per1000 > opts.maxPer1000;
     if (rateBreach) {
       reasons.push(
@@ -485,77 +412,28 @@ function buildHealthReport(
   };
 }
 
-function validateRef(ref: string): void {
-  if (ref.trim().length === 0 || ref.startsWith("-") || ref.includes("\0")) {
-    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
-  }
-}
-
 export function health(opts: HealthOptions) {
   if (opts.ref != null) validateRef(opts.ref);
   const branch = opts.ref ?? opts.branch;
   const changes = landedChanges(opts.repo, branch, opts.since, opts.until);
-  let rows: OutcomeRow[];
-  let ledgerFound: string | null;
-  if (opts.ref != null) {
-    const ledgerText = opts.outcomes ? showAtRef(opts.repo, opts.ref, opts.outcomes) : null;
-    rows =
-      ledgerText !== null
-        ? parseOutcomes(splitLines(ledgerText), `${opts.ref}:${opts.outcomes}`)
-        : [];
-    ledgerFound = ledgerText !== null ? `${opts.ref}:${opts.outcomes}` : null;
-  } else {
-    rows = readOutcomes(opts.outcomes);
-    ledgerFound = opts.outcomes && existsSync(opts.outcomes) ? opts.outcomes : null;
-  }
-  return buildHealthReport(opts, branch, changes, rows, ledgerFound);
+  const refText =
+    opts.ref != null && opts.outcomes ? showAtRef(opts.repo, opts.ref, opts.outcomes) : null;
+  return finalizeHealth(opts, branch, changes, refText);
 }
 
 export async function healthAsync(opts: HealthOptions, signal?: AbortSignal) {
   if (opts.ref != null) validateRef(opts.ref);
   const branch = opts.ref ?? opts.branch;
   const changes = await landedChangesAsync(opts.repo, branch, opts.since, opts.until, signal);
-  let rows: OutcomeRow[];
-  let ledgerFound: string | null;
-  if (opts.ref != null) {
-    const ledgerText = opts.outcomes
+  const refText =
+    opts.ref != null && opts.outcomes
       ? await showAtRefAsync(opts.repo, opts.ref, opts.outcomes, signal)
       : null;
-    rows =
-      ledgerText !== null
-        ? parseOutcomes(splitLines(ledgerText), `${opts.ref}:${opts.outcomes}`)
-        : [];
-    ledgerFound = ledgerText !== null ? `${opts.ref}:${opts.outcomes}` : null;
-  } else {
-    rows = readOutcomes(opts.outcomes);
-    ledgerFound = opts.outcomes && existsSync(opts.outcomes) ? opts.outcomes : null;
-  }
-  return buildHealthReport(opts, branch, changes, rows, ledgerFound);
+  return finalizeHealth(opts, branch, changes, refText);
 }
 
-function collectPolicyFiles(out: string): Set<string> {
-  const files = new Set<string>();
-  for (const name of out.split("\0")) {
-    if (name && basename(name) === POLICY_FILE) files.add(name);
-  }
-  return files;
-}
-
-function policyFilesAt(root: string, ref: string): Set<string> {
-  validateRef(ref);
-  return collectPolicyFiles(gitOrThrow(root, "ls-tree", "-r", "--name-only", "-z", ref, "--"));
-}
-
-async function policyFilesAtAsync(
-  root: string,
-  ref: string,
-  signal?: AbortSignal,
-): Promise<Set<string>> {
-  validateRef(ref);
-  return collectPolicyFiles(
-    await gitOrThrowAsync(root, ["ls-tree", "-r", "--name-only", "-z", ref, "--"], signal),
-  );
-}
+const collectPolicyFiles = (out: string) =>
+  new Set(out.split("\0").filter((name) => name && basename(name) === POLICY_FILE));
 
 function resolveStartDir(root: string, raw: string, atRef: Set<string> | null): string {
   if (atRef === null) {
@@ -565,20 +443,17 @@ function resolveStartDir(root: string, raw: string, atRef: Set<string> | null): 
     } catch (err) {
       throw new InputError([`${raw}: ${err instanceof Error ? err.message : String(err)}`]);
     }
-    if (!isPathInsideRoot(root, full)) {
-      throw new InputError([`${raw}: outside ${root}`]);
-    }
+    if (!isPathInsideRoot(root, full)) throw new InputError([`${raw}: outside ${root}`]);
     const rel = relative(root, full);
-    const isDir = existsSync(full) && statSync(full).isDirectory();
-    const current = isDir ? rel : dirname(rel);
-    return current === "." ? "" : current;
+    const cur = existsSync(full) && statSync(full).isDirectory() ? rel : dirname(rel);
+    return cur === "." ? "" : cur;
   }
   const rel = normalize(raw);
   if (isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
     throw new InputError([`${raw}: outside ${root}`]);
   }
-  const current = dirname(rel);
-  return current === "." ? "" : current;
+  const cur = dirname(rel);
+  return cur === "." ? "" : cur;
 }
 
 function evaluatePolicyChains(
@@ -590,41 +465,52 @@ function evaluatePolicyChains(
 ) {
   const chains: Record<string, string[]> = Object.create(null);
   for (const raw of paths) {
-    // Git -z never quotes paths. A leading quote there is part of the filename.
     if (pathFormat === "plain" && raw.startsWith('"')) {
       throw new InputError([
         `${raw}: quoted by git; list paths with "git -c core.quotepath=off diff --no-renames --name-only -z" and pass -z`,
       ]);
     }
-    let current = resolveStartDir(root, raw, atRef);
+    let cur = resolveStartDir(root, raw, atRef);
     const chain: string[] = [];
     for (;;) {
-      const candidate = current ? join(current, POLICY_FILE) : POLICY_FILE;
+      const cand = cur ? join(cur, POLICY_FILE) : POLICY_FILE;
       const found =
         atRef !== null
-          ? atRef.has(candidate)
-          : existsSync(join(root, candidate)) && statSync(join(root, candidate)).isFile();
-      if (found) chain.push(candidate);
-      const parent = dirname(current);
-      if (!current || parent === current) break;
-      current = parent === "." ? "" : parent;
+          ? atRef.has(cand)
+          : existsSync(join(root, cand)) && statSync(join(root, cand)).isFile();
+      if (found) chain.push(cand);
+      const parent = dirname(cur);
+      if (!cur || parent === cur) break;
+      cur = parent === "." ? "" : parent;
     }
     chains[raw] = chain;
   }
-  const policyFiles = [...new Set(Object.values(chains).flat())].sort();
-  const uncovered = Object.entries(chains)
-    .filter(([, chain]) => chain.length === 0)
-    .map(([path]) => path)
-    .sort();
-  return { root, ref, paths: chains, policy_files: policyFiles, uncovered };
+  return {
+    root,
+    ref,
+    paths: chains,
+    policy_files: [...new Set(Object.values(chains).flat())].sort(),
+    uncovered: Object.entries(chains)
+      .filter(([, c]) => c.length === 0)
+      .map(([p]) => p)
+      .sort(),
+  };
 }
 
-export function policyChain(rootDir: string, paths: string[], ref: string | null = null) {
+function assertRootDir(rootDir: string): string {
   if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) {
     throw new InputError([`root: ${rootDir} is not a directory`]);
   }
-  const root = realpathSync(rootDir);
-  const atRef = ref === null ? null : policyFilesAt(root, ref);
+  return realpathSync(rootDir);
+}
+
+export function policyChain(rootDir: string, paths: string[], ref: string | null = null) {
+  const root = assertRootDir(rootDir);
+  const atRef =
+    ref === null
+      ? null
+      : (validateRef(ref),
+        collectPolicyFiles(gitOrThrow(root, "ls-tree", "-r", "--name-only", "-z", ref, "--")));
   return evaluatePolicyChains(root, paths, ref, atRef);
 }
 
@@ -635,11 +521,14 @@ export async function policyChainAsync(
   signal?: AbortSignal,
   pathFormat: "plain" | "nul" = "plain",
 ) {
-  if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) {
-    throw new InputError([`root: ${rootDir} is not a directory`]);
-  }
-  const root = realpathSync(rootDir);
-  const atRef = ref === null ? null : await policyFilesAtAsync(root, ref, signal);
+  const root = assertRootDir(rootDir);
+  const atRef =
+    ref === null
+      ? null
+      : (validateRef(ref),
+        collectPolicyFiles(
+          await gitOrThrowAsync(root, ["ls-tree", "-r", "--name-only", "-z", ref, "--"], signal),
+        ));
   return evaluatePolicyChains(root, paths, ref, atRef, pathFormat);
 }
 
@@ -647,23 +536,20 @@ function sectionLines(policy: string, section: string): string[] {
   let inside = false;
   const lines: string[] = [];
   for (const line of splitLines(policy)) {
-    if (line.startsWith("## ")) {
-      inside = line.slice(3).trim().toLowerCase() === section;
-    } else if (inside) {
-      lines.push((line.split("<!--")[0] ?? "").trim());
-    }
+    if (line.startsWith("## ")) inside = line.slice(3).trim().toLowerCase() === section;
+    else if (inside) lines.push((line.split("<!--")[0] ?? "").trim());
   }
   return lines;
 }
 
-function isNamed(value: string | null): boolean {
-  if (value === null) return false;
-  const cleaned = value
-    .trim()
-    .replace(/^`+|`+$/g, "")
-    .trim();
-  return !PLACEHOLDER_RE.test(cleaned);
-}
+const isNamed = (v: string | null) =>
+  v !== null &&
+  !PLACEHOLDER_RE.test(
+    v
+      .trim()
+      .replace(/^`+|`+$/g, "")
+      .trim(),
+  );
 
 function tableCell(policy: string, section: string, row: string): string | null {
   for (const line of sectionLines(policy, section)) {
@@ -683,25 +569,27 @@ function listValue(policy: string, section: string, key: string): string | null 
   for (const line of sectionLines(policy, section)) {
     if (!line.startsWith("-") || !line.includes(":")) continue;
     const idx = line.indexOf(":");
-    const name = line.slice(1, idx).trim().toLowerCase();
-    const value = line.slice(idx + 1).trim();
-    if (name === key) return value;
+    if (line.slice(1, idx).trim().toLowerCase() === key) return line.slice(idx + 1).trim();
   }
   return null;
+}
+
+function resolveLedgerPath(policy: string | null): string {
+  const raw = listValue(policy ?? "", "outcomes", "ledger");
+  return raw && isNamed(raw) ? raw.replace(/^`+|`+$/g, "") : DEFAULT_LEDGER;
 }
 
 function buildSetupReport(
   ref: string,
   since: string,
-  changes: Array<{ sha: string; subject: string; revert: boolean }>,
+  changes: LandedRow[],
   policy: string | null,
   ledger: string,
   ledgerText: string | null,
 ) {
   const checks: Array<{ name: string; ok: boolean; detail: string; fix: string }> = [];
-  const check = (name: string, ok: boolean, detail: string, fix: string) => {
+  const check = (name: string, ok: boolean, detail: string, fix: string) =>
     checks.push({ name, ok, detail, fix: ok ? "" : fix });
-  };
   check(
     "policy",
     policy !== null,
@@ -717,12 +605,12 @@ function buildSetupReport(
     "put the owner handle under ## Humans",
   );
   for (const signal of ["tests", "security"] as const) {
-    const source = tableCell(text, "signals", signal);
+    const src = tableCell(text, "signals", signal);
     check(
       signal,
-      isNamed(source),
-      isNamed(source)
-        ? `${signal} source: ${source}`
+      isNamed(src),
+      isNamed(src)
+        ? `${signal} source: ${src}`
         : `POLICY.md § Signals names no source for ${signal}`,
       `name the command or scanner for ${signal} under ## Signals; until then it reads not_run`,
     );
@@ -742,16 +630,11 @@ function buildSetupReport(
     unrecorded.length === 0,
     unrecorded.length === 0
       ? `every revert since ${since} has an outcome row`
-      : `${unrecorded.length} revert(s) since ${since} with no outcome row: ${unrecorded.map((sha) => sha.slice(0, 12)).join(", ")}`,
+      : `${unrecorded.length} revert(s) since ${since} with no outcome row: ${unrecorded.map((s) => s.slice(0, 12)).join(", ")}`,
     "add one outcome row per revert, citing it in revert_sha",
   );
   const missing = checks.filter((c) => !c.ok).map((c) => c.name);
   return { ref, since, ready: missing.length === 0, missing, checks };
-}
-
-function resolveLedgerPath(policy: string | null): string {
-  const ledgerRaw = listValue(policy ?? "", "outcomes", "ledger");
-  return ledgerRaw && isNamed(ledgerRaw) ? ledgerRaw.replace(/^`+|`+$/g, "") : DEFAULT_LEDGER;
 }
 
 export function setup(repo: string, ref = "origin/main", since = "30 days ago") {
@@ -759,8 +642,7 @@ export function setup(repo: string, ref = "origin/main", since = "30 days ago") 
   const changes = landedChanges(repo, ref, since);
   const policy = showAtRef(repo, ref, POLICY_FILE);
   const ledger = resolveLedgerPath(policy);
-  const ledgerText = showAtRef(repo, ref, ledger);
-  return buildSetupReport(ref, since, changes, policy, ledger, ledgerText);
+  return buildSetupReport(ref, since, changes, policy, ledger, showAtRef(repo, ref, ledger));
 }
 
 export async function setupAsync(
@@ -773,6 +655,12 @@ export async function setupAsync(
   const changes = await landedChangesAsync(repo, ref, since, null, signal);
   const policy = await showAtRefAsync(repo, ref, POLICY_FILE, signal);
   const ledger = resolveLedgerPath(policy);
-  const ledgerText = await showAtRefAsync(repo, ref, ledger, signal);
-  return buildSetupReport(ref, since, changes, policy, ledger, ledgerText);
+  return buildSetupReport(
+    ref,
+    since,
+    changes,
+    policy,
+    ledger,
+    await showAtRefAsync(repo, ref, ledger, signal),
+  );
 }

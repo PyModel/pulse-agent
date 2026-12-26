@@ -10,6 +10,7 @@ import {
   formatValidatedJson,
 } from "../core/protocol.js";
 import { stripTerminalControl } from "../util.js";
+import { CLI_COLORS, type Palette, makePalette, pad } from "./cli-util.js";
 
 export interface HistoryOptions {
   repo: string;
@@ -17,13 +18,6 @@ export interface HistoryOptions {
   limit: number;
   output: string;
 }
-
-const cGreen = "52;211;153";
-const cRed = "248;113;113";
-const cBlue = "130;170;255";
-const cCyan = "122;162;247";
-const cPurple = "199;146;234";
-const cOrange = "251;191;36";
 
 export function shouldUseAnsiColor(
   env: NodeJS.ProcessEnv = process.env,
@@ -34,20 +28,6 @@ export function shouldUseAnsiColor(
     return true;
   }
   return isTTY;
-}
-
-function makePalette(color: boolean) {
-  return {
-    fg: (rgb: string, text: string) => (color ? `\x1b[38;2;${rgb}m${text}\x1b[0m` : text),
-    bold: (text: string) => (color ? `\x1b[1m${text}\x1b[22m` : text),
-    dim: (text: string) => (color ? `\x1b[2m${text}\x1b[22m` : text),
-  };
-}
-
-type Palette = ReturnType<typeof makePalette>;
-
-function pad(s: string, n: number): string {
-  return s.length >= n ? s.slice(0, n) : s + " ".repeat(n - s.length);
 }
 
 // Block banner spelling PULSE (P U L S E)
@@ -68,17 +48,18 @@ interface HeaderStats {
 }
 
 function renderHeader(stats: HeaderStats, p: Palette): string {
-  const logo = PULSE_LOGO.map((l) => `  ${p.fg(cCyan, l)}`).join("\n");
+  const logo = PULSE_LOGO.map((l) => `  ${p.fg(CLI_COLORS.cyan, l)}`).join("\n");
   const parts: string[] = [];
-  if (stats.agent) parts.push(`${p.dim("Agent:")} ${p.fg(cBlue, p.bold(stats.agent))}`);
-  parts.push(`${p.dim("Repo:")} ${p.fg(cCyan, p.bold(stats.repo))}`);
-  parts.push(`${p.dim("Runs:")} ${p.fg(cPurple, `#${stats.runs}`)}`);
-  parts.push(`${p.dim("Streaks:")} ${p.fg(cCyan, String(stats.streaks))}`);
-  parts.push(`${p.dim("Jobs:")} ${p.fg(cCyan, String(stats.jobs))}`);
-  if (stats.fixed > 0) parts.push(`${p.dim("Fixed:")} ${p.fg(cPurple, String(stats.fixed))}`);
-  if (stats.escalated > 0) parts.push(`${p.dim("Failed:")} ${p.fg(cRed, String(stats.escalated))}`);
-  const info = parts.join(p.dim("  \u00b7  "));
-  return `\n${logo}\n\n  ${info}\n`;
+  if (stats.agent) parts.push(`${p.dim("Agent:")} ${p.fg(CLI_COLORS.blue, p.bold(stats.agent))}`);
+  parts.push(`${p.dim("Repo:")} ${p.fg(CLI_COLORS.cyan, p.bold(stats.repo))}`);
+  parts.push(`${p.dim("Runs:")} ${p.fg(CLI_COLORS.purple, `#${stats.runs}`)}`);
+  parts.push(`${p.dim("Streaks:")} ${p.fg(CLI_COLORS.cyan, String(stats.streaks))}`);
+  parts.push(`${p.dim("Jobs:")} ${p.fg(CLI_COLORS.cyan, String(stats.jobs))}`);
+  if (stats.fixed > 0)
+    parts.push(`${p.dim("Fixed:")} ${p.fg(CLI_COLORS.purple, String(stats.fixed))}`);
+  if (stats.escalated > 0)
+    parts.push(`${p.dim("Failed:")} ${p.fg(CLI_COLORS.red, String(stats.escalated))}`);
+  return `\n${logo}\n\n  ${parts.join(p.dim("  \u00b7  "))}\n`;
 }
 
 function repoLabel(repoRoot: string): string {
@@ -90,25 +71,19 @@ function repoLabel(repoRoot: string): string {
 }
 
 function statusIcon(s: HistoryStatus, p: Palette): string {
-  switch (s) {
-    case "passed":
-      return p.fg(cGreen, "\u2713");
-    case "fixed":
-      return p.fg(cPurple, "\u270e");
-    case "escalated":
-      return p.fg(cRed, "\u2717");
-  }
+  return s === "passed"
+    ? p.fg(CLI_COLORS.green, "\u2713")
+    : s === "fixed"
+      ? p.fg(CLI_COLORS.purple, "\u270e")
+      : p.fg(CLI_COLORS.red, "\u2717");
 }
 
 function statusLabel(s: HistoryStatus, p: Palette): string {
-  switch (s) {
-    case "passed":
-      return p.fg(cGreen, pad("PASS", 5));
-    case "fixed":
-      return p.fg(cPurple, pad("FIXED", 5));
-    case "escalated":
-      return p.fg(cRed, pad("FAIL", 5));
-  }
+  return s === "passed"
+    ? p.fg(CLI_COLORS.green, pad("PASS", 5))
+    : s === "fixed"
+      ? p.fg(CLI_COLORS.purple, pad("FIXED", 5))
+      : p.fg(CLI_COLORS.red, pad("FAIL", 5));
 }
 
 export function formatRelative(iso: string, refMs: number): string {
@@ -224,10 +199,10 @@ export async function runHistoryCommand(opts: HistoryOptions): Promise<number> {
   process.stdout.write(`  ${line}\n\n`);
 
   const summary = [
-    `${palette.fg(cGreen, palette.bold(String(passed)))} passed streaks`,
-    `${palette.fg(cGreen, palette.dim(`(${passedRuns} runs)`))}`,
-    `${palette.fg(cPurple, palette.bold(String(fixed)))} fixed`,
-    `${palette.fg(cOrange, palette.bold(String(failed)))} escalated`,
+    `${palette.fg(CLI_COLORS.green, palette.bold(String(passed)))} passed streaks`,
+    `${palette.fg(CLI_COLORS.green, palette.dim(`(${passedRuns} runs)`))}`,
+    `${palette.fg(CLI_COLORS.purple, palette.bold(String(fixed)))} fixed`,
+    `${palette.fg(CLI_COLORS.orange, palette.bold(String(failed)))} escalated`,
   ].join(palette.dim("  \u00b7  "));
 
   process.stdout.write(`  ${summary}\n\n`);

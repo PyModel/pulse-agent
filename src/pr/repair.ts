@@ -8,6 +8,7 @@ import { Runner } from "../core/runner.js";
 import { PulseLock } from "../core/watcher.js";
 import { editEnvironment } from "../drivers/process.js";
 import type { AgentDriver } from "../drivers/types.js";
+import { runInIsolatedWorktree } from "../drivers/worktree.js";
 import { capture } from "./process.js";
 import { type Snapshot, isValidGitHubHost, isValidGitHubRepo, resolveGitHubHost } from "./types.js";
 
@@ -227,13 +228,48 @@ export async function repair(snapshot: Snapshot, plan: RepairPlan, external: Abo
           signal.throwIfAborted();
           if ((await changes()).length) throw new Error("Checkout changed during PR refresh");
         }
-        const outcome = await plan.driver.fix(
-          {
-            ...context,
-            command: `${context.command}\nOnly edit these tracked files: ${JSON.stringify(selected)}`,
-          },
+        const outcome = await runInIsolatedWorktree(
+          context,
+          300_000,
           abort,
-          { allowedPaths: selected },
+          async (worktreeDir) => {
+            const inner = await plan.driver.fix(
+              {
+                ...context,
+                repoRoot: worktreeDir,
+                command: `${context.command}\nOnly edit these tracked files: ${JSON.stringify(selected)}`,
+              },
+              abort,
+              { allowedPaths: selected },
+            );
+            if (!inner.applied) return inner;
+            const wtStatus = await capture(
+              "git",
+              [
+                "--no-optional-locks",
+                "--no-replace-objects",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+                "--no-renames",
+              ],
+              signal,
+              env,
+              worktreeDir,
+            );
+            const wtRows = wtStatus.split("\0").filter(Boolean);
+            if (wtRows.some((row) => !row.startsWith(" M ") || !allowed.has(row.slice(3)))) {
+              return {
+                applied: false,
+                reason:
+                  "Unexpected edits in isolated worktree. Discarded without mutating checkout.",
+                driverLog: inner.driverLog,
+              };
+            }
+            return inner;
+          },
         );
         if (!outcome.applied) return outcome;
         if (!(await changes()).length) throw new Error("No source edits to verify");

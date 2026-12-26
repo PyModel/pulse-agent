@@ -347,13 +347,20 @@ async function executeBashCommand(
   }
 }
 
-function buildJobSteps(job: CIJob): Array<{ header: string; cmd: string }> {
+function buildJobSteps(job: CIJob): Array<{ header: string; cmd: string; timeoutMs?: number }> {
   if (job.shellMode === "single-shell") {
     return [
       { header: job.script.map((line) => `$ ${line}\n`).join(""), cmd: job.script.join("\n") },
     ];
   }
-  return job.script.map((cmd) => ({ header: `$ ${cmd}\n`, cmd }));
+  return job.script.map((cmd, i) => {
+    const stepSec = job.stepTimeouts?.[i];
+    return {
+      header: `$ ${cmd}\n`,
+      cmd,
+      ...(stepSec !== undefined ? { timeoutMs: stepSec * 1000 } : {}),
+    };
+  });
 }
 
 type StepResult = Omit<ExecResult, "durationSeconds" | "log">;
@@ -367,7 +374,7 @@ export class LocalExecutor {
   }
 
   private async runSteps(
-    steps: Array<{ header: string; cmd: string }>,
+    steps: Array<{ header: string; cmd: string; timeoutMs?: number }>,
     cwd: string,
     env: NodeJS.ProcessEnv,
     deadline: number,
@@ -379,7 +386,9 @@ export class LocalExecutor {
       appendLog(step.header);
       const remaining = deadline - performance.now();
       if (remaining <= 0) return { exitCode: 124, timedOut: true, cancelled: false };
-      const output = await executeBashCommand(step.cmd, cwd, env, remaining, appendLog, signal);
+      const stepBudget =
+        step.timeoutMs !== undefined ? Math.min(remaining, step.timeoutMs) : remaining;
+      const output = await executeBashCommand(step.cmd, cwd, env, stepBudget, appendLog, signal);
       if ("failedError" in output) {
         appendLog(output.failedError);
         return { exitCode: 1, timedOut: false, cancelled: false, executionError: "process" };
@@ -395,7 +404,13 @@ export class LocalExecutor {
 
   async runJob(job: CIJob, signal?: AbortSignal, options?: RunJobOptions): Promise<ExecResult> {
     const start = performance.now();
-    const deadline = start + this.timeoutSeconds * 1000;
+    const effectiveTimeoutSeconds =
+      job.timeoutSeconds !== undefined &&
+      Number.isFinite(job.timeoutSeconds) &&
+      job.timeoutSeconds > 0
+        ? job.timeoutSeconds
+        : this.timeoutSeconds;
+    const deadline = start + effectiveTimeoutSeconds * 1000;
     const env = buildJobEnv(job);
     let log = "";
     let logBytes = 0;
@@ -448,7 +463,7 @@ export class LocalExecutor {
       signal,
     );
     if (outcome.timedOut) {
-      appendLog(`\nPulse: command timed out after ${this.timeoutSeconds}s\n`);
+      appendLog(`\nPulse: command timed out after ${effectiveTimeoutSeconds}s\n`);
     }
     return result(outcome);
   }

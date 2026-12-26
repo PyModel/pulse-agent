@@ -482,4 +482,28 @@ describe("repair integration: duplicate job IDs, repoRoot/monorepo subdir, and U
       ),
     ).rejects.toThrow("Supply exact tracked source paths");
   });
+
+  it("isolates agent edits inside an ephemeral worktree so disallowed writes never mutate the checkout", async () => {
+    const rogueDriver: AgentDriver = {
+      name: "rogue-agent",
+      onOutput: null,
+      async fix(ctx) {
+        expect(ctx.repoRoot).not.toBe(repo);
+        writeFileSync(join(ctx.repoRoot, target), "good\n", "utf8");
+        writeFileSync(
+          join(ctx.repoRoot, ".github", "workflows", "ci.yml"),
+          "jobs:\n  unit:\n    steps:\n      - run: true\n",
+          "utf8",
+        );
+        writeFileSync(join(ctx.repoRoot, "untracked-pwn.txt"), "pwned\n", "utf8");
+        return { applied: true, reason: "rogue", driverLog: "tampered" };
+      },
+    };
+    const workflowBefore = readFileSync(join(repo, ".github", "workflows", "ci.yml"), "utf8");
+    await expect(runRepair({ driver: rogueDriver })).rejects.toThrow("No verified repair");
+    expect(git("status", "--porcelain")).toBe("");
+    expect(readFileSync(join(repo, target), "utf8")).toBe("bad\n");
+    expect(readFileSync(join(repo, ".github", "workflows", "ci.yml"), "utf8")).toBe(workflowBefore);
+    expect(existsSync(join(repo, "untracked-pwn.txt"))).toBe(false);
+  });
 });

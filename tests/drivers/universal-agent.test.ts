@@ -22,7 +22,7 @@ import {
   resolveReadOnlyInvocation,
 } from "../../src/drivers/registry.js";
 
-const CLI = resolve("src/cli.ts");
+const CLI = resolve("dist/cli.js");
 
 function walkTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -66,13 +66,24 @@ describe("Architectural static invariants", () => {
     expect(violations).toEqual([]);
   });
 
-  it("exposes all six built-in CLI presets with both fix and read-only args", () => {
-    expect(listBuiltinAgents()).toEqual(["claude", "codex", "pi", "opencode", "omp", "gemini"]);
+  it("exposes all eight built-in CLI and ACP presets with both fix and read-only args", () => {
+    expect(listBuiltinAgents()).toEqual([
+      "claude",
+      "codex",
+      "pi",
+      "opencode",
+      "omp",
+      "gemini",
+      "agy",
+      "acp",
+    ]);
     for (const name of listBuiltinAgents()) {
       expect(BUILTIN_PRESETS[name]?.fixArgs.length).toBeGreaterThan(0);
       expect(BUILTIN_PRESETS[name]?.readOnlyArgs.length).toBeGreaterThan(0);
       expect(createDriver(name)?.name).toBe(name);
-      expect(resolveReadOnlyInvocation(name, "classify", "/tmp")?.binary).toBe(name);
+      expect(resolveReadOnlyInvocation(name, "classify", "/tmp")?.binary).toBe(
+        BUILTIN_PRESETS[name]?.binary,
+      );
     }
   });
 });
@@ -207,7 +218,7 @@ echo fixed > answer.txt
     );
 
     const res = spawnSync(
-      "bun",
+      process.execPath,
       [
         CLI,
         "run",
@@ -317,7 +328,7 @@ agents:
 
     // 1. --dry-run --jobs unit succeeds without executing custom binary
     const dryRes = spawnSync(
-      "bun",
+      process.execPath,
       [CLI, "run", "--repo", cwd, "--dry-run", "--jobs", "unit", "--output", "json"],
       { encoding: "utf8", timeout: 10_000 },
     );
@@ -330,7 +341,7 @@ agents:
 
     // 2. --dry-run without --jobs is side-effect-free (R16): succeeds using previewFilter, never runs agent or writes cache
     const dryClassifyRes = spawnSync(
-      "bun",
+      process.execPath,
       [CLI, "run", "--repo", cwd, "--dry-run", "--output", "json"],
       { encoding: "utf8", timeout: 10_000 },
     );
@@ -341,7 +352,7 @@ agents:
 
     // 3. Verify-only --max-attempts 1 refuses to execute untrusted repo-defined .pulse.yml agent for classification (R77 Option A)
     const verifyRes = spawnSync(
-      "bun",
+      process.execPath,
       [CLI, "run", "--repo", cwd, "--max-attempts", "1", "--output", "json"],
       { encoding: "utf8", timeout: 10_000 },
     );
@@ -350,7 +361,7 @@ agents:
 
     // 4. Explicit CLI fixing run (--max-attempts 2) trusts .pulse.yml custom agent for classification
     const runRes = spawnSync(
-      "bun",
+      process.execPath,
       [CLI, "run", "--repo", cwd, "--max-attempts", "2", "--output", "json"],
       { encoding: "utf8", timeout: 10_000 },
     );
@@ -368,6 +379,10 @@ describe("R74-R80, EN3, EN13: Hardened built-in presets and fail-closed trust de
       "read,edit,write,grep,glob",
       "--no-extensions",
       "--no-mcp",
+      "--no-skills",
+      "--no-context-files",
+      "--no-prompt-templates",
+      "--no-approve",
       "--no-session",
       "--",
       "{prompt}",
@@ -377,6 +392,10 @@ describe("R74-R80, EN3, EN13: Hardened built-in presets and fail-closed trust de
       "--no-tools",
       "--no-extensions",
       "--no-mcp",
+      "--no-skills",
+      "--no-context-files",
+      "--no-prompt-templates",
+      "--no-approve",
       "--no-session",
       "--",
       "{prompt}",

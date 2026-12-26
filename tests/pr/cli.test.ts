@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 
-const cli = resolve("src/cli.ts");
+const cli = resolve("dist/cli.js");
 const example = JSON.parse(readFileSync("examples/gate-input.example.json", "utf8"));
 let cwd: string;
 let head: string;
@@ -12,14 +12,13 @@ const file = (name: string) => join(cwd, name);
 const write = (name: string, text: string) => writeFileSync(file(name), text, { mode: 0o700 });
 const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 function invoke(args: string[], extra: Record<string, string> = {}) {
-  const result = spawnSync("bun", [cli, "pr", "owner/demo", "123", ...args], {
+  const result = spawnSync(process.execPath, [cli, "pr", "owner/demo", "123", ...args], {
     cwd,
     encoding: "utf8",
     timeout: 4000,
     env: {
       PATH: `${cwd}:${process.env.PATH}`,
       HOME: cwd,
-      BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
       ...extra,
     },
   });
@@ -175,7 +174,7 @@ it("rejects invalid --wait strings, dot-segment repos, and preserves positional 
   expect(sciWait.code).toBe(2);
   expect(sciWait.output).toMatchObject({ status: "error" });
 
-  const dotRepo = spawnSync("bun", [cli, "pr", "owner/..", "123"], {
+  const dotRepo = spawnSync(process.execPath, [cli, "pr", "owner/..", "123"], {
     cwd,
     encoding: "utf8",
     timeout: 4000,
@@ -186,7 +185,7 @@ it("rejects invalid --wait strings, dot-segment repos, and preserves positional 
   // Repeatable --files placed before <repository> <number> does not swallow positional args
   remote(false);
   const beforePositional = spawnSync(
-    "bun",
+    process.execPath,
     [
       cli,
       "pr",
@@ -208,7 +207,6 @@ it("rejects invalid --wait strings, dot-segment repos, and preserves positional 
       env: {
         PATH: `${cwd}:${process.env.PATH}`,
         HOME: cwd,
-        BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
       },
     },
   );

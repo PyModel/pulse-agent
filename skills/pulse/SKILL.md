@@ -19,7 +19,7 @@ Use the installed `pulse` CLI (with `--output json` or `--output ndjson`) or con
 
 Use the local path for changes without a PR. Check nontrivial code changes before handoff, context switches, completion or push. Respect an explicit stop or validation exclusion. Reuse a passing result only for an unchanged candidate and the same required checks.
 
-1. Run `pulse doctor --output json` to check git, CI config, permissions and available agent CLIs (`claude`, `codex`, `pi`, `opencode`, `omp`, `gemini`, or custom agents defined in `.pulse.yml` / `--agent-cmd`).
+1. Run `pulse doctor --output json` to check git, CI config, permissions and available agent CLIs (`claude`, `codex`, `pi`, `opencode`, `omp`, `gemini`, `agy`, `acp`, or custom agents defined in `.pulse.yml` / `--agent-cmd`).
 2. Preview the actual selection with `pulse run --dry-run --jobs NAMES --output json`. Supply trusted job names explicitly.
 3. Verify without editing via `pulse run --jobs NAMES --max-attempts 1 --output json` (or `--output ndjson` for live structured events) and check every job status and the exit code. Keep the edit loop in the current agent unless delegation is authorized.
 4. To delegate local repair to any CLI coding agent:
@@ -49,6 +49,6 @@ Use `pulse gate decide /path/to/evidence.json --verify-pr` to verify gate eviden
 
 ## MCP and cleanup
 
-Start the stdio MCP server with `pulse mcp` to expose `pulse_doctor`, `pulse_list_agents`, `pulse_list_jobs`, `pulse_dry_run`, `pulse_run`, `pulse_generate`, `pulse_history`, `pulse_pr_status`, `pulse_gate_decide`, `pulse_gate_policy_chain`, `pulse_gate_health`, `pulse_gate_setup`, and the `pulse://skill` resource.
+Start the stdio MCP server with `pulse mcp` to expose `pulse_doctor`, `pulse_list_agents`, `pulse_list_jobs`, `pulse_dry_run`, `pulse_run`, `pulse_generate`, `pulse_history`, `pulse_pr_status`, `pulse_task`, `pulse_gate_decide`, `pulse_gate_policy_chain`, `pulse_gate_health`, `pulse_gate_setup`, and the `pulse://skill` resource. Pass `async: true` to `pulse_run` or `pulse_pr_status` and inspect or cancel with `pulse_task`. Pass `pulse mcp --engine` (or `pulse engine mcp`) only when authorized PR write operations are needed.
 
 Preserve owned evidence across interruption. Check lock identity and live ownership. Never kill a process or delete a lock because of age alone. Clean only proven task resources. Report cleanup errors, uncertain ownership and partial operations. An interrupted run needs fresh evidence.

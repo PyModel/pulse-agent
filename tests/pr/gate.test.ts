@@ -37,8 +37,8 @@ describe("pulse gate policy-chain path streams", () => {
 
   function run(input: string | Buffer, ...args: string[]) {
     const result = spawnSync(
-      "bun",
-      ["src/cli.ts", "gate", "policy-chain", "--root", root, ...args],
+      process.execPath,
+      ["dist/cli.js", "gate", "policy-chain", "--root", root, ...args],
       {
         input,
         encoding: "utf8",

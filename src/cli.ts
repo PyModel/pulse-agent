@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { Command, CommanderError } from "commander";
+import {
+  collectRepeatable,
+  parseNonNegativeNumber,
+  parsePositiveInt,
+} from "./commands/cli-util.js";
 import { runDoctorCommand } from "./commands/doctor.js";
 import { runGenerateCommand } from "./commands/generate.js";
 import { runHistoryCommand } from "./commands/history.js";
@@ -21,43 +26,11 @@ class CliUsageError extends Error {
   }
 }
 
-const STRICT_POSITIVE_INT_RE = /^\d+$/;
-const STRICT_NON_NEGATIVE_NUM_RE = /^\d+(?:\.\d+)?$/;
+const usageErr = (msg: string) => new CliUsageError(msg);
 
 function parseAgentArg(val: string): string {
-  if (!isValidAgentName(val)) {
-    throw new CliUsageError(`Invalid agent name: ${val}`);
-  }
+  if (!isValidAgentName(val)) throw usageErr(`Invalid agent name: ${val}`);
   return val;
-}
-
-function parsePositiveInt(val: string, flag: string): number {
-  const trimmed = val.trim();
-  if (!STRICT_POSITIVE_INT_RE.test(trimmed)) {
-    throw new CliUsageError(`Expected ${flag} to be a positive integer`);
-  }
-  const n = Number(trimmed);
-  if (!Number.isSafeInteger(n) || n <= 0) {
-    throw new CliUsageError(`Expected ${flag} to be a positive integer`);
-  }
-  return n;
-}
-
-function parseNonNegativeNumber(val: string, flag: string): number {
-  const trimmed = val.trim();
-  if (!STRICT_NON_NEGATIVE_NUM_RE.test(trimmed)) {
-    throw new CliUsageError(`Expected ${flag} to be a non-negative number`);
-  }
-  const n = Number(trimmed);
-  if (!Number.isFinite(n) || n < 0) {
-    throw new CliUsageError(`Expected ${flag} to be a non-negative number`);
-  }
-  return n;
-}
-
-function collectRepeatable(val: string, prev: string[]): string[] {
-  prev.push(val);
-  return prev;
 }
 
 function configureCommandTree(cmd: Command): void {
@@ -106,13 +79,13 @@ program
   )
   .option("--model <id>", "Override agent model identifier for supported built-in presets")
   .option("--timeout <seconds>", "Override per-attempt agent timeout in seconds", (v) =>
-    parsePositiveInt(v, "--timeout"),
+    parsePositiveInt(v, "--timeout", usageErr),
   )
   .option("--repo <path>", "Repository root path", ".")
   .option(
     "--max-attempts <n>",
     "Maximum runs per job including verification (1-20)",
-    (v) => parsePositiveInt(v, "--max-attempts"),
+    (v) => parsePositiveInt(v, "--max-attempts", usageErr),
     3,
   )
   .option("--output <format>", "Output format (text|json|ndjson)", "text")
@@ -137,7 +110,7 @@ program
   .option(
     "--debounce <seconds>",
     "Seconds of quiet before re-running in watch mode",
-    (v) => parseNonNegativeNumber(v, "--debounce"),
+    (v) => parseNonNegativeNumber(v, "--debounce", usageErr),
     30,
   )
   .action(async (agent, opts, cmd) => {
@@ -202,7 +175,12 @@ program
   .description("Show recent run history (compacted by streak)")
   .option("--repo <path>", "Repository root path", ".")
   .option("--job <name>", "Filter to a single job name")
-  .option("--limit <n>", "Max finalized entries to show", (v) => parsePositiveInt(v, "--limit"), 50)
+  .option(
+    "--limit <n>",
+    "Max finalized entries to show",
+    (v) => parsePositiveInt(v, "--limit", usageErr),
+    50,
+  )
   .option("--output <format>", "Output format (text|json)", "text")
   .action(async (opts) => {
     process.exitCode = await runHistoryCommand({
@@ -229,7 +207,17 @@ program
     "Allow executing custom agents defined in repository .pulse.yml",
     false,
   )
+  .option(
+    "--engine",
+    "Start the write-capable PR engine MCP server instead of the read-only Pulse MCP server",
+    false,
+  )
   .action(async (opts) => {
+    if (opts.engine) {
+      const { runEngineCli } = await import("#engine-cli");
+      await runEngineCli(["mcp"]);
+      return;
+    }
     process.exitCode = await runMcpCommand({
       allowedRoots: opts.allowAnyRoot ? null : opts.root.length > 0 ? opts.root : undefined,
       allowAgentCmd: opts.allowAgentCmd,

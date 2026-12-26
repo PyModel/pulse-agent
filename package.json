@@ -57,23 +57,24 @@
     "packages/pr-engine/examples/classification"
   ],
   "scripts": {
-    "build": "bun run build:engine && bun run build:pulse",
-    "build:pulse": "node scripts/clean-dist.mjs && tsup",
+    "build": "npm run build:engine && npm run build:pulse",
+    "build:engine": "npm --prefix packages/pr-engine run build",
+    "build:pulse": "node scripts/clean-dist.mjs && tsup && tsc --emitDeclarationOnly",
     "dev": "tsup --watch",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "lint": "node scripts/size.mjs && biome check .",
-    "format": "biome format --write .",
+    "lint": "node scripts/size.mjs && oxlint src/ tests/ scripts/ && oxfmt --check src/ tests/ scripts/",
+    "format": "oxfmt src/ tests/ scripts/",
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
     "knip": "knip --no-exit-code",
-    "check:pr": "cd packages/pr-engine && bun run lint && bun run format:check && bun run typecheck",
+    "check:pr": "npm --prefix packages/pr-engine run lint && npm --prefix packages/pr-engine run format:check && npm --prefix packages/pr-engine run typecheck",
     "test:pr": "node scripts/test-pr.mjs",
+    "test:stress": "node tests/core/process-stress.mjs",
+    "test:evals": "cd packages/pr-engine && node --test 'evals/**/*.test.mjs' && node evals/tokens/bench.mjs --check",
     "prepack": "node scripts/check-package.mjs",
-    "verify": "bun run build:engine && bun run lint && bun run typecheck && bun run check:pr && bun run test && bun run test:stress && bun run build:pulse && node scripts/check-package.mjs && bun run test:pr && bun run test:evals",
-    "test:stress": "bun tests/core/process-stress.ts",
-    "build:engine": "bun run --cwd packages/pr-engine build",
-    "test:evals": "cd packages/pr-engine && node --test 'evals/**/*.test.mjs' && node evals/tokens/bench.mjs --check"
+    "verify:fast": "npm run build:engine && npm run lint && npm run typecheck && npm run build:pulse && npm run test && npm run test:stress && node scripts/check-package.mjs && npm run test:evals",
+    "verify": "npm run verify:fast && npm run check:pr && npm run test:pr"
   },
   "keywords": [
     "ci",
@@ -103,17 +104,15 @@
     "undici": "8.14.1",
     "yaml": "2.9.1"
   },
-  "optionalDependencies": {
-    "@opentui/core": "^0.1.98"
-  },
   "devDependencies": {
-    "@biomejs/biome": "^1.9.0",
-    "@types/node": "^24.0.0",
-    "@vitest/coverage-v8": "^3.0.0",
-    "knip": "^5.0.0",
+    "@types/node": "26.6.12",
+    "@vitest/coverage-v8": "5.1.2",
+    "knip": "6.56.0",
+    "oxfmt": "0.83.0",
+    "oxlint": "1.98.0",
     "tsup": "^8.0.0",
-    "typescript": "^5.7.0",
-    "vitest": "^3.0.0"
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
   },
   "workspaces": ["packages/pr-engine"],
   "imports": {

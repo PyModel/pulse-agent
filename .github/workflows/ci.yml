@@ -32,56 +32,46 @@ jobs:
           node-version: "24.24.0"
           package-manager-cache: false
 
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: "1.5.0"
-
-      - name: Set up Python 3
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12.16"
-
       - name: Install workspace dependencies
         timeout-minutes: 5
-        run: bun install --frozen-lockfile --ignore-scripts
+        run: npm install --ignore-scripts --no-audit --no-fund
 
       - name: Build PR engine
         timeout-minutes: 5
-        run: bun run build:engine
+        run: npm run build:engine
 
       - name: Lint and check file sizes
         timeout-minutes: 3
-        run: bun run lint
+        run: npm run lint
 
       - name: Typecheck
         timeout-minutes: 3
-        run: bun run typecheck
-
-      - name: Check PR engine source and types
-        timeout-minutes: 5
-        run: bun run check:pr
-
-      - name: Run Pulse tests
-        timeout-minutes: 5
-        run: bun run test
-
-      - name: Run process cancellation stress test
-        timeout-minutes: 3
-        run: bun run test:stress
+        run: npm run typecheck
 
       - name: Build Pulse bundle
         timeout-minutes: 3
-        run: bun run build:pulse
+        run: npm run build:pulse
+
+      - name: Run Pulse tests
+        timeout-minutes: 5
+        run: npm run test
+
+      - name: Run process cancellation stress test
+        timeout-minutes: 3
+        run: npm run test:stress
 
       - name: Verify packaged artifacts
         timeout-minutes: 2
         run: node scripts/check-package.mjs
 
-      - name: Run PR engine and gate suites
-        timeout-minutes: 8
-        run: bun run test:pr
-
       - name: Test PR scenarios and grading
         timeout-minutes: 3
-        run: bun run test:evals
+        run: npm run test:evals
+
+      - name: Check PR engine source and types
+        timeout-minutes: 5
+        run: npm run check:pr
+
+      - name: Run PR engine test suite
+        timeout-minutes: 8
+        run: npm run test:pr

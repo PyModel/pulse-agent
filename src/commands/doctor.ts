@@ -24,6 +24,7 @@ import {
 } from "../core/protocol.js";
 import { listBuiltinAgents, listConfiguredAgents, resolveDriverSpec } from "../drivers/registry.js";
 import { redact, which } from "../util.js";
+import { CLI_COLORS, type Palette, makePalette, pad } from "./cli-util.js";
 import { shouldUseAnsiColor } from "./history.js";
 
 interface DoctorOptions {
@@ -48,26 +49,6 @@ interface AgentInventory {
   available: string[];
   configured: string[];
   builtin: string[];
-}
-
-// Same palette as src/core/ui/run-ui.ts
-const cGreen = "52;211;153";
-const cRed = "248;113;113";
-const cCyan = "122;162;247";
-const cOrange = "251;191;36";
-
-function makePalette(color: boolean) {
-  return {
-    fg: (rgb: string, text: string) => (color ? `\x1b[38;2;${rgb}m${text}\x1b[0m` : text),
-    bold: (text: string) => (color ? `\x1b[1m${text}\x1b[22m` : text),
-    dim: (text: string) => (color ? `\x1b[2m${text}\x1b[22m` : text),
-  };
-}
-
-type Palette = ReturnType<typeof makePalette>;
-
-function pad(s: string, n: number): string {
-  return s.length >= n ? s.slice(0, n) : s + " ".repeat(n - s.length);
 }
 
 function checkRuntime(): CheckResult {
@@ -273,11 +254,11 @@ async function runChecks(
 function statusIcon(s: CheckStatus, p: Palette): string {
   switch (s) {
     case "pass":
-      return p.fg(cGreen, "\u2713");
+      return p.fg(CLI_COLORS.green, "\u2713");
     case "fail":
-      return p.fg(cRed, "\u2717");
+      return p.fg(CLI_COLORS.red, "\u2717");
     case "warn":
-      return p.fg(cOrange, "!");
+      return p.fg(CLI_COLORS.orange, "!");
     case "skip":
       return p.dim("\u00bb");
   }
@@ -286,11 +267,11 @@ function statusIcon(s: CheckStatus, p: Palette): string {
 function statusLabel(s: CheckStatus, p: Palette): string {
   switch (s) {
     case "pass":
-      return p.fg(cGreen, pad("PASS", 4));
+      return p.fg(CLI_COLORS.green, pad("PASS", 4));
     case "fail":
-      return p.fg(cRed, pad("FAIL", 4));
+      return p.fg(CLI_COLORS.red, pad("FAIL", 4));
     case "warn":
-      return p.fg(cOrange, pad("WARN", 4));
+      return p.fg(CLI_COLORS.orange, pad("WARN", 4));
     case "skip":
       return p.dim(pad("SKIP", 4));
   }
@@ -299,7 +280,7 @@ function statusLabel(s: CheckStatus, p: Palette): string {
 function printHuman(results: CheckResult[]): void {
   const p = makePalette(shouldUseAnsiColor());
   const line = p.dim("\u2500".repeat(60));
-  process.stdout.write(`\n  ${p.fg(cCyan, p.bold("PULSE"))} ${p.dim("Doctor")}\n\n`);
+  process.stdout.write(`\n  ${p.fg(CLI_COLORS.cyan, p.bold("PULSE"))} ${p.dim("Doctor")}\n\n`);
   process.stdout.write(`  ${line}\n`);
   for (const r of results) {
     const row = `  ${statusIcon(r.status, p)} ${statusLabel(r.status, p)}  ${p.bold(pad(r.name, 22))}${p.dim(r.message)}\n`;
@@ -311,12 +292,10 @@ function printHuman(results: CheckResult[]): void {
   const failed = results.filter((r) => r.status === "fail").length;
   const skipped = results.filter((r) => r.status === "skip").length;
 
-  let summary: string;
-  if (failed === 0) {
-    summary = p.fg(cGreen, p.bold(`PULSE - All ${passed} checks passed`));
-  } else {
-    summary = p.fg(cRed, p.bold(`PULSE - ${failed} failed, ${passed} passed`));
-  }
+  const summary =
+    failed === 0
+      ? p.fg(CLI_COLORS.green, p.bold(`PULSE - All ${passed} checks passed`))
+      : p.fg(CLI_COLORS.red, p.bold(`PULSE - ${failed} failed, ${passed} passed`));
   const skipStr = skipped > 0 ? p.dim(`, ${skipped} skipped`) : "";
   process.stdout.write(`  ${summary}${skipStr}\n\n`);
 }
