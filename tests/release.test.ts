@@ -76,7 +76,8 @@ describe("release contributor credits", () => {
       for await (const chunk of req) raw += chunk;
       const body = raw ? JSON.parse(raw) : {};
       let reply: object = release;
-      if (req.method === "PATCH") release.body = body.body;
+      // GitHub drops the tag of a draft when an update does not repeat it.
+      if (req.method === "PATCH") Object.assign(release, { tag_name: "untagged-1" }, body);
       else if (req.url?.endsWith("/generate-notes")) reply = { body: generated };
       else if (req.url === "/graphql") {
         queries.push(body.variables);
@@ -104,7 +105,7 @@ describe("release contributor credits", () => {
         },
       });
     }
-    return { body: release.body, queries };
+    return { body: release.body, tag: release.tag_name, queries };
   }
 
   it("thanks authors, reviewers and reporters once, without bots or self-reviews", async () => {
@@ -125,8 +126,9 @@ describe("release contributor credits", () => {
       "* @zoe made their first contribution in https://github.com/owner/repo/pull/2",
       "* @dependabot[bot] made their first contribution in https://github.com/owner/repo/pull/3",
     ].join("\n");
-    const { body, queries } = await thank(notes, pages, generated, 2);
+    const { body, tag, queries } = await thank(notes, pages, generated, 2);
     expect(queries[0]).toMatchObject({ base: "refs/tags/v0.1.0", head: "v0.2.0" });
+    expect(tag).toBe("v0.2.0");
     expect(body).toBe(`${notes}
 
 <!-- pulse-contributors:start -->

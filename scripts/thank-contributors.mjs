@@ -150,6 +150,8 @@ const body = sections.length
 if (process.env.DRY_RUN) {
   console.log(body);
 } else {
-  await request("PATCH", `/repos/${repository}/releases/${releaseId}`, { body });
+  // GitHub drops the tag of a draft when an update does not repeat it.
+  const { tag_name } = release;
+  await request("PATCH", `/repos/${repository}/releases/${releaseId}`, { tag_name, body });
   console.log(`Thanked ${everyone.length} contributors in ${release.tag_name}`);
 }
