@@ -13,7 +13,8 @@ import type { AgentDriver, AgentDriverSpec, DriverResult, FixOptions } from "./t
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_ACP_LINE_BYTES = 8 * 1024 * 1024;
 const CLOSE_GRACE_MS = 500;
-const REJECTED_STOP_REASONS = new Set(["refused", "cancelled"]);
+// Every other stop reason (refusal, cancelled, max_tokens, max_turn_requests) leaves the work unfinished.
+const COMPLETED_STOP_REASON = "end_turn";
 
 interface JsonRpcMessage {
   jsonrpc?: string;
@@ -53,6 +54,17 @@ function extractSessionUpdateText(params: Record<string, unknown> | undefined): 
   if (typeof content?.text === "string") return content.text;
   if (typeof params?.text === "string") return params.text;
   return "";
+}
+
+/** Decline without cancelling the turn, so the agent can continue within its granted access. */
+function declinePermission(params: Record<string, unknown> | undefined) {
+  const options = Array.isArray(params?.options) ? params.options : [];
+  const reject = options.find(
+    (option) => option?.kind === "reject_once" && typeof option.optionId === "string",
+  );
+  return reject
+    ? { outcome: "selected", optionId: reject.optionId as string }
+    : { outcome: "cancelled" };
 }
 
 export class AcpDriver implements AgentDriver {
@@ -208,7 +220,7 @@ export class AcpDriver implements AgentDriver {
             send({
               jsonrpc: "2.0",
               id: msg.id,
-              result: { outcome: { outcome: "cancelled" } },
+              result: { outcome: declinePermission(msg.params) },
             });
           } else if (msg.method && msg.id !== undefined) {
             // Reply to unsupported server-initiated requests so the peer does not stall until timeout.
@@ -260,10 +272,10 @@ export class AcpDriver implements AgentDriver {
             sessionId,
             prompt: [{ type: "text", text: prompt }],
           });
-          const stopReason =
-            typeof promptRes.stopReason === "string" ? promptRes.stopReason : undefined;
-          if (stopReason && REJECTED_STOP_REASONS.has(stopReason)) {
-            throw new Error(`ACP session stopped with reason: ${stopReason}`);
+          if (promptRes.stopReason !== COMPLETED_STOP_REASON) {
+            throw new Error(
+              `ACP session stopped before completion: ${String(promptRes.stopReason ?? "missing stopReason")}`,
+            );
           }
           emitter.flush();
           return { exitCode: 0, timedOut, cancelled, error: streamError };

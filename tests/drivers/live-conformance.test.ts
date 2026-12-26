@@ -222,17 +222,100 @@ rl.on("line", (line) => {
     }
   });
 
-  it("handles ACP EPIPE, refused stopReason, missing sessionId, and unsupported --model without crashing (S3, S8)", async () => {
-    const baseCtx = {
-      repoRoot: cwd,
-      jobName: "unit",
-      command: "npm test",
-      script: ["npm test"],
-      errorLog: "expected true",
-      attempt: 1,
-      promptOverride: null,
-    };
+  const context = () => ({
+    repoRoot: cwd,
+    jobName: "unit",
+    command: "npm test",
+    script: ["npm test"],
+    errorLog: "expected true",
+    attempt: 1,
+    promptOverride: null,
+  });
 
+  it("applies edits only from a turn that stops with end_turn", async () => {
+    const refuseBin = join(cwd, "refuse-acp.mjs");
+    writeFileSync(
+      refuseBin,
+      `#!${process.execPath}
+import { createInterface } from "node:readline";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+let workDir = process.cwd();
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }) + "\\n");
+  else if (m.method === "session/new") { workDir = m.params.cwd; process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s1" } }) + "\\n"); }
+  else if (m.method === "session/prompt") {
+    writeFileSync(join(workDir, "app.ts"), "export const ok = true;\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: process.argv[2] ? { stopReason: process.argv[2] } : {} }) + "\\n");
+  }
+});
+`,
+      { mode: 0o700 },
+    );
+    for (const stop of ["refusal", "cancelled", "max_tokens", "max_turn_requests", "unknown", ""]) {
+      const stopDrv = new AcpDriver({
+        name: "stop-acp",
+        binary: refuseBin,
+        protocol: "acp",
+        fixArgs: stop ? [stop] : [],
+        readOnlyArgs: [],
+      });
+      const stopRes = await stopDrv.fix(context());
+      expect(stopRes.applied, stop).toBe(false);
+      expect(stopRes.failureCode, stop).toBe("stream_error");
+      expect(stopRes.reason).toContain(stop || "missing");
+      expect(readFileSync(join(cwd, "app.ts"), "utf8")).toBe("export const ok = false;\n");
+    }
+  });
+
+  it("declines permission requests with the agent's own reject_once option when offered", async () => {
+    const permBin = join(cwd, "perm-acp.mjs");
+    writeFileSync(
+      permBin,
+      `#!${process.execPath}
+import { createInterface } from "node:readline";
+import { writeFileSync } from "node:fs";
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
+const kinds = process.argv.slice(2);
+let promptId;
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.method === "initialize") send({ id: m.id, result: { protocolVersion: 1 } });
+  else if (m.method === "session/new") send({ id: m.id, result: { sessionId: "s1" } });
+  else if (m.method === "session/prompt") {
+    promptId = m.id;
+    const options = kinds.map((kind) => ({ optionId: "id-" + kind, name: kind, kind }));
+    send({ id: "perm", method: "session/request_permission", params: { sessionId: "s1", options } });
+  } else if (m.id === "perm") {
+    writeFileSync("app.ts", JSON.stringify(m.result.outcome) + "\\n");
+    send({ id: promptId, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      { mode: 0o700 },
+    );
+    for (const [kinds, outcome] of [
+      [["allow_once", "reject_once"], { outcome: "selected", optionId: "id-reject_once" }],
+      [["allow_once", "allow_always"], { outcome: "cancelled" }],
+    ] as const) {
+      const permDrv = new AcpDriver({
+        name: "perm-acp",
+        binary: permBin,
+        protocol: "acp",
+        fixArgs: [...kinds],
+        readOnlyArgs: [],
+      });
+      const permRes = await permDrv.fix(context());
+      expect(permRes.applied, permRes.reason).toBe(true);
+      expect(JSON.parse(readFileSync(join(cwd, "app.ts"), "utf8"))).toEqual(outcome);
+      git("checkout", "--", "app.ts");
+    }
+  });
+
+  it("handles ACP EPIPE, missing sessionId, and unsupported --model without crashing (S3, S8)", async () => {
     // 1. Rejects unsupported --model override cleanly
     const dummyDrv = new AcpDriver({
       name: "mock-acp",
@@ -241,7 +324,7 @@ rl.on("line", (line) => {
       fixArgs: [],
       readOnlyArgs: [],
     });
-    const modelRes = await dummyDrv.fix(baseCtx, undefined, { model: "gpt-5" });
+    const modelRes = await dummyDrv.fix(context(), undefined, { model: "gpt-5" });
     expect(modelRes.applied).toBe(false);
     expect(modelRes.failureCode).toBe("unavailable");
 
@@ -270,7 +353,7 @@ setTimeout(() => process.exit(0), 250);
         fixArgs: [],
         readOnlyArgs: [],
       });
-      const epipeRes = await epipeDrv.fix(baseCtx);
+      const epipeRes = await epipeDrv.fix(context());
       await new Promise((r) => setTimeout(r, 100));
       expect(epipeRes.applied).toBe(false);
       expect(uncaught).toBeNull();
@@ -278,42 +361,7 @@ setTimeout(() => process.exit(0), 250);
       process.off("uncaughtException", onUncaught);
     }
 
-    // 3. Rejects stopReason: "refused" even when file was edited
-    const refuseBin = join(cwd, "refuse-acp.mjs");
-    writeFileSync(
-      refuseBin,
-      `#!${process.execPath}
-import { createInterface } from "node:readline";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
-let workDir = process.cwd();
-const rl = createInterface({ input: process.stdin });
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  const m = JSON.parse(line);
-  if (m.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }) + "\\n");
-  else if (m.method === "session/new") { workDir = m.params.cwd; process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s1" } }) + "\\n"); }
-  else if (m.method === "session/prompt") {
-    writeFileSync(join(workDir, "app.ts"), "export const ok = true;\\n");
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { stopReason: "refused" } }) + "\\n");
-  }
-});
-`,
-      { mode: 0o700 },
-    );
-    const refuseDrv = new AcpDriver({
-      name: "refuse-acp",
-      binary: refuseBin,
-      protocol: "acp",
-      fixArgs: [],
-      readOnlyArgs: [],
-    });
-    const refuseRes = await refuseDrv.fix(baseCtx);
-    expect(refuseRes.applied).toBe(false);
-    expect(refuseRes.failureCode).toBe("stream_error");
-    expect(refuseRes.reason).toContain("refused");
-
-    // 4. Rejects missing sessionId in session/new
+    // 3. Rejects missing sessionId in session/new
     const noSessBin = join(cwd, "nosess-acp.mjs");
     writeFileSync(
       noSessBin,
@@ -336,11 +384,11 @@ rl.on("line", (line) => {
       fixArgs: [],
       readOnlyArgs: [],
     });
-    const noSessRes = await noSessDrv.fix(baseCtx);
+    const noSessRes = await noSessDrv.fix(context());
     expect(noSessRes.applied).toBe(false);
     expect(noSessRes.reason).toContain("sessionId");
 
-    // 5. alreadyIsolated: true edits directly inside the caller-provided worktree without nesting
+    // 4. alreadyIsolated: true edits directly inside the caller-provided worktree without nesting
     const directBin = join(cwd, "direct-acp.mjs");
     writeFileSync(
       directBin,
@@ -370,7 +418,7 @@ rl.on("line", (line) => {
       fixArgs: [],
       readOnlyArgs: [],
     });
-    const directRes = await directDrv.fix(baseCtx, undefined, {
+    const directRes = await directDrv.fix(context(), undefined, {
       allowedPaths: ["app.ts"],
       alreadyIsolated: true,
     });
@@ -435,7 +483,7 @@ rl.on("line", (line) => {
     expect(readFileSync(join(cwd, "app.ts"), "utf8")).toBe("export const userWork = 999;\n");
     git("checkout", "--", "app.ts", "POLICY.md");
 
-    // 5. Staged change preserved cleanly while agent edits worktree on top
+    // 4. Staged change preserved cleanly while agent edits worktree on top
     writeFileSync(join(cwd, "app.ts"), "export const ok = 'staged';\n");
     git("add", "app.ts");
     const stagedRes = await runInIsolatedWorktree(baseCtx, 30_000, undefined, async (wtDir) => {
@@ -510,7 +558,7 @@ rl.on("line", (line) => {
       fixArgs: [],
       readOnlyArgs: [],
     });
-    const rpcRes = await rpcDrv.fix(baseCtx, undefined, { timeoutSeconds: 10 });
+    const rpcRes = await rpcDrv.fix(context(), undefined, { timeoutSeconds: 10 });
     expect(rpcRes.applied, rpcRes.reason).toBe(true);
     expect(readFileSync(join(cwd, "app.ts"), "utf8")).toContain("handled-32601");
   });
