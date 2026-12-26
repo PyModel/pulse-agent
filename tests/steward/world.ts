@@ -59,6 +59,14 @@ const page = (all, after, size = state.pageSize) => {
   return { nodes: all.slice(from, to), pageInfo: { hasNextPage: to < all.length, endCursor: String(Math.min(to, all.length)) } };
 };
 const firstComments = (thread) => ({ ...thread, comments: page(thread.comments.nodes) });
+if (args[0] === "run") {
+  // Like \`gh run view --job ID --log-failed\`: job, step and time before every line.
+  const [, , flag, job, which, repo, name] = args;
+  if (flag !== "--job" || repo !== "--repo" || name !== "owner/demo") fail(400);
+  if (which === "--log-failed" && state.noFailedStep) process.exit(0);
+  console.log("unit\\tTest\\t2026-01-01T00:00:00.0000000Z \\u001b[31mlog of job " + job + "\\u001b[0m");
+  process.exit(0);
+}
 if (args[1] === "graphql") {
   const { query, variables: v } = input;
   const reply = (data) => console.log(JSON.stringify({ data }));
@@ -100,7 +108,13 @@ if (part[0] === "collaborators") {
   const permission = state.permissions[part[1]];
   if (!permission) fail(404);
   console.log(JSON.stringify({ permission }));
-} else if (part[0] === "actions") console.log(method === "GET" ? "log of job " + part[2] : "{}");
+} else if (part[0] === "actions") {
+  if (method === "GET") {
+    console.error("the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway");
+    process.exit(1);
+  }
+  console.log("{}");
+}
 else if (part[1] === "comments") {
   Object.values(state.prs).flatMap((pr) => pr.comments).find(({ databaseId }) => databaseId === Number(part[2])).body = input.body;
   console.log("{}");

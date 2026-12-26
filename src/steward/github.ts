@@ -134,6 +134,8 @@ export const checksOf = (pr: PullRequest) =>
 const listsOf = (pr: PullRequest) =>
   [pr.comments, pr.reviews, pr.reviewThreads, checksOf(pr)].filter((list) => list !== undefined);
 
+/** `gh` puts the job, step and time before every line. */
+const LOG_PREFIX_RE = /^[^\t\n]*\t[^\t\n]*\t\uFEFF?\S+ /gm;
 const TIMEOUT_MS = 60_000;
 const MERGEABLE_READS = 3;
 const MERGEABLE_WAIT_MS = 2_000;
@@ -152,8 +154,8 @@ export class GitHub {
     [this.owner = "", this.name = ""] = repo.split("/");
   }
 
-  private async api(args: string[], input?: unknown): Promise<string> {
-    const result = await runProcess("gh", ["api", ...args, ...(input ? ["--input", "-"] : [])], {
+  private async gh(args: string[], input?: unknown): Promise<string> {
+    const result = await runProcess("gh", args, {
       cwd: tmpdir(),
       env: { ...process.env, GH_HOST: this.host, GH_PROMPT_DISABLED: "1" },
       stdin: input ? JSON.stringify(input) : undefined,
@@ -164,6 +166,10 @@ export class GitHub {
     if (result.exitCode === 0) return result.stdout;
     const detail = redact(stripTerminalControl(result.stderr)).replace(/\s+/g, " ").trim();
     throw new Error(`GitHub request failed: ${detail.slice(0, 300) || `exit ${result.exitCode}`}`);
+  }
+
+  private api(args: string[], input?: unknown): Promise<string> {
+    return this.gh(["api", ...args, ...(input ? ["--input", "-"] : [])], input);
   }
 
   // Responses are validated by the callers that act on them.
@@ -270,8 +276,13 @@ export class GitHub {
     return answer;
   }
 
-  jobLog(id: number): Promise<string> {
-    return this.rest("GET", `actions/jobs/${id}/logs`);
+  /** The failed steps, or the whole log when no step is marked as failed, as after a timeout. */
+  async jobLog(id: number): Promise<string> {
+    // `gh api` refuses to return a log with terminal colors, and most logs have them.
+    const read = (part: string) =>
+      this.gh(["run", "view", "--job", String(id), part, "--repo", this.repo]);
+    const log = (await read("--log-failed")) || (await read("--log"));
+    return stripTerminalControl(log).replace(LOG_PREFIX_RE, "");
   }
   rerunFailedJobs(run: number) {
     return this.rest("POST", `actions/runs/${run}/rerun-failed-jobs`);

@@ -260,7 +260,9 @@ async function withLogs(github: GitHub, items: Item[]): Promise<Item[]> {
   return Promise.all(
     items.map(async (item) => {
       if (item.kind !== "check" || !item.job) return item;
-      const log = await github.jobLog(item.job).catch(() => "The log is not available.");
+      const log = await github.jobLog(item.job).catch((error: Error) => {
+        return `The log is not available. ${error.message}`;
+      });
       return { ...item, text: `${item.text}\n${truncateErrorLog(log, MAX_LOG_CHARS)}`.trim() };
     }),
   );

@@ -27,7 +27,7 @@ describe("fixing", () => {
     expect(world.remote("log", "-1", "--format=%an %ae|%B", "feature")).toBe(
       "keeper 7+keeper@users.noreply.github.com|Repair the app\n\nRepaired the app.",
     );
-    expect(world.prompts()[0]).toContain("log of job 11");
+    expect(world.prompts()[0]).toMatch(/^log of job 11$/m);
     expect(world.said().at(-1)).toContain(`Pushed ${world.head()}. Repaired the app.`);
     expect(world.state.prs[1].labels).toEqual(["pulse-steward-watching"]);
     expect(world.leftovers()).toEqual([]);
@@ -161,5 +161,12 @@ describe("fixing", () => {
     expect(world.run().first.status).toBe("pushed");
     expect(world.prompts()[0]).toContain("Rename this");
     expect(world.prompts()[0]).toContain("And test it");
+  });
+
+  it("falls back to the whole log when no step failed, as after a timeout", () => {
+    failing();
+    world.change((state) => (state.noFailedStep = true));
+    world.run();
+    expect(world.prompts()[0]).toMatch(/^log of job 11$/m);
   });
 });
