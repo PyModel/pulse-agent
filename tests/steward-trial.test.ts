@@ -2,8 +2,8 @@
 // Temporary file for trying `pulse steward`. It is never merged.
 import { expect, it } from "vitest";
 
-const greeting: number = "hello";
+const message: string = "hello";
 
 it("greets", () => {
-  expect(greeting).toBe("hello");
+  expect(message).toBe("hello");
 });
