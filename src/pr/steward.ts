@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MIT
+import { isDeepStrictEqual } from "node:util";
+import { redact } from "../util.js";
+import { ObservationChanged, oid, sameTarget } from "./evidence.js";
 import { ProviderRetry } from "./provider.js";
 import type { Gate, Snapshot, StewardProgressEvent } from "./types.js";
 
@@ -28,16 +31,29 @@ export interface Operations {
 export type StewardPorts = Operations;
 
 export interface StewardOptions {
+  expectedHead?: string;
   onEvent?: (event: StewardProgressEvent) => void;
 }
 
 interface WaitState {
-  head?: string;
+  expectedHead?: string;
+  initial?: Snapshot;
   quietUntil?: number;
+  throttles: number;
 }
 
 function green(snapshot: Snapshot) {
   return snapshot.state === "green" && !snapshot.draft && !snapshot.failedChecks.length;
+}
+
+function readyDelay(snapshot: Snapshot): number {
+  const delay = snapshot.readyDelayMs ?? 0;
+  if (!Number.isFinite(delay) || delay < 0) throw new Error("Invalid ready delay");
+  return delay;
+}
+
+function stale(initial: Snapshot, snapshot: Snapshot) {
+  return { status: "stale", head: initial.head, previousTarget: initial.target, snapshot };
 }
 
 function safeEmit(
@@ -62,16 +78,26 @@ async function repairOnce(
   safeEmit(onEvent, {
     type: "repair_start",
     head: snapshot.head,
-    failedChecks: snapshot.failedChecks,
+    failedChecks: [...snapshot.failedChecks],
   });
-  const files = await ops.repair(snapshot, signal);
+  signal.throwIfAborted();
+  let files: string[];
+  try {
+    files = await ops.repair(snapshot, signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!(error instanceof ObservationChanged)) throw error;
+    return sameTarget(snapshot, error.current)
+      ? { status: "changed", snapshot: error.current }
+      : stale(snapshot, error.current);
+  }
   signal.throwIfAborted();
   const status = files.length ? "local_candidate" : "not_reproduced";
   const head = snapshot.head;
   try {
     const current = await ops.observe(signal);
     signal.throwIfAborted();
-    if (current.head !== head) return { status: "stale", head, snapshot: current, files };
+    if (!sameTarget(snapshot, current)) return { ...stale(snapshot, current), files };
     return { status, snapshot: current, files };
   } catch (error) {
     signal.throwIfAborted();
@@ -80,7 +106,7 @@ async function repairOnce(
       files,
       verification: "unavailable",
       head,
-      error: error instanceof Error ? error.message : "Failed to refresh PR",
+      error: error instanceof Error ? redact(error.message) : "Failed to refresh PR",
     };
   }
 }
@@ -95,17 +121,19 @@ async function confirm(
   if (!ops.gate) return { status: "gate_required", snapshot };
   const head = snapshot.head;
   safeEmit(onEvent, { type: "gate_check", head });
+  signal.throwIfAborted();
   const gate = await ops.gate(head, signal);
   signal.throwIfAborted();
   if (!gate.may_land || gate.blocked_by.length || gate.head_sha !== head)
     return { status: "blocked", snapshot, gate };
   const last = await ops.observe(signal);
   signal.throwIfAborted();
-  if (last.head !== head) return { status: "stale", head, snapshot: last };
+  if (!sameTarget(snapshot, last)) return stale(snapshot, last);
   const now = performance.now();
   if (
     !green(last) ||
-    (last.readyDelayMs ?? 0) > 0 ||
+    readyDelay(last) > 0 ||
+    !isDeepStrictEqual(snapshot.evidence, last.evidence) ||
     (quietUntil !== undefined && now < quietUntil)
   ) {
     return { status: "changed", snapshot: last };
@@ -121,9 +149,11 @@ async function tick(
 ) {
   const snapshot = await ops.observe(signal);
   signal.throwIfAborted();
-  state.head ??= snapshot.head;
-  if (snapshot.head !== state.head)
-    return { done: { status: "stale", head: state.head, snapshot } };
+  if (state.expectedHead && snapshot.head !== state.expectedHead)
+    return { done: { status: "stale", head: state.expectedHead, snapshot } };
+  state.initial ??= snapshot;
+  if (!sameTarget(state.initial, snapshot)) return { done: stale(state.initial, snapshot) };
+  if (snapshot.draft) return { done: { status: "blocked", snapshot } };
   if (snapshot.state === "failed" && ops.repair && snapshot.failedChecks.length)
     return { repair: snapshot };
   if (!green(snapshot)) {
@@ -132,10 +162,7 @@ async function tick(
     return { done: { status: snapshot.state === "green" ? "blocked" : snapshot.state, snapshot } };
   }
   const now = performance.now();
-  const requestedDelay = snapshot.readyDelayMs ?? 0;
-  if (!Number.isFinite(requestedDelay) || requestedDelay < 0) {
-    throw new Error("Invalid ready delay");
-  }
+  const requestedDelay = readyDelay(snapshot);
   if (requestedDelay > 0) {
     state.quietUntil = Math.max(state.quietUntil ?? 0, now + requestedDelay);
   }
@@ -152,13 +179,21 @@ async function readTick(
   onEvent?: (event: StewardProgressEvent) => void,
 ) {
   try {
-    return await tick(ops, state, signal, onEvent);
+    const result = await tick(ops, state, signal, onEvent);
+    state.throttles = 0;
+    return result;
   } catch (error) {
     if (!(error instanceof ProviderRetry) || !waitSeconds) throw error;
     state.quietUntil = undefined;
     if (!Number.isFinite(error.retryAfterMs) || error.retryAfterMs < 0)
       throw new Error("Invalid provider retry delay");
-    return { done: undefined, repair: undefined, pending: undefined, minimum: error.retryAfterMs };
+    let minimum = error.retryAfterMs;
+    if (error.rateLimited) {
+      if (state.throttles >= 5) throw error;
+      if (state.throttles > 0) minimum = Math.max(minimum, 60_000 * 2 ** state.throttles);
+      state.throttles++;
+    }
+    return { done: undefined, repair: undefined, pending: undefined, minimum };
   }
 }
 
@@ -169,8 +204,11 @@ async function waitForChange(
   stop: AbortSignal,
 ) {
   if (ops.event && pending?.state === "pending" && bounded > 1000) {
-    await pause(1000, stop);
-    await ops.event(bounded - 1000, stop);
+    // Attach first. GitHub does not replay events that occur before subscription.
+    const started = performance.now();
+    await ops.event(bounded, stop);
+    const cooldown = 1000 - (performance.now() - started);
+    if (cooldown > 0) await pause(cooldown, stop);
   } else await pause(bounded, stop);
 }
 
@@ -203,21 +241,28 @@ function emitWaitTick(
   });
 }
 
+function validateWaitOptions(waitSeconds: number, expectedHead?: string) {
+  if (!Number.isSafeInteger(waitSeconds) || waitSeconds < 0 || waitSeconds > 86400)
+    throw new Error("Wait must be 0 to 86400 seconds");
+  if (expectedHead !== undefined && !oid.safeParse(expectedHead).success)
+    throw new Error("Expected a full lowercase PR head SHA");
+}
+
 export async function steward(
   ops: Operations,
   waitSeconds: number,
   signal: AbortSignal,
   options?: StewardOptions,
 ) {
-  if (!Number.isSafeInteger(waitSeconds) || waitSeconds < 0 || waitSeconds > 86400)
-    throw new Error("Wait must be 0 to 86400 seconds");
+  const expectedHead = options?.expectedHead;
+  validateWaitOptions(waitSeconds, expectedHead);
   const onEvent = options?.onEvent ?? ops.onEvent;
   const deadline = performance.now() + waitSeconds * 1000;
   const controller = new AbortController();
   const stop = AbortSignal.any([signal, controller.signal]);
   const expire = () => controller.abort(new Error("PR wait deadline expired"));
   const timer = waitSeconds ? setTimeout(expire, waitSeconds * 1000) : undefined;
-  const state: WaitState = {};
+  const state: WaitState = { expectedHead, throttles: 0 };
   let interval = 5000;
   let attempt = 0;
   function check() {
@@ -235,7 +280,8 @@ export async function steward(
       if (result.repair) return repairOnce(ops, result.repair, signal, onEvent);
       if (!waitSeconds) return { status: "pending", snapshot: result.pending };
       const { bounded, remainingMs } = computeWaitSlice(result.minimum, interval, deadline);
-      emitWaitTick(onEvent, attempt, state.head, result.pending, bounded, remainingMs);
+      emitWaitTick(onEvent, attempt, state.initial?.head, result.pending, bounded, remainingMs);
+      check();
       await waitForChange(ops, result.pending, bounded, stop);
       if (result.minimum <= 0) interval = Math.min(interval * 2, 60_000);
     }

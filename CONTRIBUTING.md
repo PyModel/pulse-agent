@@ -9,13 +9,10 @@ bun install --frozen-lockfile --ignore-scripts
 bun run verify
 ```
 
-Use `bun run test` for the Pulse suite alone. Use a case-sensitive temporary filesystem for the full Shepherd matrix. Run these additional checks after changes to Shepherd.
+Use `bun run test` for the Pulse suite alone. Use a case-sensitive temporary filesystem for the full Shepherd matrix. The full check includes Shepherd lint, formatting and type checks. Run them separately during development with the command below.
 
 ```bash
-cd vendor/pr-shepherd
-pnpm run lint
-pnpm run format:check
-pnpm run typecheck
+bun run check:pr
 ```
 
 ## Commit Conventions

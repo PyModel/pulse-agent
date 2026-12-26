@@ -1,4 +1,5 @@
 /* eslint-disable max-lines */
+import { isReadOnly } from "../execution-context.mts";
 import { restWithRateLimit } from "../github/http.mts";
 import type { CheckRun, ClassifiedCheck, TriagedCheck } from "../types.mts";
 import type { RepoInfo } from "../github/client.mts";
@@ -54,7 +55,7 @@ async function triageCheck(
   }
   const jobs = await fetchJobs(check.runId, repo, jobsCache, stateKey, budget);
   const jobInfo = jobs ? pickJobInfo(jobs, check.name) : undefined;
-  const runAttempt = jobs ? pickRunAttempt(jobs) : undefined;
+  const runAttempt = jobs ? pickRunAttempt(jobs, check) : undefined;
   const logExcerpt =
     check.conclusion !== "CANCELLED" && jobInfo?.jobId
       ? await fetchJobLogExcerpt(
@@ -231,12 +232,23 @@ function normalizeRunAttempt(value: number | undefined): number | undefined {
   return Number.isSafeInteger(value) && (value ?? 0) > 0 ? value : undefined;
 }
 
-function pickRunAttempt(jobs: JobsResponse["jobs"]): number | undefined {
-  for (const job of jobs) {
-    const attempt = normalizeRunAttempt(job.run_attempt);
-    if (attempt !== undefined) return attempt;
+function pickRunAttempt(jobs: JobsResponse["jobs"], check: ClassifiedCheck): number | undefined {
+  // Partial reruns can include untouched sibling jobs from earlier attempts.
+  const matches = jobs.filter((job) => job.name === check.name);
+  const job = matches.length === 1 ? matches[0] : undefined;
+  if (!job || job.conclusion?.toUpperCase() !== check.conclusion) return undefined;
+  if (isReadOnly()) {
+    // The latest REST page can already refer to a newer job than the GraphQL rollup.
+    const ids = /\/actions\/runs\/(\d+)\/job\/(\d+)(?:[?#]|$)/.exec(check.detailsUrl);
+    if (
+      !ids ||
+      ids[1] !== check.runId ||
+      !Number.isSafeInteger(job.id) ||
+      ids[2] !== String(job.id)
+    )
+      return undefined;
   }
-  return undefined;
+  return normalizeRunAttempt(job.run_attempt);
 }
 
 function runBelongsToPr(

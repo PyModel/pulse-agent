@@ -15,6 +15,7 @@ import { parseCIConfig } from "../core/ci-parser.js";
 import { ConfigError, type PulseConfig, loadConfig } from "../core/config.js";
 import { runProcess } from "../core/executor.js";
 import { assertContainedDirectory } from "../core/fs-guard.js";
+import { gitWorktreeEnv } from "../core/git.js";
 import {
   DoctorOutputSchema,
   PROTOCOL_SCHEMA_VERSION,
@@ -69,23 +70,6 @@ function pad(s: string, n: number): string {
   return s.length >= n ? s.slice(0, n) : s + " ".repeat(n - s.length);
 }
 
-const STRIPPED_GIT_ENV = new Set([
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_COMMON_DIR",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-]);
-
-function cleanGitEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { GIT_TERMINAL_PROMPT: "0" };
-  for (const [k, v] of Object.entries(process.env)) {
-    if (!STRIPPED_GIT_ENV.has(k) && v !== undefined) env[k] = v;
-  }
-  return env;
-}
-
 function checkRuntime(): CheckResult {
   const bunVersion = process.versions.bun ?? null;
   if (bunVersion) {
@@ -115,7 +99,7 @@ async function checkGitRepo(repoRoot: string, signal?: AbortSignal): Promise<Che
   try {
     const git = await runProcess("git", ["rev-parse", "--show-toplevel"], {
       cwd: repoRoot,
-      env: cleanGitEnv(),
+      env: gitWorktreeEnv(),
       timeoutMs: 5000,
       signal,
     });

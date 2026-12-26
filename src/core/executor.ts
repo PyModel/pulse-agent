@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process";
 import { redact } from "../util.js";
 import { assertContainedDirectory } from "./fs-guard.js";
+import { gitWorktreeEnv } from "./git.js";
 import type { CIJob, ExecResult } from "./models.js";
 
 export interface RunProcessOptions {
@@ -83,11 +84,8 @@ function trimTailBytes(text: string, maxBytes: number): string {
 }
 
 function buildJobEnv(job: CIJob): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    CI: "true",
-    GIT_TERMINAL_PROMPT: "0",
-  };
+  const env = gitWorktreeEnv();
+  env.CI = "true";
   if (job.env) {
     for (const [key, value] of Object.entries(job.env)) {
       if (ENV_KEY_RE.test(key) && typeof value === "string" && !value.includes("\0")) {
@@ -358,6 +356,8 @@ function buildJobSteps(job: CIJob): Array<{ header: string; cmd: string }> {
   return job.script.map((cmd) => ({ header: `$ ${cmd}\n`, cmd }));
 }
 
+type StepResult = Omit<ExecResult, "durationSeconds" | "log">;
+
 export class LocalExecutor {
   constructor(
     public repoRoot: string,
@@ -373,19 +373,20 @@ export class LocalExecutor {
     deadline: number,
     appendLog: (chunk: string) => void,
     signal?: AbortSignal,
-  ): Promise<{ exitCode: number; timedOut: boolean; cancelled: boolean }> {
+  ): Promise<StepResult> {
     for (const step of steps) {
       if (signal?.aborted) return { exitCode: -1, timedOut: false, cancelled: true };
+      appendLog(step.header);
       const remaining = deadline - performance.now();
       if (remaining <= 0) return { exitCode: 124, timedOut: true, cancelled: false };
-      appendLog(step.header);
       const output = await executeBashCommand(step.cmd, cwd, env, remaining, appendLog, signal);
       if ("failedError" in output) {
         appendLog(output.failedError);
-        return { exitCode: 1, timedOut: false, cancelled: false };
+        return { exitCode: 1, timedOut: false, cancelled: false, executionError: "process" };
       }
       if (output.cancelled) return { exitCode: -1, timedOut: false, cancelled: true };
-      if (output.timedOut) return { exitCode: 124, timedOut: true, cancelled: false };
+      if (output.timedOut || performance.now() >= deadline)
+        return { exitCode: 124, timedOut: true, cancelled: false };
       if (output.exitCode !== 0)
         return { exitCode: output.exitCode, timedOut: false, cancelled: false };
     }
@@ -397,30 +398,45 @@ export class LocalExecutor {
     const deadline = start + this.timeoutSeconds * 1000;
     const env = buildJobEnv(job);
     let log = "";
+    let logBytes = 0;
 
     const appendLog = (chunk: string) => {
       if (!chunk) return;
-      log = trimTailBytes(log + chunk, MAX_JOB_LOG_BYTES);
+      // Compact in batches to avoid re-encoding the entire tail for each small write.
+      log += chunk;
+      logBytes += Buffer.byteLength(chunk);
+      if (logBytes > 2 * MAX_JOB_LOG_BYTES) {
+        log = trimTailBytes(log, MAX_JOB_LOG_BYTES);
+        logBytes = Buffer.byteLength(log);
+      }
       options?.onLog?.(redact(chunk));
     };
-    const result = (exitCode: number, timedOut = false, cancelled = false): ExecResult => ({
-      log: redact(log),
-      exitCode,
-      timedOut,
-      cancelled,
+    const result = (outcome: StepResult): ExecResult => ({
+      log: trimTailBytes(redact(log), MAX_JOB_LOG_BYTES),
+      ...outcome,
       durationSeconds: (performance.now() - start) / 1000,
     });
 
-    if (signal?.aborted) return result(-1, false, true);
+    if (signal?.aborted) return result({ exitCode: -1, timedOut: false, cancelled: true });
     if (!job.script.some((cmd) => cmd.trim())) {
       appendLog("(job has no script commands)");
-      return result(127);
+      return result({
+        exitCode: 127,
+        timedOut: false,
+        cancelled: false,
+        executionError: "no_script",
+      });
     }
 
     const dir = resolveJobWorkingDir(this.repoRoot, job.workingDir);
     if (!dir.ok) {
       appendLog(dir.error);
-      return result(1);
+      return result({
+        exitCode: 1,
+        timedOut: false,
+        cancelled: false,
+        executionError: "working_directory",
+      });
     }
 
     const outcome = await this.runSteps(
@@ -434,6 +450,6 @@ export class LocalExecutor {
     if (outcome.timedOut) {
       appendLog(`\nPulse: command timed out after ${this.timeoutSeconds}s\n`);
     }
-    return result(outcome.exitCode, outcome.timedOut, outcome.cancelled);
+    return result(outcome);
   }
 }

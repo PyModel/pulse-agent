@@ -45,7 +45,8 @@ export async function capture(
       cwd: cwd ?? isolatedCwd ?? process.cwd(),
       timeoutMs: 60_000,
       signal,
-      env,
+      // SIGKILL skips the worker's finally block. Keep its temporary home inside the parent's cleanup scope.
+      env: isolatedCwd ? { ...env, TMPDIR: isolatedCwd, TEMP: isolatedCwd, TMP: isolatedCwd } : env,
     });
     signal.throwIfAborted();
     if (result.timedOut) throw new Error(`${binary} timed out`);

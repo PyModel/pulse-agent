@@ -21,6 +21,7 @@ export function parseCheckNodes(
         status,
         conclusion,
         source: "status_context",
+        ...(node.id && { statusContextId: node.id }),
         detailsUrl: node.targetUrl ?? "",
         event: null,
         runId: null,

@@ -628,3 +628,96 @@ describe("Runner", () => {
     });
   });
 });
+
+describe("repair requires a failed command", () => {
+  it.each([
+    {
+      name: "invalid working directory",
+      overrides: { workingDir: "package.json" },
+      diagnostic: /invalid working directory/,
+    },
+    {
+      name: "missing shell",
+      overrides: { env: { PATH: "/missing-pulse-test-shell-directory" } },
+      diagnostic: /process failed: .*ENOENT/,
+    },
+    {
+      name: "stdout limit",
+      overrides: { script: ["head -c 8500000 /dev/zero"] },
+      diagnostic: /stdout exceeded 8 MiB/,
+    },
+    {
+      name: "stderr limit",
+      overrides: { script: ["head -c 8500000 /dev/zero >&2"] },
+      diagnostic: /stderr exceeded 8 MiB/,
+    },
+  ])("escalates $name without invoking an editor", async ({ overrides, diagnostic }) => {
+    const driver = new StubDriver();
+    driver.outcomes = [{ applied: false, reason: "unexpected invocation", driverLog: "" }];
+    const report = await new Runner(process.cwd(), driver, { maxAttempts: 2 }).run([
+      job("verify", overrides),
+    ]);
+    expect(report.overallStatus).toBe("failed");
+    expect(report.jobs[0]?.errorLog).toMatch(diagnostic);
+    expect(driver.calls).toHaveLength(0);
+    expect(report.jobs[0]).toMatchObject({ status: "escalated", attempts: 1, driver: null });
+  });
+
+  it("does not edit any job when the batch has a setup error", async () => {
+    const driver = new StubDriver();
+    const report = await new Runner(process.cwd(), driver, { maxAttempts: 2, failFast: true }).run([
+      job("setup-error", { workingDir: "package.json" }),
+      job("failing", { script: ["exit 1"] }),
+      job("healthy"),
+    ]);
+    expect(driver.calls).toHaveLength(0);
+    expect(report.jobs.map((result) => result.status)).toEqual([
+      "escalated",
+      "escalated",
+      "passed",
+    ]);
+  });
+
+  it("keeps a genuine exit 1 repairable regardless of the diagnostic text", async () => {
+    const driver = new StubDriver();
+    driver.outcomes = [{ applied: false, reason: "checked", driverLog: "" }];
+    const report = await new Runner(process.cwd(), driver, { maxAttempts: 2 }).run([
+      job("verify", { script: ["echo 'Pulse: process failed: stdout exceeded 8 MiB'; exit 1"] }),
+    ]);
+    expect(driver.calls).toHaveLength(1);
+    expect(report.jobs[0]).toMatchObject({ status: "escalated", attempts: 1, driver: "stub" });
+  });
+
+  it("does not start a driver if the notification cancels the fix", async () => {
+    const controller = new AbortController();
+    const driver = new StubDriver();
+    const exec = new StubExecutor();
+    exec.results.set("failing", [execResult({ exitCode: 1 })]);
+    const r = new Runner("/tmp", driver, { maxAttempts: 2 }, exec, {
+      jobStarted() {},
+      jobLogUpdate() {},
+      jobFinished() {},
+      driverStarted() {
+        controller.abort();
+      },
+      driverLogUpdate() {},
+    });
+    const report = await r.run([job("failing")], false, controller.signal);
+    expect(driver.calls).toHaveLength(0);
+    expect(report.jobs[0]).toMatchObject({ status: "not_run", skipReason: "aborted" });
+  });
+});
+
+it.each(["HUP", "INT", "KILL", "TERM"])(
+  "does not treat an interrupted child (SIG%s) as a reproduction",
+  async (signal) => {
+    const driver = new StubDriver();
+    driver.outcomes = [{ applied: false, reason: "unexpected invocation", driverLog: "" }];
+    const report = await new Runner(process.cwd(), driver, { maxAttempts: 2 }).run([
+      job("verify", { script: [`sh -c 'kill -${signal} $$'; true`] }),
+    ]);
+    expect(report.overallStatus).toBe("failed");
+    expect(driver.calls).toHaveLength(0);
+    expect(report.jobs[0]).toMatchObject({ status: "escalated", attempts: 1, driver: null });
+  },
+);

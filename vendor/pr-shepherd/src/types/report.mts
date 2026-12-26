@@ -81,6 +81,15 @@ export interface ShepherdReport {
   knownEventFloorUnix?: number;
   /** PR head branch name. Used to compare a native stack against its trunk. */
   headRefName?: string;
+  /** Raw identity fields for read-only supervisors, from the same batch as headSha. */
+  observation?: {
+    headRepoWithOwner: string | null;
+    baseRefOid?: string;
+    baseTipOid?: string;
+    approvalIds: string[];
+    resolvedThreads?: Array<{ id: string; isOutdated: boolean; commentIds: string[] }>;
+    latestReviewsIncomplete?: true;
+  };
   /** Internal. True when this report was reused from the fingerprint cache. */
   fingerprintReused?: true;
   repo: string;
@@ -290,6 +299,11 @@ export interface AgentCheck {
  * regardless of which action fired.
  */
 export interface RelevantCheck {
+  /** Read-only status preserves GitHub job identity across reruns. */
+  checkRunId?: string;
+  statusContextId?: string;
+  event?: string;
+  runAttempt?: number;
   name: string;
   conclusion: Exclude<CheckConclusion, "SKIPPED" | "NEUTRAL" | null>;
   runId: string | null;

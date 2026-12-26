@@ -86,6 +86,7 @@ export function parseRawPr(
   });
 
   const latestReviews = (raw.latestReviews?.nodes ?? []).map((n) => ({
+    ...(n.id && { id: n.id }),
     login: n.author?.login ?? "unknown",
     state: n.state,
   }));
@@ -287,6 +288,7 @@ export function parseRawPr(
     ...(raw.baseRef?.target?.oid && { baseTipOid: raw.baseRef.target.oid }),
     reviewRequests,
     latestReviews,
+    ...(raw.latestReviews?.pageInfo?.hasPreviousPage && { latestReviewsIncomplete: true as const }),
     reviewThreads,
     comments,
     changesRequestedReviews,

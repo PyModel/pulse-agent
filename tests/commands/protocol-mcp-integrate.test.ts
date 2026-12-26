@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   IntegrateOutputSchema,
   buildMcpConfig,
+  buildSelfContainedSkill,
   resolvePulseCliPath,
 } from "../../src/commands/integrate.js";
 import { createPulseMcpServer, shutdownPulseMcpServer } from "../../src/commands/mcp.js";
@@ -48,6 +49,18 @@ function runCli(args: string[], options: { cwd?: string; input?: string } = {}) 
   if (res.error) throw res.error;
   return res;
 }
+
+it("exports the canonical skill and only substitutes the CLI command", () => {
+  const skill = readFileSync(resolve("skills/pulse/SKILL.md"), "utf8");
+  expect(buildSelfContainedSkill()).toBe(skill);
+  const custom = buildSelfContainedSkill("/opt/bin/agent");
+  expect(custom).toContain("/opt/bin/agent pr OWNER/REPO NUMBER --expect-head SHA");
+  expect(custom).toContain("--require-check NAME");
+  expect(custom).toContain("pulse_pr_status");
+  expect(custom).toContain("pulse://skill");
+  expect(custom).toContain("name: pulse");
+  expect(custom).not.toContain("`pulse ");
+});
 
 describe("100% CLI JSON/NDJSON Schema conformance & integrate", () => {
   let cwd: string;
@@ -428,6 +441,7 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
       const skillRes = await client.readResource({ uri: "pulse://skill" });
       const firstSkill = skillRes.contents[0];
       const skillText = firstSkill && "text" in firstSkill ? firstSkill.text : "";
+      expect(skillText).toBe(readFileSync(resolve("skills/pulse/SKILL.md"), "utf8"));
       expect(skillText).toContain("pulse mcp");
       expect(skillText).not.toContain("../../vendor/");
 

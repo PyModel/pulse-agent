@@ -9,9 +9,9 @@ Pulse runs local verification jobs, investigates failed GitHub checks and evalua
 **Build and verification prerequisites**: Bun (workspace scripts and `tsup`), `pnpm` (builds `vendor/pr-shepherd`), and Python 3 (runs the upstream `vendor/autonomous-pr/tests/test_gate.py` parity check inside `bun run verify`).
 
 ```sh
-bun install --frozen-lockfile
+bun install --frozen-lockfile --ignore-scripts
 bun run setup:pr
-bun run build
+bun run build:pulse
 node dist/cli.js --help
 bun run verify
 ```
@@ -31,30 +31,37 @@ Pulse supports built-in presets (`claude`, `codex`, `pi`, `opencode`, `omp`, `ge
 
 ```sh
 pulse pr owner/repository 123
-pulse pr owner/repository 123 --wait 900 --gate /trusted/123.json
+pulse pr owner/repository 123 --expect-head "$HEAD_SHA" --require-check Verify \
+  --wait 900 --gate /trusted/123.json
 ```
 
-The first command reads GitHub. It reports failed checks, review blockers or missing policy evidence. A green check list alone returns `gate_required`. The second command waits up to 900 seconds. Add `--subscription ID` to wake on an existing GitHub event subscription. Pulse never creates or deletes subscriptions.
+The first command reports the PR head, checks, review blockers and missing evidence. Green checks alone return `gate_required`.
 
-Use the [gate input example](vendor/autonomous-pr/assets/gate-input.example.json) as a schema. Add `"repo": "owner/repository"`. Replace every example value with observed evidence. Keep the input outside the PR checkout. Pulse evaluates the gate natively in TypeScript (100% parity with Autonomous PR), verifies the target, draft state and counted GitHub approvals, rejects waived signals and stale or session approvals, and rechecks GitHub before reporting readiness.
+For unattended runs, set `HEAD_SHA` to the full lowercase SHA of the revision you reviewed. The second command waits up to 900 seconds for that revision. Replace `Verify` with the exact GitHub check name. Repeat `--require-check` for additional checks. These checks supplement GitHub rules. A missing requested check stays pending. The read-only MCP tool `pulse_pr_status` accepts `expected_head` and `required_checks`.
+
+On github.com, `--subscription ID` can wake the next read from an existing GitHub CLI event subscription. Pulse never creates or deletes subscriptions. Polling still checks for missed events.
+
+Use the [gate input example](vendor/autonomous-pr/assets/gate-input.example.json) as a schema. Add `"repo": "owner/repository"`. Replace every example value with observed evidence. Keep the input outside the PR checkout. Pulse evaluates the gate in TypeScript, verifies the target, draft state and counted GitHub approvals, rejects waived signals and stale or session approvals, and rechecks GitHub before reporting readiness.
 
 | PR exit | Meaning |
 | --- | --- |
-| 0 | Two green observations at one head with a passing gate between them |
+| 0 | Two green observations with matching head, base, checks, approvals and merge rules around a passing gate |
 | 1 | Pending, blocked, stale, failed, missing gate, changed evidence, or local work awaiting remote verification |
 | 2 | Invalid input, missing capability, provider failure, expired deadline or repair error |
 | 129, 130, 143 | Interrupted by HUP, INT or TERM |
 
 ## Reproduce and repair
 
-Inspect the workflow and its scripts first. Only run trusted commands in an isolated, clean checkout at the PR head. The checkout's `origin` must match the PR repository on github.com over HTTPS or SSH. A fork origin will fail this check. Local commands run with your account's permissions.
+Inspect the workflow and its scripts first. Only run trusted commands in an isolated, clean checkout at the PR head. Use a matching HTTPS or SSH `origin` on the selected GitHub host. Pulse only edits same-repository PRs with an identified failed `pull_request` job. Local commands run with your account's permissions.
 
 ```sh
-pulse pr owner/repository 123 --fix codex --check "unit" --job ci.yml:unit --files src/parser.ts
-pulse pr owner/repository 123 --fix custom --agent-cmd "my-agent --fix {prompt}" --check "unit" --job ci.yml:unit --files src/parser.ts
+pulse pr owner/repository 123 --expect-head "$HEAD_SHA" --fix codex --check "unit" --job ci.yml:unit --files src/parser.ts
+pulse pr owner/repository 123 --expect-head "$HEAD_SHA" --fix custom --agent-cmd "my-agent --fix {prompt}" --check "unit" --job ci.yml:unit --files src/parser.ts
 ```
 
-Map a failed remote check to one local workflow job. Pulse requires a local failure before calling the fixer. It allows one edit attempt and reruns the same commands. A passing rerun produces `local_candidate` and exit 1. Inspect the diff and run the complete required checks. Publish only with authority. Collect new gate evidence for the resulting SHA. The PR command never commits, pushes, posts, resolves or merges.
+Map the exact check name to the workflow filename and job ID. Repeat `--files PATH` for each allowed tracked file. Pulse reproduces the failure, then rechecks the PR, run, attempt, check ID and local checkout before the edit. Missing job identity, a changed target, a draft, queue membership or an execution error prevents the edit.
+
+Pulse allows one edit per invocation and reruns the same job. A passing rerun produces `local_candidate` and exit 1. Inspect the diff and run the complete required checks. Publish only with authority. Collect new gate evidence for the resulting SHA. The PR command never commits, pushes, posts, resolves or merges.
 
 ## Local CI
 

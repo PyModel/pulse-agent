@@ -11,6 +11,7 @@ import {
   formatValidatedJson,
 } from "../core/protocol.js";
 import { createDriver, isValidAgentName, listBuiltinAgents } from "../drivers/registry.js";
+import { checkName, requireRepairEvidence, revalidateFailure } from "../pr/evidence.js";
 import {
   InputError,
   fetchPrState,
@@ -325,6 +326,8 @@ function emitPrProgress(repo: string, pr: number, event: StewardProgressEvent): 
 }
 
 interface PrActionOptions {
+  expectHead?: string;
+  requireCheck: string[];
   wait: number;
   subscription?: string;
   gate?: string;
@@ -349,20 +352,26 @@ async function runPrAction(
   const pr = parseTarget(repo, number);
   const driver = repairDriver(opts);
   validateSubscription(opts);
+  if (opts.subscription && resolveGitHubHost() !== "github.com")
+    throw new InputError(["GitHub event subscriptions require github.com"]);
   const repoDir = opts.repo !== undefined ? requireExistingDir(opts.repo, "--repo") : undefined;
   const gateOpts = repoDir ? { root: repoDir } : undefined;
   const { subscription, gate: gatePath, check, job } = opts;
+  if (opts.requireCheck.some((name) => !checkName.safeParse(name).success))
+    throw new InputError(["Expected a nonempty check name without control characters"]);
+  const read = (s: AbortSignal) => observe(repo, pr, s, opts.requireCheck);
   const result = await steward(
     {
       event: subscription ? (ms, s) => waitForEvent(subscription, ms, s) : undefined,
-      observe: (s) => observe(repo, pr, s),
+      observe: read,
       gate: gatePath
         ? (head, s) => checkGate({ repo, pr }, head, gatePath, s, gateOpts)
         : undefined,
       repair:
         driver && check && job
-          ? (snapshot, s) =>
-              repair(
+          ? async (snapshot, s) => {
+              requireRepairEvidence(snapshot, repo, check);
+              return repair(
                 snapshot,
                 {
                   repo,
@@ -371,14 +380,18 @@ async function runPrAction(
                   job,
                   files: opts.files,
                   repoRoot: repoDir,
+                  beforeFix: async (signal) =>
+                    revalidateFailure(snapshot, await read(signal), check),
                 },
                 s,
-              )
+              );
+            }
           : undefined,
       onEvent: opts.output === "ndjson" ? (event) => emitPrProgress(repo, pr, event) : undefined,
     },
     opts.wait,
     signal,
+    { expectedHead: opts.expectHead },
   );
   console.log(
     formatValidatedJson(PrOutputSchema, {
@@ -404,6 +417,13 @@ export function registerPr(program: Command) {
       "Bound the CI wait including final confirmation",
       (v) => parseNonNegativeNumber(v, "--wait"),
       0,
+    )
+    .option("--expect-head <sha>", "Stop as stale if the PR head differs from this commit")
+    .option(
+      "--require-check <name>",
+      "Require this check in addition to GitHub rules (repeatable)",
+      collectRepeatable,
+      [],
     )
     .option("--subscription <id>", "Wake bounded waits from an existing gh event subscription")
     .option("--gate <path>", "Trusted policy evidence JSON for this repository and head")

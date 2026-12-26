@@ -66,6 +66,8 @@ export interface ExecResult {
   timedOut: boolean;
   durationSeconds: number;
   cancelled?: boolean;
+  /** No trustworthy command result exists, even when the synthetic exit is 1. */
+  executionError?: "no_script" | "working_directory" | "process";
 }
 
 /** Point-in-time snapshot of the repository's git state. */

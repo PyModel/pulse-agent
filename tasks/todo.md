@@ -153,3 +153,57 @@ Baseline: `main` at `0bea0ee`. Review batch: `.git/agent-review/B-pulse-audit-2.
 | `bunx knip --no-exit-code` + `dist/cli.js` preservation | PASS: 0 unused files, 0 unused dependencies, `dist/cli.js` intact. |
 | Pure Node 24 compiled CLI, library & MCP stdio smoke (`--version`, `--unknown-flag --output json` exit 2, `gate` example, `integrate --output json`, `dist/index.js` exports, `mcp` JSON-RPC listing all 12 tools) | PASS. |
 | Live GitHub PR / remote mutations / real LLM runs / interactive Bun TTY rendering | NOT_RUN (requires a trusted target PR, live credentials, interactive TTY, and explicit authorization). |
+
+## Autonomous PR monitoring and repair reliability
+
+Base `main` at `7457638`. Original checkout `docs/readme-banner-and-assets` at `ca222de` holds separate documentation. The owner's request covers review, current guidance, local hardening and verification. The worktree uses `fix/pr-loop-reliability`. No remote is configured. No publication, live PR mutation or model run.
+
+- [x] F1 Verify Shepherd identity, readiness confirmation and bounded waiting.
+- [x] F2 Reproduce stale observations, cancellation and partial reruns. Require fresh failure evidence before an edit. Prevent repeated edits on read retries.
+- [x] F3 Separate local execution errors from test failures. Preserve checkout and lock ownership.
+- [x] F4 Update hosted CI and preserve the complete suite and required check name.
+- [x] F5 Check the packaged instructions against the source skill.
+- [x] F6 Confirm cleanup after a hard abort.
+- [x] F7 Test the cache file limit separately from its deadline.
+- [x] F8 Review the final diff and record verification for this candidate.
+
+### Findings and decisions
+
+| ID | Evidence before repair | Applied behavior |
+| --- | --- | --- |
+| F1 | `src/pr/provider.ts` and `steward.ts` could accept different successful runs, approvals and requirements at the same SHA. The offline API test caught a replacement status that still returned ready. | Compare the target throughout a wait. Compare identified checks, status contexts, latest approval IDs and normalized merge requirements on both sides of the gate. Block incomplete evidence, drafts, queued PRs and missing required success. Add optional head and check constraints to CLI and MCP. |
+| F2 | `vendor/pr-shepherd/src/checks/triage.mts` reported attempt 1 for a failed job on attempt 2. Six CLI fixtures showed an edit after the head, base, check, run, attempt or draft state changed during reproduction. | Match the job and run IDs across REST and GraphQL in read-only status. Refresh after reproduction, recheck the checkout and allow one local edit. Reject fork, push and unidentified job evidence. A local edit never yields remote readiness. |
+| F3 | `src/core/executor.ts` returned ordinary failures for setup errors. `src/pr/repair.ts` used a different lock and accepted hidden index paths. | Escalate setup, interruption, output limit and deadline failures. Share the run lock. Recheck the origin, exact job, paths, index flags, clean state and candidate diff. Preserve failed edits for inspection. |
+| F4 | The workflow had five mutable action references, no merge-group trigger and a shared main group. Shepherd source checks were manual. | Pin all five actions and tool versions, use distinct main and queue runs, and cancel superseded PR runs only. Keep hosted Ubuntu, read-only permissions and the full Verify chain. Add `bun run check:pr` locally and in CI. |
+| F5 | The compiled CLI and MCP used stale instructions in `src/commands/integrate.ts`. The initial package comparison failed. | Embed the checked-in skill during build. Check exported bytes at packaging and through MCP. Keep custom commands separate from resource names. |
+| F6 | The forced-abort test in `tests/pr/shepherd-worker.test.ts` found the temporary HOME still on disk. A killed worker cannot run its cleanup. | `src/pr/process.ts` now gives the worker a temporary directory inside the parent cleanup scope. The original cancellation limit still applies. |
+| F7 | FAIL `bun run verify` at tree `1e99bd5b1ed8513e60d817df0b33cd767dd48691`. The cache fixture returned 4,804 of 5,000 expected results under load. Two independent caps competed in one test. | Hold the clock fixed for the file limit test. Keep 5,001 real files. Check the 1,500 ms and 1,501 ms boundaries in a separate test. The production limits are unchanged. |
+
+Independent review found six reproducible cases. Tests now cover replacement status IDs, mixed REST and GraphQL job identities, queue entry, minimized approvals, changed policy and resolved threads. The first full run exposed a missing ID in the summary fragment. The repaired selection covers the batch, summary and pagination queries. Two offline fixtures then caught missing feedback on resolved threads. Pulse now reports their thread IDs, comment IDs and outdated flags separately. They no longer force triage on every poll. Default Shepherd behavior stays available.
+
+**Optimization.** A paired Node 24.22.2 test ran `head -c 8388608 /dev/zero` through the local executor four times per revision. Batching log trimming reduced median elapsed time from 555.5 ms at `7457638` to 169 ms with a 1 MiB tail. This synthetic result does not measure hosted CI. The static CI Optimiser audit moved from 0/5 to 5/5 pinned actions. It has no hosted timing data.
+
+- O1 DECLINED_OPTIONAL. Path filtering could leave a required check pending. Keep all PRs and merge groups covered.
+- O2 DECLINED_OPTIONAL. The remaining cache suggestions overlap. Measure cold and warm installs on the actual runner before adding Bun or pnpm caches.
+- O3 DECLINED_OPTIONAL. Keep test isolation and avoid blanket retries. Require a fresh observation after events. Respect server delay hints and stop after five consecutive quota retries.
+
+### Primary sources checked in December 2026
+
+- GitHub's [December 2 event policy](https://github.blog/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo) affects public repositories. Keep ordinary `pull_request` verification. Follow [secure use](https://docs.github.com/en/actions/reference/security/secure-use) and [merge queue guidance](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue).
+- The [December 17 PR Overview preview](https://github.blog/changelog/2026-12-17-pull-request-overview-page-improvements-public-preview) supports individual reruns and review dismissal. Revalidate both. GitHub's [required check behavior](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) permits some skipped and neutral outcomes. Pulse requires actual success for required checks.
+- GitHub's [December 19 App federation preview](https://github.blog/changelog/2026-12-19-github-apps-now-trust-actions-workflows-as-credentials) lets trusted workflows use OpenID Connect. This workflow needs no App credential or OpenID Connect token. Keep only read access to repository contents.
+- Apply [GitHub quota guidance](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api). Treat [GitHub CLI event streams](https://github.blog/changelog/2026-11-18-wait-for-pull-request-events-with-github-cli) as an optional preview. [Listener events](https://cli.github.com/manual/gh_event_listen) cannot replay missed activity.
+
+### Candidate verification
+
+The code and documentation tree before this task record is `1997dce58c7ddbff12f01af6ddcd061b4649e5e0`. GitHub and editor tests use SIMULATED_PROVIDER. Local versions were Node 24.22.2, Bun 1.5.0, pnpm 12.26.0 and Python 3.15.3. The pinned hosted versions differ.
+
+- PASS `bun install --frozen-lockfile --ignore-scripts` and `actionlint .github/workflows/ci.yml` (1.7.12).
+- PASS compiled Node CLI, offline gate and library, stdio MCP discovery of 12 tools, custom CLI command and identical skill exports. An isolated Git fixture confirmed ready, pending, changed attempt with zero edits, and a local candidate with one edit and unchanged HEAD.
+- PASS `node node_modules/vitest/vitest.mjs run tests/pr/{provider,steward}.test.ts` (121 tests). PASS the same command in Shepherd for `src/commands/iterate/gh-cache.test.mts` (12 tests).
+- PASS `bun run verify` on case-sensitive APFS in 212.75 seconds. All 757 Pulse tests and 73 Python gate tests passed. Shepherd passed 11,388 tests in 969 files. Two Codecov whole-report cases have existing exclusions at `vendor/pr-shepherd/src/classify/standard/standard.test.mts:89`. The stress test cancelled 1,000 process trees and terminated 2,000 PIDs. Packaging verified 652 files. No worker home remained after the final run.
+- PASS `GITHUB_ACTIONS=true bun run test` locally (757 tests, 38 files). PASS `git diff --cached --check` and SHA-256 comparison of all 58 tested files after verification.
+- The final review checked state changes, evidence handling, entry points, tests, CI permissions and the packaged instructions. The temporary test disk was ejected and moved to Trash.
+- Advisory output remains unchanged in scope. Biome reports 12 complexity warnings across the gate code and test suites. Shepherd reports seven Knip configuration hints. Its formatter uses the defaults.
+- BLOCKED hosted CI, repository rule inspection and PR delivery. No Git remote is configured. The owner must identify the target. First publication of the eleven existing commits needs explicit approval. Prefer a private repository.
+- NOT_RUN live GitHub PR and live model. No PR target was supplied. No publication, deployment or merge occurred.

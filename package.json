@@ -45,9 +45,10 @@
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
     "knip": "knip --no-exit-code",
     "setup:pr": "cd vendor/pr-shepherd && pnpm install --ignore-scripts --frozen-lockfile && pnpm run build",
+    "check:pr": "cd vendor/pr-shepherd && pnpm run lint && pnpm run format:check && pnpm run typecheck",
     "test:pr": "node scripts/test-pr.mjs",
     "prepack": "node scripts/check-package.mjs",
-    "verify": "bun run setup:pr && bun run lint && bun run typecheck && bun run test && bun run test:stress && bun run build:pulse && node scripts/check-package.mjs && bun run test:pr",
+    "verify": "bun run setup:pr && bun run lint && bun run typecheck && bun run check:pr && bun run test && bun run test:stress && bun run build:pulse && node scripts/check-package.mjs && bun run test:pr",
     "test:stress": "bun tests/core/process-stress.ts"
   },
   "keywords": [

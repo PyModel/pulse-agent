@@ -212,11 +212,13 @@ query BatchPr($owner: String!, $repo: String!, $pr: Int!) {
           }
         }
       }
-      # Not paginated — capped at 100 distinct reviewers; PRs with more are not plausible
-      # in practice. Used to derive which CHANGES_REQUESTED rows are superseded by a later
-      # APPROVED/DISMISSED review from the same author.
+      # Read-only clients require complete approval identities. Report truncation at 100 reviewers.
       latestReviews(last: 100) {
+        pageInfo {
+          hasPreviousPage
+        }
         nodes {
+          id
           author {
             __typename
             login
@@ -432,6 +434,7 @@ query BatchPr($owner: String!, $repo: String!, $pr: Int!) {
                     }
                   }
                   ... on StatusContext {
+                    id
                     context
                     state
                     createdAt

@@ -33,12 +33,18 @@ interface GitCommandResult {
   timedOut: boolean;
 }
 
-function cleanGitEnv(): NodeJS.ProcessEnv {
+/** Git hooks may hand us repository and index overrides for a different checkout. */
+export function gitWorktreeEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of STRIPPED_GIT_ENV) {
     delete env[key];
   }
   env.GIT_TERMINAL_PROMPT = "0";
+  return env;
+}
+
+function cleanGitEnv(): NodeJS.ProcessEnv {
+  const env = gitWorktreeEnv();
   env.GPG_TTY = "";
   env.PINENTRY_USER_DATA = "non-interactive";
   return env;

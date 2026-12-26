@@ -92,6 +92,7 @@ function checkRuns(rollup: RawCheckRollup, scope: CheckRun["scope"]): CheckRun[]
               ? "FAILURE"
               : null,
         source: "status_context",
+        ...(context.id && { statusContextId: context.id }),
         detailsUrl: "",
         event: null,
         runId: null,

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { LocalExecutor, runProcess } from "../../src/core/executor.js";
 import type { CIJob } from "../../src/core/models.js";
 
@@ -288,4 +288,76 @@ describe("hardening regressions (R26, R27, R28, R29, EN1, EN10)", () => {
       rmSync(base, { recursive: true, force: true });
     }
   });
+});
+
+describe("job deadline", () => {
+  it.each(["before spawn", "before exit"])(
+    "enforces time spent in a log callback %s",
+    async (phase) => {
+      let now = 0;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+      try {
+        const result = await new LocalExecutor("/tmp", 1).runJob(
+          ciJob(["echo event; exit 1"]),
+          undefined,
+          {
+            onLog(chunk) {
+              if (phase === "before spawn" || chunk === "event\n") now = 2000;
+            },
+          },
+        );
+        expect(result).toMatchObject({ timedOut: true, exitCode: 124, cancelled: false });
+        if (phase === "before spawn") expect(result.log).not.toContain("\nevent\n");
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+});
+
+it("verifies the selected checkout even inside a Git hook with its own worktree and index", async () => {
+  const variables = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  ];
+  try {
+    for (const key of variables) vi.stubEnv(key, "/missing-pulse-other-worktree");
+    vi.stubEnv("GIT_TERMINAL_PROMPT", "1");
+    const result = await new LocalExecutor(process.cwd()).runJob(
+      ciJob(
+        [
+          'test "$GIT_TERMINAL_PROMPT" = 0',
+          'test "$(git rev-parse --is-inside-work-tree)" = true',
+          ...variables.map((key) => `test -z "$${key}"`),
+        ],
+        { shellMode: "single-shell" },
+      ),
+    );
+    expect(result.exitCode).toBe(0);
+    expect(process.env.GIT_DIR).toBe("/missing-pulse-other-worktree");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it("keeps the exact UTF-8 log tail through multiple buffer compactions", async () => {
+  const result = await new LocalExecutor("/tmp").runJob(
+    ciJob([`node -e 'process.stdout.write("✓".repeat(1100000) + "end")'`]),
+  );
+  expect(result.exitCode).toBe(0);
+  expect(Buffer.byteLength(result.log)).toBe(1_048_575);
+  expect(result.log).toMatch(/^✓+end$/);
+});
+
+it("caps the returned log after redaction expands a diagnostic", async () => {
+  const result = await new LocalExecutor("/tmp").runJob(
+    ciJob([`node -e 'process.stdout.write("X".repeat(1048576) + "\\nTOKEN=x\\n")'`]),
+  );
+  expect(result.exitCode).toBe(0);
+  expect(result.log.endsWith("TOKEN=[redacted]\n")).toBe(true);
+  expect(Buffer.byteLength(result.log)).toBeLessThanOrEqual(1024 * 1024);
 });

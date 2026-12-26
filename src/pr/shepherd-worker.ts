@@ -31,7 +31,7 @@ const SENSITIVE_ENV_KEY_RE =
 
 export interface ShepherdApiModule {
   createPrShepherd(options: { transport: "graphql"; cwd?: string }): {
-    status(input: { pr: string }): Promise<unknown>;
+    status(input: { pr: string; reportResolvedThreadsSeparately: boolean }): Promise<unknown>;
   };
 }
 
@@ -39,6 +39,7 @@ interface ShepherdErrorLike {
   code?: unknown;
   exitCode?: unknown;
   retryAfterSeconds?: unknown;
+  rateLimitKind?: unknown;
   rateLimit?: { remaining?: unknown; resetAt?: unknown };
 }
 
@@ -133,6 +134,10 @@ function formatErrorPayload(err: unknown): string {
   const message = rawMessage ? redactDiagnostic(rawMessage) : undefined;
   return JSON.stringify({
     errorCode: normalizeExitCode(error?.exitCode),
+    rateLimitKind:
+      error?.rateLimitKind === "primary" || error?.rateLimitKind === "secondary"
+        ? error.rateLimitKind
+        : undefined,
     retryAfterSeconds: normalizePositiveFinite(error?.retryAfterSeconds),
     resetAt: resetRaw !== undefined ? Math.ceil(resetRaw) : undefined,
     ...(code ? { code } : {}),
@@ -162,7 +167,7 @@ export async function runShepherdWorker(apiUrl: string, prRef: string): Promise<
     const mod = (await import(specifier)) as ShepherdApiModule;
     const result = await mod
       .createPrShepherd({ transport: "graphql", cwd: emptyDir })
-      .status({ pr: prRef });
+      .status({ pr: prRef, reportResolvedThreadsSeparately: true });
     return JSON.stringify(result, (key, value) => (REDACTED_KEYS.has(key) ? undefined : value));
   } catch (err) {
     return formatErrorPayload(err);

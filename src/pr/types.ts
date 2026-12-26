@@ -1,5 +1,9 @@
+import type { Evidence, ObservedTarget } from "./evidence.js";
+
 export interface Snapshot {
   head: string;
+  target?: ObservedTarget;
+  evidence?: Evidence;
   state: "pending" | "failed" | "blocked" | "green";
   reasons: string[];
   failedChecks: string[];

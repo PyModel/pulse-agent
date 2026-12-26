@@ -45,6 +45,15 @@ for (const path of paths) {
 const root = process.cwd();
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const skillSource = readFileSync(join(root, "skills/pulse/SKILL.md"), "utf8");
+const exportedSkill = execFileSync(
+  process.execPath,
+  [join(root, "dist/cli.js"), "integrate", "--format", "skill"],
+  { encoding: "utf8" },
+);
+if (exportedSkill !== skillSource) {
+  throw new Error("The bundled CLI skill differs from skills/pulse/SKILL.md");
+}
+
 const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(skillSource);
 const skillVersionMatch = frontmatter?.[1].match(/^version:\s*["']?([^"'\r\n#]+?)["']?\s*$/m);
 if (!skillVersionMatch) {

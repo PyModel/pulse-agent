@@ -556,7 +556,12 @@ export function createPrShepherd() {
     const pending = runProcess(
       "node",
       [shepherdWorker, pathToFileURL(fakeApiPath).href, "owner/repo#1"],
-      { cwd: tmp, timeoutMs: 10_000, signal: controller.signal },
+      {
+        cwd: tmp,
+        timeoutMs: 10_000,
+        signal: controller.signal,
+        env: { ...process.env, TMPDIR: tmp },
+      },
     );
     try {
       // Wait until worker has actually imported fake-api.mjs and entered status()

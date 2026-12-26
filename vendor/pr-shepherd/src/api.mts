@@ -123,7 +123,7 @@ export type IterateInput = SingleIterateInput | MultiIterateInput;
 export type StatusInput = Pick<
   SingleIterateInput,
   "pr" | "merge" | "readyDelaySeconds" | "stallTimeoutSeconds" | "transport" | "instructions"
->;
+> & { reportResolvedThreadsSeparately?: boolean };
 
 /**
  * One aggregate tick over one native stack. `refs` is one stack number (or `owner/repo#N` naming
@@ -324,22 +324,24 @@ export function createPrShepherd(options: CreatePrShepherdOptions = {}): PrSheph
   function status(input: StatusInput = {}): Promise<IterateResult> {
     // The read-only scope wraps the whole client run, so transport fallback probes and quota
     // bookkeeping inside the runner are covered too.
-    return runReadOnly(() =>
-      runInClient(input, async () => {
-        if (input === null || typeof input !== "object" || "prs" in input) {
-          throw new PrShepherdValidationError("status takes one PR: pass pr, not prs");
-        }
-        const { pr, merge, readyDelaySeconds, stallTimeoutSeconds, instructions } = input;
-        const target = resolvePrReference(pr);
-        return runIterateTick({
-          ...(merge !== undefined && { merge }),
-          ...(readyDelaySeconds !== undefined && { readyDelaySeconds }),
-          ...(stallTimeoutSeconds !== undefined && { stallTimeoutSeconds }),
-          ...(instructions !== undefined && { instructions }),
-          ...target,
-          format: "json",
-        });
-      }),
+    return runReadOnly(
+      () =>
+        runInClient(input, async () => {
+          if (input === null || typeof input !== "object" || "prs" in input) {
+            throw new PrShepherdValidationError("status takes one PR: pass pr, not prs");
+          }
+          const { pr, merge, readyDelaySeconds, stallTimeoutSeconds, instructions } = input;
+          const target = resolvePrReference(pr);
+          return runIterateTick({
+            ...(merge !== undefined && { merge }),
+            ...(readyDelaySeconds !== undefined && { readyDelaySeconds }),
+            ...(stallTimeoutSeconds !== undefined && { stallTimeoutSeconds }),
+            ...(instructions !== undefined && { instructions }),
+            ...target,
+            format: "json",
+          });
+        }),
+      input?.reportResolvedThreadsSeparately === true,
     );
   }
 

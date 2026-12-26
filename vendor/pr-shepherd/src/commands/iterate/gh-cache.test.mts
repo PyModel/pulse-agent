@@ -98,7 +98,23 @@ describe("bounded, safe reads", () => {
     const dir = join(root, "gh", "aa", "bb");
     mkdirSync(dir, { recursive: true });
     for (let i = 0; i < 5001; i++) writeFileSync(join(dir, `f${i}`), POISON);
-    expect(scanGhCacheForRateLimit(Date.now(), env)?.paths).toHaveLength(5000);
+    // Exercise the file cap independently of the scan deadline on slow filesystems.
+    const start = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(start);
+    expect(scanGhCacheForRateLimit(start, env)?.paths).toHaveLength(5000);
+  });
+
+  it("keeps files read through 1500 ms and stops on the next entry after the deadline", () => {
+    const dir = join(root, "gh");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "a"), POISON);
+    writeFileSync(join(dir, "b"), POISON);
+    const start = Date.now();
+    vi.spyOn(Date, "now")
+      .mockReturnValueOnce(start)
+      .mockReturnValueOnce(start + 1500)
+      .mockReturnValue(start + 1501);
+    expect(scanGhCacheForRateLimit(start, env)?.paths).toHaveLength(1);
   });
 
   it("stops at the deadline before reading any entry", () => {

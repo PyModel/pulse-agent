@@ -25,7 +25,6 @@ import { classifyChecks, getCiVerdict } from "../checks/classify.mts";
 import { mergeStartupFailureChecks } from "../checks/startup-failures.mts";
 import { withRunWorkflowPaths } from "../checks/run-workflow-paths.mts";
 import { fetchStartupFailureChecks, triageFailingChecks } from "../checks/triage.mts";
-import { transportReasonField } from "../github/transport-evidence.mts";
 import { TriageBudget } from "../checks/triage-budget.mts";
 import { attachPendingDeployments } from "../checks/pending-deployments.mts";
 import type { CheckExecutionContext } from "./check-execution-context.mts";
@@ -57,6 +56,7 @@ import {
 } from "../state/seen-comments.mts";
 import { aliasThreadSeenMarkers } from "../github/rest-identities.mts";
 import {
+  transportReasonField,
   conversationResolutionProven,
   transportReadinessGaps,
 } from "../github/transport-evidence.mts";
@@ -93,6 +93,7 @@ import {
   type BatchPartition,
 } from "../classify/apply.mts";
 import { EXIT, ShepherdError } from "../exit-codes.mts";
+import { partitionStatusThreads, reportIdentity } from "./check-identity.mts";
 import { getEffectiveCwd } from "../execution-context.mts";
 import { computeKnownEventFloorUnix, computeLastEventAtUnix } from "./ready-delay-events.mts";
 import type {
@@ -418,8 +419,9 @@ async function runScopedCheck(
   const ruleSet = await loadClassifyRules(getEffectiveCwd(), config.standardRules);
   const classifyIndex = buildClassifyIndex(ruleSet, batchData);
   const partition = partitionBatch(classifyIndex, batchData);
+  const { threadsForTriage, resolvedThreads } = partitionStatusThreads(batchData.reviewThreads);
   const reviewThreads = stripSuppressedThreadReplies(
-    batchData.reviewThreads,
+    threadsForTriage,
     partition.suppressedThreadReplyIds,
   );
   // The set-aside queue checks keep their annotations, apart from the CI verdict and the
@@ -873,23 +875,17 @@ async function runScopedCheck(
     lastEventAtUnix === undefined ? computeKnownEventFloorUnix(batchData, merged) : undefined;
   const report = {
     pr: prNumber,
-    nodeId: batchData.nodeId,
+    ...reportIdentity(batchData, resolvedThreads),
     ...(batchData.transport && { transport: batchData.transport }),
     ...(batchData.transport && transportReasonField()),
     ...(batchData.transportUnavailable && {
       transportUnavailable: batchData.transportUnavailable,
     }),
-    headSha: batchData.headRefOid,
     ...(lastEventAtUnix !== undefined && { lastEventAtUnix }),
     ...(knownEventFloorUnix !== undefined && { knownEventFloorUnix }),
     headRefName: unreported.headRefName,
     repo: `${repo.owner}/${repo.name}`,
-    ...(batchData.viewerAuthorization && {
-      viewerAuthorization: batchData.viewerAuthorization,
-    }),
     status,
-    baseBranch: batchData.baseRefName,
-    ...(batchData.baseRefOid && { baseRefOid: batchData.baseRefOid }),
     ...(result.headCheckSuitesEmpty && { headCheckSuitesEmpty: true as const }),
     mergeStatus,
     checks: {

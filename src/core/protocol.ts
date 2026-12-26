@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { z } from "zod";
+import { checkName, evidenceSchema, oid, targetSchema } from "../pr/evidence.js";
 import { redact } from "../util.js";
 
 export const PROTOCOL_SCHEMA_VERSION = 1 as const;
@@ -267,6 +268,23 @@ export const PrOutputSchema = z
     schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
     repo: z.string(),
     pr: z.number().int().positive(),
+    head: oid.optional(),
+    previousTarget: targetSchema.optional(),
+    snapshot: z
+      .object({
+        head: oid,
+        state: z.enum(["pending", "failed", "blocked", "green"]),
+        draft: z.boolean(),
+        reasons: z.array(z.string()),
+        failedChecks: z.array(checkName),
+        readyDelayMs: z.number().nonnegative().finite().optional(),
+        target: targetSchema.optional(),
+        evidence: evidenceSchema,
+      })
+      .strict()
+      .optional(),
+    files: z.array(z.string()).optional(),
+    verification: z.literal("unavailable").optional(),
     status: z.enum([
       "ready",
       "pending",

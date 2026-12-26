@@ -100,6 +100,10 @@ export function missingRepositoryError(repo: { owner: string; name: string }): G
 }
 
 export class GitHubRequestError extends ShepherdError {
+  get rateLimitKind() {
+    return rateLimitKind(this);
+  }
+
   readonly status: number;
   readonly rateLimit?: RateLimitInfo;
   readonly retryAfterSeconds?: number;

@@ -44,6 +44,7 @@ case "$1" in
   *) exit 99 ;;
 esac
 cat "$HOME/snapshot"
+if test -f "$HOME/.git/next"; then mv "$HOME/.git/next" "$HOME/snapshot"; fi
 `,
   );
   write(
@@ -95,6 +96,13 @@ function remote(success: boolean, sha = head) {
       repo: "owner/demo",
       pr: 123,
       headSha: sha,
+      baseBranch: "main",
+      observation: {
+        baseTipOid: "b".repeat(40),
+        baseRefOid: "b".repeat(40),
+        headRepoWithOwner: "owner/demo",
+        approvalIds: ["PRR_1"],
+      },
       state: "OPEN",
       isDraft: false,
       status: success ? "READY" : "FAILING",
@@ -110,7 +118,16 @@ function remote(success: boolean, sha = head) {
         conversationsResolved: { resolved: true, unresolvedCount: 0 },
         requiredStatusChecks: { contexts: ["unit"] },
       },
-      checks: [{ name: "unit", runId: "1234", conclusion: success ? "SUCCESS" : "FAILURE" }],
+      checks: [
+        {
+          name: "unit",
+          runId: "1234",
+          checkRunId: "CR_1",
+          runAttempt: 1,
+          event: "pull_request",
+          conclusion: success ? "SUCCESS" : "FAILURE",
+        },
+      ],
       summary: { passing: success ? 1 : 0, queued: 0, inProgress: 0 },
     }),
   );
@@ -202,4 +219,81 @@ it("rejects invalid --wait strings, dot-segment repos, and preserves positional 
     status: "local_candidate",
     files: ["value.txt"],
   });
+});
+
+it.each([
+  ["head", (r: Record<string, unknown>) => ({ ...r, headSha: "c".repeat(40) })],
+  ["base", (r: Record<string, unknown>) => ({ ...r, baseBranch: "release" })],
+  ["run", (r: Record<string, unknown>) => ({ ...r, checks: [{ ...remoteCheck, runId: "1235" }] })],
+  [
+    "attempt",
+    (r: Record<string, unknown>) => ({ ...r, checks: [{ ...remoteCheck, runAttempt: 2 }] }),
+  ],
+  [
+    "check",
+    (r: Record<string, unknown>) => ({ ...r, checks: [{ ...remoteCheck, checkRunId: "CR_2" }] }),
+  ],
+  ["draft", (r: Record<string, unknown>) => ({ ...r, isDraft: true })],
+])("stops before editing if the %s changes during reproduction", (_label, change) => {
+  remote(false);
+  const prior = JSON.parse(readFileSync(file("snapshot"), "utf8"));
+  write(".git/next", JSON.stringify(change(prior)));
+  const result = invoke(fix);
+  expect(readFileSync(file("value.txt"), "utf8")).toBe("bad\n");
+  expect(result.code).toBe(1);
+  expect(["changed", "stale"]).toContain(result.output.status);
+  expect(git("status", "--porcelain")).toBe("");
+});
+
+const remoteCheck = {
+  name: "unit",
+  runId: "1234",
+  checkRunId: "CR_1",
+  runAttempt: 1,
+  event: "pull_request",
+  conclusion: "FAILURE",
+};
+it.each(["fork", "push", "missing check ID", "missing attempt"])(
+  "refuses %s evidence for autonomous editing",
+  (scenario) => {
+    remote(false);
+    const input = JSON.parse(readFileSync(file("snapshot"), "utf8"));
+    if (scenario === "fork") input.observation.headRepoWithOwner = "other/demo";
+    if (scenario === "push") input.checks[0].event = "push";
+    if (scenario === "missing attempt") input.checks[0].runAttempt = undefined;
+    if (scenario === "missing check ID") input.checks[0].checkRunId = undefined;
+    write("snapshot", JSON.stringify(input));
+    const result = invoke(fix);
+    expect(result.code).not.toBe(0);
+    expect(readFileSync(file("value.txt"), "utf8")).toBe("bad\n");
+    expect(git("status", "--porcelain")).toBe("");
+  },
+);
+
+it("pins the expected PR head across invocations before any repair", () => {
+  remote(false);
+  const expected = "f".repeat(40);
+  expect(invoke([...fix, "--expect-head", expected])).toMatchObject({
+    code: 1,
+    output: { status: "stale", head: expected, snapshot: { head } },
+  });
+  expect(readFileSync(file("value.txt"), "utf8")).toBe("bad\n");
+  expect(invoke(["--expect-head", "abc"]).code).toBe(2);
+});
+
+it("combines caller expectations with the observed rules before running the gate", () => {
+  remote(true);
+  expect(
+    invoke(["--expect-head", head, "--require-check", "unit", "--gate", "evidence"]),
+  ).toMatchObject({
+    code: 0,
+    output: { status: "ready" },
+  });
+  expect(
+    invoke(["--require-check", "unit", "--require-check", "integration", "--gate", "missing"]),
+  ).toMatchObject({
+    code: 1,
+    output: { status: "pending", snapshot: { evidence: { required: ["integration", "unit"] } } },
+  });
+  expect(invoke(["--require-check", " "]).code).toBe(2);
 });

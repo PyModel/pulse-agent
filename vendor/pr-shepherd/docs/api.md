@@ -84,6 +84,10 @@ Every `IterateResult` carries `headSha`, the PR head commit that tick evaluated 
 
 `status({ pr?, merge?, readyDelaySeconds?, stallTimeoutSeconds?, transport?, instructions? })` answers "is this PR ready to merge at this exact head?" for an outside supervisor. It runs one single-PR `iterate` tick through the same code path as `iterate` and returns the same `IterateResult`, so its verdict cannot drift from `iterate`'s; read `action` and `headSha` together. There is no `prs` form (it rejects one), and `status` is library only: there is no CLI command or MCP tool.
 
+For open PRs, the bundled read-only `status` method includes an `observation` from the same batch. It carries the head repository, recorded base OID, live base tip when available, and the IDs of the latest approvals, including minimized approvals. It flags incomplete reviewer lists. Completed checks include the check run or status context ID, event and matching job attempt when available. Compare these fields after a wait or local reproduction. A repeated workflow run ID alone cannot identify the same job attempt.
+
+The bundled `status` API accepts `reportResolvedThreadsSeparately: true` for stateless callers. The API returns resolved threads with known outdated status in `observation.resolvedThreads` with thread IDs, comment IDs and outdated flags. They do not block each new read. The default keeps them in first-look review. Unknown and unresolved threads retain the existing review rules.
+
 The contract is read-only:
 
 - **No GitHub mutations.** The tick skips every mutation site: classification-rule auto-resolve/minimize (those IDs stay in the result for the caller, as when GitHub does not confirm a mutation), the in-process minimize of already-seen review summaries, and mark-ready. As a backstop, the GraphQL and REST request layers throw `ReadOnlyViolationError` for a mutation document or any non-GET/HEAD REST method; a normal tick never reaches it.

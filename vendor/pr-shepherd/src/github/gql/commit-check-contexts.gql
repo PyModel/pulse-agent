@@ -69,6 +69,7 @@ query CommitCheckContexts($owner: String!, $repo: String!, $oid: String!, $curso
                 }
               }
               ... on StatusContext {
+                id
                 context
                 state
                 description

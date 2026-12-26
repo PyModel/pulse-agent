@@ -57,6 +57,7 @@ type RawCheckContext =
     }
   | {
       __typename: "StatusContext";
+      id?: string;
       context: string;
       state: string;
       createdAt?: string;
@@ -140,7 +141,7 @@ export interface RawSummaryPr {
   reviewRequests?: {
     nodes: Array<{ requestedReviewer: (Partial<RawAuthor> & { name?: string }) | null }>;
   };
-  latestReviews?: { nodes: Array<{ state: string; author: RawAuthor | null }> };
+  latestReviews?: { nodes: Array<{ id?: string; state: string; author: RawAuthor | null }> };
   isInMergeQueue?: boolean;
   autoMergeRequest?: AutoMergeRequestStatus | null;
   mergeQueueAdditions?: { nodes: Array<{ createdAt: string }> } | null;

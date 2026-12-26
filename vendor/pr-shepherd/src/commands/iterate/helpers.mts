@@ -1,6 +1,7 @@
 import { isReadOnly } from "../../execution-context.mts";
 import type {
   ActiveCheck,
+  ClassifiedCheck,
   IterateResult,
   IterateResultBase,
   IterateResultSummary,
@@ -78,6 +79,16 @@ export function buildTerminalCancelResult(report: ShepherdReport): IterateResult
   };
 }
 
+function readOnlyCheckIdentity(check: ClassifiedCheck) {
+  if (!isReadOnly()) return {};
+  return {
+    ...(check.id && { checkRunId: check.id }),
+    ...(check.statusContextId && { statusContextId: check.statusContextId }),
+    ...(check.event && { event: check.event }),
+    ...(check.runAttempt !== undefined && { runAttempt: check.runAttempt }),
+  };
+}
+
 /** Build completed, non-skipped checks relevant to PR readiness. */
 export function buildRelevantChecks(report: ShepherdReport): RelevantCheck[] {
   const excluded = new Set([null, "SKIPPED", "NEUTRAL"]);
@@ -89,6 +100,7 @@ export function buildRelevantChecks(report: ShepherdReport): RelevantCheck[] {
         name: c.name,
         conclusion,
         runId: c.runId,
+        ...readOnlyCheckIdentity(c),
         detailsUrl: c.detailsUrl || null,
         ...(c.workflowName !== undefined && { workflowName: c.workflowName }),
         ...(c.scope !== undefined && { scope: c.scope }),
@@ -105,6 +117,7 @@ export function buildRelevantChecks(report: ShepherdReport): RelevantCheck[] {
         name: c.name,
         conclusion,
         runId: c.runId,
+        ...readOnlyCheckIdentity(c),
         detailsUrl: c.detailsUrl || null,
         ...(c.workflowName !== undefined && { workflowName: c.workflowName }),
         ...(c.jobName !== undefined && { jobName: c.jobName }),

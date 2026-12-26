@@ -222,6 +222,7 @@ query BatchPrPage(
                     }
                   }
                   ... on StatusContext {
+                    id
                     context
                     state
                     createdAt

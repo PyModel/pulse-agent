@@ -11,10 +11,14 @@ interface JobExecutor {
 }
 
 const ERROR_LOG_TAIL_CHARS = 4_000;
-const BLOCKED_EXIT_CODES = new Set([-1, 124, 126, 127]);
+// Bash can surface a child interruption as 128 + SIGHUP, SIGINT, SIGKILL or SIGTERM.
+const BLOCKED_EXIT_CODES = new Set([-1, 124, 126, 127, 129, 130, 137, 143]);
 
 function isBlockedFailure(er: ExecResult): boolean {
-  return !er.cancelled && (er.timedOut || BLOCKED_EXIT_CODES.has(er.exitCode));
+  return (
+    !er.cancelled &&
+    (er.executionError !== undefined || er.timedOut || BLOCKED_EXIT_CODES.has(er.exitCode))
+  );
 }
 
 export interface RunnerCallback {
@@ -198,8 +202,13 @@ export class Runner {
     const failedNames = failed.map(([j]) => j.name);
     const batchLabel = failedNames.join(", ");
 
+    if (!signal?.aborted) this.cb.driverStarted(batchLabel, this.driver.name, failedNames);
+    if (signal?.aborted) {
+      this.emitFinished(passed);
+      this.markAborted(pending, results);
+      return false;
+    }
     for (const name of failedNames) this.invokedJobs.add(name);
-    this.cb.driverStarted(batchLabel, this.driver.name, failedNames);
     this.driver.onOutput = (log: string) => this.cb.driverLogUpdate(batchLabel, log);
     let outcome: FixOutcome;
     try {
@@ -310,7 +319,7 @@ export class Runner {
         cancelled.push(job);
         continue;
       }
-      if (!er.timedOut && er.exitCode === 0) {
+      if (er.exitCode === 0 && !isBlockedFailure(er)) {
         const result: JobResult = {
           name: job.name,
           status: "passed",

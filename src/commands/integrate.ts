@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -62,61 +62,16 @@ function validateCliCommand(command: string): void {
   }
 }
 
+declare const __PULSE_SKILL__: string;
+
 export function buildSelfContainedSkill(cliCommand = "pulse"): string {
   validateCliCommand(cliCommand);
-  const agents = listBuiltinAgents().join(", ");
-  return `---
-name: pulse
-version: ${VERSION}
-description: Take a repository change or GitHub PR through local CI, verified root-cause repairs, review triage, bounded waiting and head-pinned approval gates. Works with any CLI coding agent via CLI JSON/NDJSON or stdio MCP.
----
-
-# Pulse Agent
-
-Use \`${cliCommand}\` via shell (with \`--output json\` or \`--output ndjson\`) or connect the stdio MCP server (\`${cliCommand} mcp\`).
-
-## Safety invariants (non-negotiable)
-
-1. Never report missing, skipped, neutral, or filtered required checks as passing.
-2. Never accept stale verification evidence from a previous commit SHA or edited tree.
-3. Never weaken tests, loosen lint/schema bounds, or edit CI/policy controls to go green.
-4. Validate reviewer findings against code or tests before editing.
-5. Revalidate all affected checks after every edit.
-6. Use bounded waits (\`--wait\`, max 86400s) and controlled retries (\`--max-attempts\`).
-7. Clean up only owned processes and locks; never delete locks by age alone.
-8. Preserve unrelated user changes; require explicit \`--fix-path\` for commits.
-9. Require explicit authorization before remote replies, thread resolution, push, release, or merge.
-
-## Local CI validation
-
-1. Run \`${cliCommand} doctor --output json\` to verify git, CI config, permissions, and available agents (${agents}, or custom agents in \`.pulse.yml\` / \`--agent-cmd\`).
-2. Preview runnable jobs (side-effect-free): \`${cliCommand} run --dry-run --jobs NAMES --output json\`.
-3. Verify without editing: \`${cliCommand} run --jobs NAMES --max-attempts 1 --output json\`.
-4. Stream live machine events: \`${cliCommand} run --jobs NAMES --max-attempts 1 --output ndjson\`.
-5. Delegate local repair with any CLI coding agent:
-   - Built-in preset: \`${cliCommand} run <agent> --jobs NAMES --max-attempts 2 --output json\`
-   - Arbitrary custom CLI: \`${cliCommand} run custom --agent-cmd "my-cli --fix {prompt}" --jobs NAMES --max-attempts 2 --output json\`
-   - Or declare \`agents:\` in \`.pulse.yml\` with \`binary\`, \`fix_args\`, \`read_only_args\`, and \`prompt_mode\` (\`arg\` or \`stdin\`).
-
-## Pull request inspection, bounded wait, and approval gates
-
-1. Inspect PR status: \`${cliCommand} pr OWNER/REPO NUMBER\` (add \`--output ndjson\` for live wait events).
-2. Wait boundedly with an approval gate: \`${cliCommand} pr OWNER/REPO NUMBER --wait 900 --gate /path/to/evidence.json\`.
-3. Evaluate approval gates offline or verify against GitHub (pure TypeScript, no Python required):
-   - \`${cliCommand} gate /path/to/evidence.json\` (or \`-\` for stdin, or \`${cliCommand} gate decide /path/to/evidence.json --verify-pr\`)
-   - \`${cliCommand} gate policy-chain --root . path/to/file.ts\`
-   - \`${cliCommand} gate health --repo . --branch main\`
-   - \`${cliCommand} gate setup --repo . --ref origin/main\`
-4. Reproduce and repair a failed check in a clean checkout at the PR head:
-   \`${cliCommand} pr OWNER/REPO NUMBER --fix <agent> --check NAME --job FILE:ID --files PATH\`.
-   Exit 1 with \`status: "local_candidate"\` means local verification passed; review the diff, run full checks, and get authorization before publishing.
-
-## MCP integration
-
-Start the stdio MCP server with \`${cliCommand} mcp\`. Available tools:
-- \`pulse_doctor\`, \`pulse_list_agents\`, \`pulse_list_jobs\`, \`pulse_dry_run\`, \`pulse_run\`, \`pulse_generate\`, \`pulse_history\`
-- \`pulse_pr_status\`, \`pulse_gate_decide\`, \`pulse_gate_policy_chain\`, \`pulse_gate_health\`, \`pulse_gate_setup\`
-`;
+  const skill =
+    typeof __PULSE_SKILL__ === "string"
+      ? __PULSE_SKILL__
+      : readFileSync(new URL("../../skills/pulse/SKILL.md", import.meta.url), "utf8");
+  // Only replace shell invocations. Resource URIs, MCP tool names and frontmatter stay stable.
+  return skill.replace(/`pulse(?=[ `])/g, () => `\`${cliCommand}`);
 }
 
 export function buildMcpConfig(cliCommand?: string, options?: ResolveCliOptions) {

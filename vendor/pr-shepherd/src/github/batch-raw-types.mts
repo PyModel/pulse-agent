@@ -47,7 +47,9 @@ export interface RawPr extends RawPrMergeFields {
     }>;
   };
   latestReviews: {
+    pageInfo?: { hasPreviousPage: boolean };
     nodes: Array<{
+      id?: string;
       author: RawAuthor | null;
       state: string;
     }>;
@@ -237,6 +239,7 @@ export type RawContextNode =
     }
   | {
       __typename: "StatusContext";
+      id?: string;
       context: string;
       state: string;
       createdAt?: string;

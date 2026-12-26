@@ -14,7 +14,11 @@ import {
 } from "../core/fs-guard.js";
 import { currentBranch } from "../core/git.js";
 import { readHistory, recordRun } from "../core/history.js";
-import { GateVerdictOutputSchema, PROTOCOL_SCHEMA_VERSION } from "../core/protocol.js";
+import {
+  GateVerdictOutputSchema,
+  PROTOCOL_SCHEMA_VERSION,
+  PrOutputSchema,
+} from "../core/protocol.js";
 import { Runner } from "../core/runner.js";
 import { PulseLock } from "../core/watcher.js";
 import {
@@ -24,6 +28,7 @@ import {
   listConfiguredAgents,
   resolveDriverSpec,
 } from "../drivers/registry.js";
+import { checkName, oid } from "../pr/evidence.js";
 import { decide, healthAsync, policyChainAsync, setupAsync } from "../pr/gate-engine.js";
 import { checkGate } from "../pr/gate.js";
 import { observe } from "../pr/provider.js";
@@ -608,6 +613,11 @@ function registerPrAndGateTools(server: McpServer, state: McpRuntimeState): void
       inputSchema: {
         repository: z.string().describe("GitHub repository in owner/repo format"),
         pr: z.number().int().positive().describe("Pull request number"),
+        expected_head: oid.optional().describe("Exact head SHA expected by the caller"),
+        required_checks: z
+          .array(checkName)
+          .optional()
+          .describe("Checks required in addition to GitHub rules"),
         wait_seconds: z
           .number()
           .int()
@@ -619,12 +629,12 @@ function registerPrAndGateTools(server: McpServer, state: McpRuntimeState): void
       },
       annotations: READ_ONLY_OPEN,
     },
-    async ({ repository, pr, wait_seconds, gate_path }, extra) =>
+    async ({ repository, pr, wait_seconds, gate_path, expected_head, required_checks }, extra) =>
       trackMcpTask(state, extra.signal, async (signal) => {
         const resolvedGate = gate_path ? resolveAllowedFile(gate_path, null, state) : undefined;
         const result = await steward(
           {
-            observe: (s) => observe(repository, pr, s),
+            observe: (s) => observe(repository, pr, s, required_checks),
             gate: resolvedGate
               ? (head, s) =>
                   checkGate(
@@ -638,8 +648,15 @@ function registerPrAndGateTools(server: McpServer, state: McpRuntimeState): void
           },
           wait_seconds ?? 0,
           signal,
+          { expectedHead: expected_head },
         );
-        return jsonResult({ repo: repository, pr, ...result }, result.status !== "ready");
+        const output = PrOutputSchema.parse({
+          schema_version: PROTOCOL_SCHEMA_VERSION,
+          repo: repository,
+          pr,
+          ...result,
+        });
+        return jsonResult(output, result.status !== "ready");
       }),
   );
 

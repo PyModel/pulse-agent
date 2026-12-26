@@ -18,6 +18,9 @@ const shared = {
   external: ["@opentui/core"],
   define: {
     __PULSE_VERSION__: JSON.stringify(pkg.version),
+    __PULSE_SKILL__: JSON.stringify(
+      readFileSync(new URL("./skills/pulse/SKILL.md", import.meta.url), "utf8"),
+    ),
   },
 };
 

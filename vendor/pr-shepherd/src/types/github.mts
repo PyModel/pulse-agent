@@ -102,6 +102,7 @@ export interface PendingDeployment {
 }
 
 export interface CheckRun {
+  statusContextId?: string;
   /** GitHub node ID for CheckRun contexts. Missing for StatusContext and synthetic checks. */
   id?: string | null;
   name: string;
@@ -307,7 +308,8 @@ export interface BatchPrData extends BatchPrMergeFields {
   /** The base branch's live tip (`baseRef.target.oid`). GraphQL only; keys the BaseBehind cache. */
   baseTipOid?: string;
   reviewRequests: Array<{ login: string }>;
-  latestReviews: Array<{ login: string; state: string }>;
+  latestReviews: Array<{ id?: string; login: string; state: string }>;
+  latestReviewsIncomplete?: true;
   reviewThreads: ReviewThread[];
   comments: PrComment[];
   changesRequestedReviews: Review[];

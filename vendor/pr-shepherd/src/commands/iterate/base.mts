@@ -16,6 +16,7 @@ export function buildIterateBase(
     pr: report.pr,
     repo: report.repo,
     ...(report.headSha && { headSha: report.headSha }),
+    ...(report.observation && { observation: report.observation }),
     ...(report.transport && { transport: report.transport }),
     ...(report.transportReason && { transportReason: report.transportReason }),
     ...(report.transportUnavailable?.length && {

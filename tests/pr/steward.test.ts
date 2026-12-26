@@ -165,6 +165,9 @@ it("treats an event as a wakeup and reads fresh evidence", async () => {
     30,
     signal,
   );
+  await vi.advanceTimersByTimeAsync(0);
+  expect(event).toHaveBeenCalledTimes(1);
+  expect(reads).toBe(1);
   await vi.advanceTimersByTimeAsync(1000);
   expect((await result).status).toBe("failed");
   expect(reads).toBe(2);
@@ -320,4 +323,143 @@ it("streams structured StewardProgressEvent callbacks via options and ops (EN12)
   );
   expect(rOut.status).toBe("local_candidate");
   expect(repairEvents).toEqual([{ type: "repair_start", head, failedChecks: ["unit"] }]);
+});
+
+it("refuses a draft before the repair callback", async () => {
+  const repair = vi.fn(async () => ["src.ts"]);
+  const result = await steward(
+    { observe: async () => ({ ...snapshot("failed"), draft: true }), repair },
+    0,
+    signal,
+  );
+  expect(repair).not.toHaveBeenCalled();
+  expect(result.status).toBe("blocked");
+});
+
+it("does not act on a repair_start callback that cancels the operation", async () => {
+  const controller = new AbortController();
+  const repair = vi.fn(async () => ["a"]);
+  await expect(
+    steward(
+      {
+        observe: async () => snapshot("failed"),
+        repair,
+        onEvent: () => controller.abort(new Error("cancel")),
+      },
+      0,
+      controller.signal,
+    ),
+  ).rejects.toThrow("cancel");
+  expect(repair).not.toHaveBeenCalled();
+});
+
+it("never confirms a malformed final countdown", async () => {
+  let reads = 0;
+  const result = steward(
+    {
+      observe: async () => ({ ...snapshot("green"), readyDelayMs: reads++ ? Number.NaN : 0 }),
+      gate: async () => pass,
+    },
+    0,
+    signal,
+  );
+  await expect(result).rejects.toThrow(/delay/i);
+});
+
+const target = { baseBranch: "main", baseTipOid: next, baseRefOid: next, headRepo: "owner/demo" };
+const evidence: NonNullable<Snapshot["evidence"]> = {
+  checks: [{ name: "unit", conclusion: "SUCCESS", checkRunId: "CR_1", runId: "7" }],
+  required: ["unit"],
+  approvalIds: ["PRR_1"],
+  reviewDecision: "APPROVED",
+};
+it.each([
+  ["base branch", { target: { ...target, baseBranch: "prod" } }, "stale"],
+  ["live base", { target: { ...target, baseTipOid: head } }, "stale"],
+  ["recorded base", { target: { ...target, baseRefOid: head } }, "stale"],
+  [
+    "check",
+    {
+      evidence: {
+        ...evidence,
+        checks: [{ name: "unit", conclusion: "SUCCESS" as const, checkRunId: "CR_2", runId: "7" }],
+      },
+    },
+    "changed",
+  ],
+  ["required checks", { evidence: { ...evidence, required: [] } }, "changed"],
+  [
+    "resolved feedback",
+    {
+      evidence: {
+        ...evidence,
+        resolvedThreads: [{ id: "PRRT_123", isOutdated: false, commentIds: ["PRRC_1"] }],
+      },
+    },
+    "changed",
+  ],
+  ["approval", { evidence: { ...evidence, approvalIds: ["PRR_2"] } }, "changed"],
+] satisfies [string, Partial<Snapshot>, string][])(
+  "does not return ready when the %s changes while the gate runs",
+  async (_kind, patch, expected) => {
+    let reads = 0;
+    const first = { ...snapshot("green"), target, evidence };
+    const result = await steward(
+      {
+        observe: async () => (reads++ ? { ...first, ...patch } : first),
+        gate: async () => pass,
+      },
+      0,
+      signal,
+    );
+    expect(result.status).toBe(expected);
+  },
+);
+
+it("retains the first base through pending and throttled reads", async () => {
+  vi.useFakeTimers();
+  let reads = 0;
+  const repair = vi.fn(async () => ["file"]);
+  const result = steward(
+    {
+      observe: async () => {
+        if (!reads++) return { ...snapshot("pending"), target };
+        if (reads === 2) throw new ProviderRetry(1000);
+        return { ...snapshot("failed"), target: { ...target, baseTipOid: head } };
+      },
+      repair,
+    },
+    20,
+    signal,
+  );
+  await vi.advanceTimersByTimeAsync(7000);
+  expect((await result).status).toBe("stale");
+  expect(repair).not.toHaveBeenCalled();
+});
+
+it("bounds repeated quota responses and backs off without subscribing", async () => {
+  vi.useFakeTimers();
+  const observe = vi.fn(async () => {
+    throw new ProviderRetry(60_000, true);
+  });
+  const event = vi.fn(async () => {});
+  const waits: number[] = [];
+  const done = steward(
+    {
+      observe,
+      event,
+      onEvent: (e) => {
+        if (e.type === "wait_tick") waits.push(e.delayMs);
+      },
+    },
+    3600,
+    signal,
+  );
+  const assertion = expect(done).rejects.toThrow(/quota/i);
+  await vi.advanceTimersByTimeAsync(3600_000);
+  await assertion;
+  expect(waits).toEqual([60000, 120000, 240000, 480000, 960000]);
+  expect(event).not.toHaveBeenCalled();
+  expect(observe).toHaveBeenCalledTimes(6);
+  expect(vi.getTimerCount()).toBe(0);
 });

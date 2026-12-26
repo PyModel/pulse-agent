@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -13,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { capture, shepherdWorker, waitForEvent } from "../../src/pr/process.js";
 import { redactDiagnostic, runShepherdWorker } from "../../src/pr/shepherd-worker.js";
 
@@ -237,6 +238,7 @@ export function createPrShepherd(opts) {
       const err = new Error("GraphQL over-budget: Bearer tok_secret_xyz https://alice:pw99@github.com ghp_0123456789abcdef012345 \\x1b[31mred\\x1b[0m");
       err.exitCode = 75;
       err.code = "RATE_LIMITED";
+      err.rateLimitKind = "primary";
       err.rateLimit = { remaining: -4, resetAt: 1735000000.2 };
       throw err;
     },
@@ -255,6 +257,7 @@ export function createPrShepherd(opts) {
       message?: string;
     };
     expect(negOut.errorCode).toBe(75);
+    expect(negOut).toMatchObject({ rateLimitKind: "primary" });
     expect(negOut.resetAt).toBe(1735000001);
     expect(negOut.code).toBe("RATE_LIMITED");
     expect(negOut.message).toBeDefined();
@@ -336,6 +339,42 @@ exit 1
     expect(err.message).toContain("[redacted]");
     expect(err.message).not.toContain("secret_leak_999");
     expect(err.message).not.toContain("ghp_0123456789abcdef012345");
+  });
+
+  it("cleans the isolated Shepherd home after a hard abort during a provider read", async () => {
+    const api = join(workDir, "hanging-api.mjs");
+    const homeFile = join(workDir, "worker-home");
+    writeFileSync(
+      api,
+      `
+      import {writeFileSync} from "node:fs";
+      export function createPrShepherd() {
+        return {status() {
+          writeFileSync(${JSON.stringify(homeFile)}, process.env.HOME);
+          setInterval(() => {}, 60_000);
+          return new Promise(() => {});
+        }};
+      }`,
+    );
+    const stop = new AbortController();
+    const pending = capture(
+      process.execPath,
+      [shepherdWorker, pathToFileURL(api).href, "owner/example#1"],
+      stop.signal,
+      { PATH: process.env.PATH, HOME: workDir, TMPDIR: workDir },
+    );
+    try {
+      await vi.waitFor(() => expect(existsSync(homeFile)).toBe(true), { timeout: 3000 });
+      const home = readFileSync(homeFile, "utf8");
+      expect(existsSync(home)).toBe(true);
+      stop.abort(new Error("stop observation"));
+      await expect(pending).rejects.toThrow("stop observation");
+      expect(existsSync(home)).toBe(false);
+      expect(existsSync(homeFile)).toBe(true);
+    } finally {
+      stop.abort();
+      await pending.catch(() => {});
+    }
   });
 
   it("waitForEvent treats exit 8 and runProcess timeout as normal wakeup, forwards GH_HOST, and redacts errors (R106, EN8, EN12)", async () => {

@@ -4,6 +4,7 @@ interface ExecutionContext {
   cwd?: string;
   /** Set by the library `status` method: no GitHub mutation and no local state write. */
   readOnly?: boolean;
+  reportResolvedThreadsSeparately?: boolean;
 }
 
 const executionContext = new AsyncLocalStorage<ExecutionContext>();
@@ -22,8 +23,15 @@ export function runWithExecutionCwd<T>(cwd: string | undefined, work: () => T): 
  * Runs work in a read-only scope: state writes, deletes and directory creation become no-ops,
  * and the HTTP layer refuses GitHub mutations. Composes with `runWithExecutionCwd` in either order.
  */
-export function runReadOnly<T>(work: () => T): T {
-  return executionContext.run({ ...executionContext.getStore(), readOnly: true }, work);
+export function runReadOnly<T>(work: () => T, reportResolvedThreadsSeparately = false): T {
+  return executionContext.run(
+    { ...executionContext.getStore(), readOnly: true, reportResolvedThreadsSeparately },
+    work,
+  );
+}
+
+export function reportResolvedThreadsSeparately(): boolean {
+  return executionContext.getStore()?.reportResolvedThreadsSeparately === true;
 }
 
 /** True inside `runReadOnly`. */

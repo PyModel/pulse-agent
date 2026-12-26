@@ -98,6 +98,7 @@ export function batchResponseFromSummary(
     if (node.__typename === "StatusContext") {
       contexts.push({
         __typename: "StatusContext",
+        ...(node.id && { id: node.id }),
         context: node.context,
         state: node.state,
         ...(node.createdAt !== undefined && { createdAt: node.createdAt }),
@@ -225,6 +226,7 @@ export function batchResponseFromSummary(
     },
     latestReviews: {
       nodes: layer.latestReviews!.nodes.map((review) => ({
+        ...(review.id && { id: review.id }),
         author: review.author,
         state: review.state,
       })),

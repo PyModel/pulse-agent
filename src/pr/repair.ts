@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
-import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { parseCIConfig } from "../core/ci-parser.js";
 import { applyFilter } from "../core/filter.js";
-import { captureFiles } from "../core/git.js";
 import type { CIJob } from "../core/models.js";
 import { Runner } from "../core/runner.js";
 import { PulseLock } from "../core/watcher.js";
+import { editEnvironment } from "../drivers/process.js";
 import type { AgentDriver } from "../drivers/types.js";
 import { capture } from "./process.js";
 import { type Snapshot, isValidGitHubHost, isValidGitHubRepo, resolveGitHubHost } from "./types.js";
@@ -19,6 +19,7 @@ export interface RepairPlan {
   driver: AgentDriver;
   repoRoot?: string;
   host?: string;
+  beforeFix?: (signal: AbortSignal) => Promise<void>;
 }
 
 export interface ParsedGitHubOrigin {
@@ -99,6 +100,7 @@ export function parseGitHubOrigin(url: string, allowedHost?: string): ParsedGitH
 }
 
 function assertOrigin(origin: string, repo: string, allowedHost?: string) {
+  if (/^http:/i.test(origin)) throw new Error("Git origin must use HTTPS or SSH for repair");
   const parsed = parseGitHubOrigin(origin, allowedHost);
   if (!parsed || parsed.repo.toLowerCase() !== repo.toLowerCase()) {
     throw new Error("Git origin does not match the selected PR repository");
@@ -106,84 +108,113 @@ function assertOrigin(origin: string, repo: string, allowedHost?: string) {
 }
 
 export function matchesRepairJob(job: CIJob, selector: string): boolean {
-  if (!selector.includes(":")) return false;
-  return (
-    job.name === selector ||
-    (job.rawId !== undefined && `${job.sourceFile}:${job.rawId}` === selector) ||
-    (!job.name.startsWith(`${job.sourceFile}:`) && `${job.sourceFile}:${job.name}` === selector)
-  );
+  const prefix = `${job.sourceFile}:`;
+  const id = job.rawId ?? (job.name.startsWith(prefix) ? job.name.slice(prefix.length) : job.name);
+  return selector === `${prefix}${id}`;
 }
 
 function allowedPaths(files: string[]) {
   const allowed = new Set(files);
   if (
     !allowed.size ||
-    files.some((p) => !p || p.startsWith(".github/") || p === ".pulse.lock" || p.includes("\n"))
+    files.some(
+      (p) =>
+        p.trim() !== p ||
+        /[\\*?\p{Cc}]/u.test(p) ||
+        /^\.(?:github|pulse|pulse\.lock)(?:\/|$)/i.test(p) ||
+        p.split("/").some((s) => !s || s === "." || s === ".." || s.toLowerCase() === ".git"),
+    )
   )
     throw new Error("Supply exact tracked source paths");
   return allowed;
 }
 
+function assertTracked(root: string, paths: string[], listing: string) {
+  const missing = new Set(paths);
+  for (const row of listing.split("\0")) {
+    if (!row) continue;
+    // Only normal stage-zero files. Git status can omit skip-worktree and assume-unchanged files.
+    const entry = /^H 100(?:644|755) [0-9a-f]+ 0\t(.+)$/u.exec(row);
+    const path = entry?.[1];
+    if (!path || !missing.delete(path))
+      throw new Error("Expected tracked workflow and source files with normal index flags");
+    const absolute = join(root, path);
+    const stat = lstatSync(absolute, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.nlink !== 1 || realpathSync(absolute) !== absolute)
+      throw new Error("Expected regular files without symlinks or hard links in the repository");
+  }
+  if (missing.size) throw new Error("The workflow and selected files must be tracked");
+}
+
+const RUN_LOCK = ".pulse/.pulse.lock";
+
 // An explicit mapping is required. A GitHub check label need not be a workflow job id.
 export async function repair(snapshot: Snapshot, plan: RepairPlan, external: AbortSignal) {
+  external.throwIfAborted();
+  if (snapshot.draft) throw new Error("Cannot repair a draft PR");
   if (snapshot.state !== "failed" || !snapshot.failedChecks.includes(plan.check))
     throw new Error("No matching failed check");
+  const allowed = allowedPaths(plan.files);
+  const selected = [...allowed];
   const lost = new AbortController();
   const signal = AbortSignal.any([external, lost.signal]);
   const startDir = resolve(plan.repoRoot ?? process.cwd());
+  const env = editEnvironment();
   const toplevel = (
-    await capture("git", ["rev-parse", "--show-toplevel"], signal, process.env, startDir)
-  ).trim();
+    await capture("git", ["rev-parse", "--show-toplevel"], signal, env, startDir)
+  ).replace(/\n$/, "");
   if (!toplevel) throw new Error("Not inside a git repository");
   const root = realpathSync(toplevel);
-  const git = (...args: string[]) => capture("git", args, signal, process.env, root);
-  assertOrigin((await git("remote", "get-url", "origin")).trim(), plan.repo, plan.host);
-  const allowed = allowedPaths(plan.files);
+  const git = (...args: string[]) =>
+    capture("git", ["--no-optional-locks", "--no-replace-objects", ...args], signal, env, root);
+  const checkOrigin = async () =>
+    assertOrigin((await git("remote", "get-url", "origin")).trim(), plan.repo, plan.host);
+  await checkOrigin();
+  if (await git("--literal-pathspecs", "ls-files", "-z", "--", RUN_LOCK))
+    throw new Error("A tracked file occupies the run lock");
 
   const lock = new PulseLock(root, {
+    inStateDir: true,
     registerSignals: false,
     onError: (error) => lost.abort(error),
   });
   lock.acquire();
   try {
-    const assertHead = async () => {
+    const jobs = parseCIConfig(root, "github").filter((j) => matchesRepairJob(j, plan.job));
+    const job = jobs[0];
+    if (!job || jobs.length !== 1 || applyFilter(jobs, { only: null })[0]?.skipReason)
+      throw new Error("Expected one local verification job");
+    const paths = [...selected, `.github/workflows/${job.sourceFile}`];
+    const changes = async () => {
       lock.assertHeld();
+      await checkOrigin();
       if ((await git("rev-parse", "HEAD")).trim() !== snapshot.head)
         throw new Error("Local HEAD differs from the observed PR");
-    };
-    const changes = async () => {
-      await assertHead();
+      const listing = await git(
+        "--literal-pathspecs",
+        "ls-files",
+        "-v",
+        "--stage",
+        "-z",
+        "--",
+        ...paths,
+      );
+      assertTracked(root, paths, listing);
       const status = await git(
         "status",
         "--porcelain=v1",
         "-z",
         "--untracked-files=all",
         "--ignore-submodules=none",
-        "--",
-        ".",
-        ":(exclude,glob).pulse.lock*",
+        "--no-renames",
       );
-      const paths = status.split("\0").filter(Boolean);
-      if (paths.some((row) => !row.startsWith(" M ") || !allowed.has(row.slice(3))))
+      const rows = status.split("\0").filter((row) => row && row !== `?? ${RUN_LOCK}`);
+      if (rows.some((row) => !row.startsWith(" M ") || !allowed.has(row.slice(3))))
         throw new Error("Unexpected edits. Inspect the working tree before continuing");
-      return paths.map((row) => row.slice(3));
+      lock.assertHeld();
+      return rows.map((row) => row.slice(3));
     };
     if ((await changes()).length) throw new Error("Repair requires a clean checkout");
-    const initial = captureFiles(root, plan.files);
-    if ([...initial.values()].includes(null)) throw new Error("A selected source path is missing");
-    const tracked = await git(
-      "--literal-pathspecs",
-      "ls-files",
-      "--error-unmatch",
-      "-z",
-      "--",
-      ...plan.files,
-    );
-    if (tracked.split("\0").filter(Boolean).length !== allowed.size)
-      throw new Error("Select tracked files only");
-    const jobs = parseCIConfig(root, "github").filter((j) => matchesRepairJob(j, plan.job));
-    if (jobs.length !== 1 || applyFilter(jobs, { only: null })[0]?.skipReason)
-      throw new Error("Expected one local verification job");
     let patch = "";
     const diff = () => git("diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--");
     const driver: AgentDriver = {
@@ -191,13 +222,18 @@ export async function repair(snapshot: Snapshot, plan: RepairPlan, external: Abo
       onOutput: null,
       async fix(context, abort) {
         if ((await changes()).length) throw new Error("Reproduction modified source files");
+        if (plan.beforeFix) {
+          await plan.beforeFix(signal);
+          signal.throwIfAborted();
+          if ((await changes()).length) throw new Error("Checkout changed during PR refresh");
+        }
         const outcome = await plan.driver.fix(
           {
             ...context,
-            command: `${context.command}\nOnly edit these tracked files: ${JSON.stringify(plan.files)}`,
+            command: `${context.command}\nOnly edit these tracked files: ${JSON.stringify(selected)}`,
           },
           abort,
-          { allowedPaths: plan.files },
+          { allowedPaths: selected },
         );
         if (!outcome.applied) return outcome;
         if (!(await changes()).length) throw new Error("No source edits to verify");
