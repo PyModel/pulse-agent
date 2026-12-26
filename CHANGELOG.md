@@ -1,3 +1,20 @@
+# Changelog
+
+## 0.1.0 (2026-12-26)
+
+
+### Added
+
+* publish the package as @pymodel/pulse-agent ([@ghosti95](https://github.com/ghosti95)) ([21e555a](https://github.com/PyModel/pulse-agent/commit/21e555a7774a24e2cac547803ffb439f0bcee8ba))
+* unify Node 24 toolchain, persistent PR worker, async MCP tasks, ACP/agy drivers, and CI self-hosting ([@ghosti95](https://github.com/ghosti95)) ([7f3eeaf](https://github.com/PyModel/pulse-agent/commit/7f3eeafc0ad6150afeb0b6b0a22219742440bd9e))
+
+
+### Fixed
+
+* **acp:** accept edits only from a turn that ends with end_turn ([@ghosti95](https://github.com/ghosti95)) ([0154881](https://github.com/PyModel/pulse-agent/commit/0154881e0ce5f3fc6996b0b645c96ce3ba6effaf))
+* harden worktree, ACP, Shepherd session, MCP tasks, timeouts, and npm ci lockfile ([@ghosti95](https://github.com/ghosti95)) ([63c6730](https://github.com/PyModel/pulse-agent/commit/63c67308e0da0f64d9a5a42c7d9791d216915e8d))
+* **repair:** never lose or corrupt uncommitted files during an isolated repair ([@ghosti95](https://github.com/ghosti95)) ([ddb2c93](https://github.com/PyModel/pulse-agent/commit/ddb2c9378fbaf6e759d62c3e769100aec3536a8f))
+
 ### Highlights of the first release
 
 #### Added
