@@ -248,3 +248,14 @@ Both worktrees were clean at `405ffec`. Enable TypeScript's incremental dependen
 - PASS `bun run typecheck` and `bun run lint`. Before and after, `tsc --listFilesOnly` reported the same 612 files in the same order. A temporary producer changed its exported type. The unchanged consumer failed with TS2322 twice. Correction and removal each passed.
 - Three interleaved pairs with TypeScript 5.9.3 measured median wall time of 8.16 seconds with `--incremental false` and 3.36 seconds warm. Median user CPU fell from 4.07 to 1.36 seconds. The first cold check took 8.33 seconds. Host load varied. These measure repeated type checks only.
 - The full run above covers unchanged runtime, workflow, tests and builds. Only the typecheck configuration and this record changed in the retro.
+
+## Public repository and README
+
+The owner selected `PyModel/pulse-agent` and requested publication of `main`, a repository description and a single SVG title. Local `main` advanced from `7457638` to `a0c2211` with the original four commits. The earlier remote blocker is resolved. The destination is an empty public repository. Keep the separate design branch intact.
+
+- [x] Verify the destination, identity, publication history and workflow. Review all 12 scanner matches in the original commits. They are synthetic test fixtures for redaction.
+- [x] Set the GitHub description and read it back.
+- [x] Render the single SVG title in Chromium at 320 and 960 pixels in both color themes. Check the fallback text and all eight local README references.
+- [x] Check the distribution. The added package assertion first failed because the README banner was absent. The package now includes the SVG among 653 files. The package description matches GitHub.
+
+Publication requires a passing `bun run verify` on the final tree. Use the GitHub Actions result on the published SHA for hosted verification.

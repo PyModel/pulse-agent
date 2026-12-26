@@ -12,6 +12,7 @@ const manifest = Array.isArray(result) ? result[0] : result["pulse-agent"];
 const paths = new Set(manifest.files.map((f) => f.path));
 for (const path of [
   "LICENSE",
+  "assets/banner.svg",
   ".pulse.example.yml",
   "dist/cli.js",
   "dist/index.js",

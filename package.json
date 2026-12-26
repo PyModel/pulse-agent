@@ -1,7 +1,11 @@
 {
   "name": "pulse-agent",
   "version": "0.1.0",
-  "description": "Local CI, verified repairs and pull request readiness",
+  "description": "Run CI locally, monitor GitHub pull requests, and verify fixes against the exact failing check. Works with coding agents through the CLI and MCP.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PyModel/pulse-agent.git"
+  },
   "type": "module",
   "bin": {
     "pulse": "dist/cli.js"
@@ -16,6 +20,7 @@
   },
   "files": [
     "dist",
+    "assets/banner.svg",
     "vendor/pr-shepherd/bin/**/*.mjs",
     "vendor/pr-shepherd/bin/**/*.gql",
     "vendor/pr-shepherd/package.json",
