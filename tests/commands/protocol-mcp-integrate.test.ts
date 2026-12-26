@@ -299,6 +299,46 @@ describe("100% CLI JSON/NDJSON Schema conformance & integrate", () => {
   }, 15_000);
 });
 
+async function checkDoctorAgentDiscovery(client: Client, repo: string) {
+  const bin = mkdtempSync(join(tmpdir(), "pulse-mcp-doctor-"));
+  const originalPath = process.env.PATH;
+  const doctor = () => client.callTool({ name: "pulse_doctor", arguments: { repo } });
+  try {
+    // Keep real Git, but do not depend on coding agents installed on the host.
+    const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    symlinkSync(git, join(bin, "git"));
+    process.env.PATH = bin;
+
+    const missing = await doctor();
+    expect(missing.isError).toBe(true);
+    expect(missing.structuredContent).toMatchObject({
+      ok: false,
+      agents: { available: [] },
+      checks: expect.arrayContaining([
+        expect.objectContaining({ name: "Git repository", status: "pass" }),
+        expect.objectContaining({ name: "Agent CLI", status: "fail" }),
+      ]),
+    });
+
+    writeFileSync(join(bin, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    const found = await doctor();
+    expect(found.isError).toBe(false);
+    const report = JSON.parse((found.content as Array<{ text: string }>)[0]?.text ?? "{}");
+    expect(report).toEqual(found.structuredContent);
+    expect(report.ok).toBe(true);
+    expect(Array.isArray(report.checks)).toBe(true);
+    expect(report.agents.builtin).toContain("claude");
+    expect(report.agents.available).toEqual(["codex"]);
+    expect(report.checks).toContainEqual(
+      expect.objectContaining({ name: "Agent CLI", status: "pass" }),
+    );
+  } finally {
+    if (originalPath === undefined) Reflect.deleteProperty(process.env, "PATH");
+    else process.env.PATH = originalPath;
+    rmSync(bin, { recursive: true, force: true });
+  }
+}
+
 describe("Pulse stdio MCP server end-to-end conformance", () => {
   let cwd: string;
 
@@ -400,7 +440,7 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
     }
   });
 
-  it("exercises all 10 MCP tools, resource, custom agent repair, and clean shutdown lock release", async () => {
+  it("exercises all MCP tools, resource, custom agent repair, and clean shutdown lock release", async () => {
     const server = createPulseMcpServer({ allowedRoots: [cwd], allowAgentCmd: true });
     const client = new Client({ name: "mock-coding-agent", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -409,6 +449,7 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
     try {
       const tools = await client.listTools();
       const names = tools.tools.map((t) => t.name);
+      expect(names).toHaveLength(12);
       expect(names).toEqual(
         expect.arrayContaining([
           "pulse_doctor",
@@ -446,14 +487,7 @@ describe("Pulse stdio MCP server end-to-end conformance", () => {
       expect(skillText).not.toContain("../../vendor/");
 
       // 1. pulse_doctor
-      const docRes = await client.callTool({
-        name: "pulse_doctor",
-        arguments: { repo: cwd },
-      });
-      expect(docRes.isError).toBe(false);
-      const docJson = JSON.parse((docRes.content as Array<{ text: string }>)[0]?.text ?? "{}");
-      expect(Array.isArray(docJson.checks)).toBe(true);
-      expect(docJson.agents.builtin).toContain("claude");
+      await checkDoctorAgentDiscovery(client, cwd);
 
       // 2. pulse_list_agents
       const agentsRes = await client.callTool({
