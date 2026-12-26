@@ -1,0 +1,27 @@
+# jonathanong/auto-harness stack #514 — actionable
+
+anchor PR #518 · 5 layers · mode `summary`
+nextAction: shepherd
+
+## Layers
+
+- PR #507: docs: clarify service account credential rotation — shepherded
+  - MERGED · base `main`
+- PR #508: feat(host): mint per-session GitHub App tokens
+  - MERGED · base `main`
+- PR #510: [codex] add verified custom webhook ingress — shepherded · mergeable
+  - OPEN · base `main`
+- PR #511: [codex] add GitHub trigger and pull-ref foundation — shepherded · mergeable
+  - OPEN · base `codex/webhook-platform`
+- PR #518: [codex] add GitHub App comment ingress — not mergeable (`stale-ancestry`)
+  - OPEN · base `codex/github-ingress-foundation`
+
+## Stack ancestry
+
+- PR #518 base `codex/github-ingress-foundation` at `31259f721bca9ed99b534b8cfb82367bcaf737bc` differs from parent PR #511 head `codex/github-ingress-foundation` at `b94436d2ddf60c55948b953610b16b34cff7b4da`.
+
+## Instructions
+
+1. Start one concurrent one-PR session per command below; none for layers without one.
+2. Run `pulse engine https://github.com/jonathanong/auto-harness/pull/518 --until-terminal`.
+3. After the selected one-PR sessions, rerun `pulse engine stack "jonathanong/auto-harness#514" --until-terminal`. Keep watching until every layer is terminal.

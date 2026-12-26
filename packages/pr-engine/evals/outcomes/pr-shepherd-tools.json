@@ -1,0 +1,15 @@
+{
+  "tools": [
+    {
+      "name": "pr-shepherd",
+      "description": "Run `pulse engine` in a checkout of the pull request's repository, authenticated as the PR author. Returns stdout, or stderr and the exit code on failure.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "args": { "type": "string", "description": "Arguments after `pulse engine`, e.g. `42 --until-terminal` or `stack owner/repo#7 --until-terminal --merge`." }
+        },
+        "required": ["args"]
+      }
+    }
+  ]
+}

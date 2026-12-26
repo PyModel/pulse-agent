@@ -1,0 +1,452 @@
+# First page only. Extra pages use batch-pr-page.gql so follow-ups do not
+# re-select every connection (GraphQL points scale with possible nodes).
+query BatchPr($owner: String!, $repo: String!, $pr: Int!) {
+  _shepherdRateLimit: rateLimit {
+    cost
+    limit
+    nodeCount
+    remaining
+    resetAt
+    used
+  }
+  viewer {
+    login
+  }
+  repository(owner: $owner, name: $repo) {
+    viewerPermission
+    viewerCanAdminister
+    mergeCommitAllowed
+    squashMergeAllowed
+    rebaseMergeAllowed
+    pullRequest(number: $pr) {
+      id
+      number
+      createdAt
+      updatedAt
+      state
+      isDraft
+      viewerDidAuthor
+      viewerCanUpdate
+      viewerCanEnableAutoMerge
+      viewerCanEditFiles
+      viewerPendingReviews: reviews(states: PENDING) {
+        # This login's own pending reviews: a reply would join one (issue 948).
+        totalCount
+      }
+      mergeable
+      mergeStateStatus
+      reviewDecision
+      headRefOid
+      headRefName
+      headRepository {
+        nameWithOwner
+        viewerPermission
+      }
+      baseRefName
+      baseRefOid
+      # Live base tip (an object, no connection cost): keys the BaseBehind cache.
+      baseRef {
+        target {
+          oid
+        }
+      }
+      isInMergeQueue
+      ...PrMergePolicy
+      autoMergeRequest {
+        enabledAt
+        mergeMethod
+        enabledBy {
+          login
+        }
+      }
+      mergeQueueEntry {
+        position
+        state
+        estimatedTimeToMerge
+        enqueuedAt
+        enqueuer {
+          login
+        }
+        headCommit {
+          oid
+          committedDate
+        }
+      }
+      mergeQueueAdditions: timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT]) {
+        nodes {
+          ... on AddedToMergeQueueEvent {
+            createdAt
+          }
+        }
+      }
+      # The latest event that started or ended a merge request. A queued PR may no longer
+      # carry autoMergeRequest, so an enable event here dates the request behind the queue entry.
+      autoMergeHistory: timelineItems(
+        last: 1
+        itemTypes: [
+          AUTO_MERGE_ENABLED_EVENT
+          AUTO_SQUASH_ENABLED_EVENT
+          AUTO_REBASE_ENABLED_EVENT
+          AUTO_MERGE_DISABLED_EVENT
+          REMOVED_FROM_MERGE_QUEUE_EVENT
+        ]
+      ) {
+        nodes {
+          __typename
+          ... on AutoMergeEnabledEvent {
+            createdAt
+          }
+          ... on AutoSquashEnabledEvent {
+            createdAt
+          }
+          ... on AutoRebaseEnabledEvent {
+            createdAt
+          }
+        }
+      }
+      mergeQueueRemovals: timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+        nodes {
+          ... on RemovedFromMergeQueueEvent {
+            reason
+            createdAt
+            actor {
+              login
+            }
+            beforeCommit {
+              oid
+              committedDate
+              parents(first: 100) {
+                nodes {
+                  oid
+                }
+              }
+            }
+          }
+        }
+      }
+      mergeQueueRemovalTimes: timelineItems(last: 10, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+        nodes {
+          ... on RemovedFromMergeQueueEvent {
+            createdAt
+            beforeCommit {
+              oid
+              parents(first: 100) {
+                nodes {
+                  oid
+                }
+              }
+            }
+          }
+        }
+      }
+      headRefForcePushes: timelineItems(last: 1, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
+        nodes {
+          ... on HeadRefForcePushedEvent {
+            createdAt
+          }
+        }
+      }
+      readyForReviewEvents: timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT]) {
+        nodes {
+          ... on ReadyForReviewEvent {
+            createdAt
+          }
+        }
+      }
+      # Native-stack topology and trunk rules ride along so a stack layer needs no
+      # separate PollStackTopology or RefRules read. Neither nested selection
+      # multiplies a connection by 50, so together they add about 3 requests.
+      stack {
+        id
+        number
+        size
+        baseRefName
+        entries(first: 50) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+          nodes {
+            position
+            pullRequest {
+              number
+              state
+              headRefName
+              headRefOid
+              baseRefName
+              baseRefOid
+            }
+          }
+        }
+        # The bottom entry's base is the trunk: its rules and live tip.
+        trunkEntry: entries(first: 1) {
+          nodes {
+            pullRequest {
+              baseRefName
+              baseRef {
+                ...RefRules
+                target {
+                  oid
+                }
+              }
+            }
+          }
+        }
+      }
+      stackEntry {
+        position
+      }
+      # Not paginated — capped at 50; PRs with more pending reviewers truncate silently.
+      reviewRequests(last: 50) {
+        nodes {
+          requestedReviewer {
+            ... on Bot {
+              login
+            }
+            ... on User {
+              login
+            }
+            ... on Team {
+              name
+            }
+          }
+        }
+      }
+      # Read-only clients require complete approval identities. Report truncation at 100 reviewers.
+      latestReviews(last: 100) {
+        pageInfo {
+          hasPreviousPage
+        }
+        nodes {
+          id
+          author {
+            __typename
+            login
+          }
+          state
+        }
+      }
+      reviewThreads(last: 20) {
+        totalCount
+        pageInfo {
+          hasPreviousPage
+          startCursor
+        }
+        nodes {
+          id
+          isResolved
+          isOutdated
+          viewerCanReply
+          viewerCanResolve
+          path
+          line
+          startLine
+          comments(first: 100) {
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
+            nodes {
+              id
+              isMinimized
+              url
+              authorAssociation
+              viewerDidAuthor
+              author {
+                __typename
+                login
+              }
+              pullRequestReview {
+                id
+              }
+              body
+              path
+              line
+              startLine
+              createdAt
+              publishedAt
+              updatedAt
+            }
+          }
+        }
+      }
+      comments(last: 100) {
+        totalCount
+        pageInfo {
+          hasPreviousPage
+          startCursor
+        }
+        nodes {
+          id
+          isMinimized
+          viewerCanMinimize
+          url
+          authorAssociation
+          author {
+            __typename
+            login
+          }
+          body
+          createdAt
+          updatedAt
+        }
+      }
+      changesRequestedReviews: reviews(states: CHANGES_REQUESTED, last: 50) {
+        pageInfo {
+          hasPreviousPage
+          startCursor
+        }
+        nodes {
+          id
+          isMinimized
+          viewerCanMinimize
+          authorAssociation
+          author {
+            __typename
+            login
+          }
+          body
+          createdAt
+          submittedAt
+          url
+          commit {
+            oid
+          }
+        }
+      }
+      reviewSummaries: reviews(states: [COMMENTED, DISMISSED], last: 50) {
+        pageInfo {
+          hasPreviousPage
+          startCursor
+        }
+        nodes {
+          id
+          state
+          isMinimized
+          viewerCanMinimize
+          authorAssociation
+          author {
+            __typename
+            login
+          }
+          body
+          createdAt
+          submittedAt
+          url
+        }
+      }
+      allReviews: reviews(last: 100) {
+        totalCount
+        nodes {
+          id
+          updatedAt
+        }
+      }
+      approvedReviews: reviews(states: APPROVED, last: 50) {
+        pageInfo {
+          hasPreviousPage
+          startCursor
+        }
+        nodes {
+          id
+          isMinimized
+          viewerCanMinimize
+          authorAssociation
+          author {
+            __typename
+            login
+          }
+          body
+          createdAt
+          submittedAt
+          url
+        }
+      }
+      # Chronological OIDs only: positions a changes-requested review's commit relative to the head.
+      prCommitOids: commits(last: 100) {
+        nodes {
+          commit {
+            oid
+          }
+        }
+      }
+      commits(last: 1) {
+        totalCount
+        nodes {
+          commit {
+            oid
+            committedDate
+            ...CommitCheckSuites
+            statusCheckRollup {
+              state
+              contexts(first: 100) {
+                pageInfo {
+                  hasNextPage
+                  endCursor
+                }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    id
+                    name
+                    status
+                    conclusion
+                    detailsUrl
+                    completedAt
+                    startedAt
+                    title
+                    summary
+                    annotations(first: 1) {
+                      totalCount
+                      nodes {
+                        fullDatabaseId
+                        path
+                        annotationLevel
+                        title
+                        message
+                        rawDetails
+                        blobUrl
+                        location {
+                          start {
+                            line
+                            column
+                          }
+                          end {
+                            line
+                            column
+                          }
+                        }
+                      }
+                    }
+                    checkSuite {
+                      status
+                      createdAt
+                      updatedAt
+                      workflowRun {
+                        event
+                        createdAt
+                        updatedAt
+                        workflow {
+                          name
+                          databaseId
+                        }
+                      }
+                    }
+                  }
+                  ... on StatusContext {
+                    id
+                    context
+                    state
+                    createdAt
+                    targetUrl
+                    description
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

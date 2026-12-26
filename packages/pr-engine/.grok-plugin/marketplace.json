@@ -1,0 +1,19 @@
+{
+  "name": "pulse-agent",
+  "description": "Optional Pulse Agent adapter for pull requests, review feedback, CI and merge queues. Requires the pulse CLI.",
+  "owner": {
+    "name": "PyModel LLC"
+  },
+  "plugins": [
+    {
+      "name": "pr-shepherd",
+      "description": "Optional Pulse Agent adapter for pull requests, review feedback, CI and merge queues. Requires the pulse CLI.",
+      "source": {
+        "type": "local",
+        "path": "./plugins/pr-shepherd"
+      },
+      "category": "productivity",
+      "homepage": "https://github.com/PyModel/pulse-agent"
+    }
+  ]
+}

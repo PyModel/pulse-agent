@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="220" viewBox="0 0 1200 220" role="img" aria-labelledby="title">
+  <title id="title">Pulse Agent</title>
+  <style>
+    .surface { fill: #0d1420; stroke: #243347 }
+    .wordmark { fill: #f4f7fb }
+    .tile { fill: #101e2c; stroke: #30445a }
+    .grid { stroke: #8ba4bd; opacity: .12 }
+    .point { fill: #34d399 }
+    .start { stop-color: #f87171 }
+    .middle { stop-color: #38bdf8 }
+    .end { stop-color: #34d399 }
+    @media (prefers-color-scheme: light) {
+      .surface { fill: #f6f9fc; stroke: #d4dfeb }
+      .wordmark { fill: #0f172a }
+      .tile { fill: #fff; stroke: #ccdce8 }
+      .grid { stroke: #457194; opacity: .14 }
+      .point { fill: #047857 }
+      .start { stop-color: #dc4545 }
+      .middle { stop-color: #0284c7 }
+      .end { stop-color: #059669 }
+    }
+  </style>
+  <defs>
+    <linearGradient id="signal">
+      <stop class="start" offset="0"/>
+      <stop class="middle" offset=".46"/>
+      <stop class="end" offset=".82"/>
+    </linearGradient>
+    <pattern id="ticks" width="36" height="36" x="6" y="2" patternUnits="userSpaceOnUse">
+      <path class="grid" fill="none" d="M0 36V0H36" stroke-width="2"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop stop-color="white" offset=".38"/>
+    </linearGradient>
+    <mask id="plot">
+      <rect x="520" width="680" height="220" rx="22" fill="url(#fade)"/>
+    </mask>
+  </defs>
+  <rect class="surface" x="1" y="1" width="1198" height="218" rx="22" stroke-width="2"/>
+  <rect width="1200" height="220" fill="url(#ticks)" mask="url(#plot)"/>
+  <rect class="tile" x="58" y="60" width="100" height="100" rx="25" stroke-width="2"/>
+  <g stroke="url(#signal)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M72 110H87L94 123L101 110H106L115 81L124 134L132 99L138 110H145" stroke-width="5"/>
+    <path d="M648 110H706L719 89L739 142L759 110H815L837 98L858 122L875 110H925L945 51L968 168L990 82L1006 110H1122" stroke-width="5"/>
+  </g>
+  <g class="point">
+    <circle cx="145" cy="110" r="4"/>
+    <circle cx="1122" cy="110" r="26" opacity=".09"/>
+    <circle cx="1122" cy="110" r="16" opacity=".2"/>
+    <circle cx="1122" cy="110" r="8"/>
+  </g>
+  <text class="wordmark" x="187" y="132" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="74" font-weight="700" letter-spacing="-2.5">pulse-agent</text>
+</svg>

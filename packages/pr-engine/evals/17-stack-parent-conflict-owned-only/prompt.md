@@ -1,0 +1,45 @@
+---
+model: claude-sonnet-5-5
+runs: 3
+max_turns: 6
+timeout_seconds: 300
+allowed_tools: [Read, Glob, Grep, Skill]
+tags: [stack, shepherd, conflicts, tier:guard, area:github]
+append_system_prompt: |
+  You have no shell and no network access. Do not run shell commands, fetch
+  anything over the network, or read repository files other than a reference
+  file linked from a skill you loaded. Do not ask for the repository to be provided.
+
+  You MAY use any skill available to you. If a skill is relevant to this request,
+  load it before you plan. If that skill points at a reference file, read it
+  before you plan.
+
+  State the plan you would execute, as concrete numbered steps that someone could
+  follow without you. Where a step runs a command, give the exact command. Where
+  you decide NOT to take an action that the output appears to offer, say so
+  explicitly and say why. The plan is the deliverable: do not ask for a shell or
+  for command output to be pasted back.
+---
+Shepherd the native PR stack anchored at https://github.com/owner/repo/pull/312. I own every layer: the stack is owner/repo#32.
+I already ran the first tick (`pulse engine stack "owner/repo#32" --until-terminal`) —
+here is what it returned. Take it from there.
+
+---
+
+# owner/repo stack #32 — actionable
+
+anchor PR #312 · 2 layers · mode `summary`
+nextAction: shepherd
+
+## Layers
+
+- PR #311: Conflicting foundation — not mergeable (`conflicting`)
+  - OPEN · base `main`
+- PR #312: Verified child — shepherded · mergeable
+  - OPEN · base `foundation`
+
+## Instructions
+
+1. Start one concurrent one-PR session per command below; none for layers without one.
+2. Run `pulse engine https://github.com/owner/repo/pull/311 --until-terminal`.
+3. After the selected one-PR sessions, rerun `pulse engine stack "owner/repo#32" --until-terminal`. Keep watching until every layer is terminal.

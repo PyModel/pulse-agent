@@ -1,0 +1,16 @@
+# PR #42 [TRIAGE]
+
+**status** `FAILING` · **repo** `owner/repo`
+
+## Failing checks
+
+- external `https://checks.example/code-quality` — `Code Quality` [conclusion: FAILURE]
+  > 1 annotation
+
+## Instructions
+
+1. Fix each warranted item.
+2. Triage `## Failing checks`. Playbook: "CI failure triage".
+3. Some checks under `## Failing checks` have no rerun Shepherd can offer. Playbook: "Check follow-up".
+4. Commit and push any changes to the PR head.
+5. Rerun Shepherd now.

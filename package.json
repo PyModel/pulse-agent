@@ -1,0 +1,122 @@
+{
+  "name": "pulse-agent",
+  "version": "0.1.0",
+  "description": "Run CI locally, monitor GitHub pull requests, and verify fixes against the exact failing check. Works with coding agents through the CLI and MCP.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PyModel/pulse-agent.git"
+  },
+  "type": "module",
+  "bin": {
+    "pulse": "dist/cli.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./engine": {
+      "types": "./packages/pr-engine/bin/api.d.mts",
+      "default": "./packages/pr-engine/bin/api.mjs"
+    },
+    "./engine/mcp": {
+      "types": "./packages/pr-engine/bin/mcp/index.d.mts",
+      "default": "./packages/pr-engine/bin/mcp/index.mjs"
+    },
+    "./engine/classify": {
+      "types": "./packages/pr-engine/src/classify/types.mts",
+      "default": "./packages/pr-engine/bin/classify/types.mjs"
+    },
+    "./engine/journal": {
+      "types": "./packages/pr-engine/bin/journal/index.d.mts",
+      "default": "./packages/pr-engine/bin/journal/index.mjs"
+    }
+  },
+  "files": [
+    "dist",
+    "assets/banner.svg",
+    "packages/pr-engine/bin/**/*.{mjs,gql,mts}",
+    "packages/pr-engine/package.json",
+    "packages/pr-engine/src/classify/types.mts",
+    "packages/pr-engine/pr-shepherd.schema.json",
+    "packages/pr-engine/plugins",
+    "packages/pr-engine/.claude-plugin",
+    "packages/pr-engine/.grok-plugin",
+    "packages/pr-engine/marketplace.json",
+    "licenses",
+    "examples/gate-input.example.json",
+    "docs/policy",
+    "skills/pulse",
+    "docs/consolidation.md",
+    ".pulse.example.yml",
+    "CONTRIBUTING.md",
+    "packages/pr-engine/README.md",
+    "packages/pr-engine/docs",
+    "packages/pr-engine/examples/classification"
+  ],
+  "scripts": {
+    "build": "bun run build:engine && bun run build:pulse",
+    "build:pulse": "node scripts/clean-dist.mjs && tsup",
+    "dev": "tsup --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "lint": "node scripts/size.mjs && biome check .",
+    "format": "biome format --write .",
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
+    "knip": "knip --no-exit-code",
+    "check:pr": "cd packages/pr-engine && bun run lint && bun run format:check && bun run typecheck",
+    "test:pr": "node scripts/test-pr.mjs",
+    "prepack": "node scripts/check-package.mjs",
+    "verify": "bun run build:engine && bun run lint && bun run typecheck && bun run check:pr && bun run test && bun run test:stress && bun run build:pulse && node scripts/check-package.mjs && bun run test:pr && bun run test:evals",
+    "test:stress": "bun tests/core/process-stress.ts",
+    "build:engine": "bun run --cwd packages/pr-engine build",
+    "test:evals": "cd packages/pr-engine && node --test 'evals/**/*.test.mjs' && node evals/tokens/bench.mjs --check"
+  },
+  "keywords": [
+    "ci",
+    "local-ci",
+    "ai-agent",
+    "claude-code",
+    "devex",
+    "lint",
+    "test",
+    "automation",
+    "self-healing-ci",
+    "ai",
+    "llm",
+    "pulse-agent"
+  ],
+  "author": "PyModel LLC",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "commander": "^13.0.0",
+    "zod": "4.6.7",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "hook-harness": "0.10.1",
+    "picomatch": "4.0.7",
+    "undici": "8.14.1",
+    "yaml": "2.9.1"
+  },
+  "optionalDependencies": {
+    "@opentui/core": "^0.1.98"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.0",
+    "@types/node": "^24.0.0",
+    "@vitest/coverage-v8": "^3.0.0",
+    "knip": "^5.0.0",
+    "tsup": "^8.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  },
+  "workspaces": ["packages/pr-engine"],
+  "imports": {
+    "#engine-cli": "./packages/pr-engine/bin/index.mjs"
+  }
+}

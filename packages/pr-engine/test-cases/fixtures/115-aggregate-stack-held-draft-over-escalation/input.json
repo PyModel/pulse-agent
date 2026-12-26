@@ -1,0 +1,71 @@
+{
+  "description": "A clean upper draft remains held while a lower layer needs a human. The command stops for that handoff without promoting the draft.",
+  "mode": "aggregate",
+  "args": [
+    "stack",
+    "owner/repo#45",
+    "--no-auto-mark-ready",
+    "--debounce",
+    "0s"
+  ],
+  "expectedExitCode": 13,
+  "expectedNextAction": "escalate",
+  "expectedReason": "actionable",
+  "aggregateSummary": {
+    "selection": {
+      "kind": "stack",
+      "anchor": 452,
+      "stackNumber": 45,
+      "stackSize": 2
+    },
+    "prs": [
+      {
+        "pr": 451,
+        "repo": "owner/repo",
+        "title": "Layer needing a decision",
+        "url": "https://github.com/owner/repo/pull/451",
+        "action": "escalate",
+        "reasons": [
+          "triage-thrash"
+        ],
+        "state": "OPEN",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "headRefName": "needs-decision",
+        "headRefOid": "4511111111111111111111111111111111111111",
+        "baseRefName": "main",
+        "stack": {
+          "number": 45,
+          "size": 2,
+          "position": 1,
+          "baseRefName": "main"
+        },
+        "owned": true, "pollCommand": "pulse engine https://github.com/owner/repo/pull/451 --until-terminal --no-auto-mark-ready"
+      },
+      {
+        "pr": 452,
+        "repo": "owner/repo",
+        "title": "Held upper draft",
+        "url": "https://github.com/owner/repo/pull/452",
+        "action": "cancel",
+        "reasons": [
+          "draft-auto-mark-ready-disabled"
+        ],
+        "state": "OPEN",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "headRefName": "held-upper",
+        "headRefOid": "4521111111111111111111111111111111111111",
+        "baseRefName": "needs-decision",
+        "isDraft": true,
+        "stack": {
+          "number": 45,
+          "size": 2,
+          "position": 2,
+          "baseRefName": "main"
+        },
+        "owned": true
+      }
+    ]
+  }
+}

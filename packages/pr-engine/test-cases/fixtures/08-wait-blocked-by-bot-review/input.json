@@ -1,0 +1,20 @@
+{
+  "config": {
+    "mark-ready": {
+      "blocking-reviewer-logins": ["copilot"]
+    }
+  },
+  "batchData": {
+    "reviewRequests": [
+      {
+        "login": "copilot"
+      }
+    ]
+  },
+  "readyDelayState": {
+    "isReady": false,
+    "shouldCancel": false,
+    "remainingSeconds": 600
+  },
+  "expectedExitCode": 10
+}

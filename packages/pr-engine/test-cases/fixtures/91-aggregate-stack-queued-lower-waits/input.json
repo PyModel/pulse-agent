@@ -1,0 +1,59 @@
+{
+  "restDivergence": {
+    "exitCode": 0,
+    "reason": "all_terminal",
+    "nextAction": "cancel",
+    "why": "REST cannot see merge-queue membership, so the queued READY layers look terminal and the `stack` command cancels instead of waiting on the queue."
+  },
+  "mode": "aggregate",
+  "description": "Without --merge, a queued stack remains non-terminal until every layer merges or GitHub ejects one; aggregate reprojects queued CANCEL rows as WAIT.",
+  "args": [
+    "stack",
+    "owner/repo#12",
+    "--timeout",
+    "1s",
+    "--interval",
+    "2s"
+  ],
+  "expectedReason": "timeout",
+  "expectedExitCode": 10,
+  "expectedNextAction": "wait",
+  "aggregateSummary": {
+    "selection": { "kind": "stack", "anchor": 202, "stackNumber": 12, "stackSize": 2 },
+    "prs": [
+      {
+        "pr": 201,
+        "repo": "owner/repo",
+        "title": "Base layer queued",
+        "url": "https://github.com/owner/repo/pull/201",
+        "action": "cancel",
+        "reasons": ["appears-ready"],
+        "state": "OPEN",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "headRefName": "feature-base",
+        "headRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "baseRefName": "main",
+        "isInMergeQueue": true,
+        "readyReceipt": true,
+        "stack": { "number": 12, "size": 2, "position": 1, "baseRefName": "main" }
+      },
+      {
+        "pr": 202,
+        "repo": "owner/repo",
+        "title": "Ready upper layer",
+        "url": "https://github.com/owner/repo/pull/202",
+        "action": "cancel",
+        "reasons": ["appears-ready"],
+        "state": "OPEN",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "headRefName": "feature-upper",
+        "headRefOid": "cccccccccccccccccccccccccccccccccccccccc",
+        "baseRefName": "feature-base",
+        "readyReceipt": true,
+        "stack": { "number": 12, "size": 2, "position": 2, "baseRefName": "main" }
+      }
+    ]
+  }
+}

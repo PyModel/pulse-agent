@@ -1,0 +1,67 @@
+{
+  "batchData": {
+    "reviewThreads": [
+      {
+        "id": "PRRT_thread1",
+        "isResolved": false,
+        "isOutdated": false,
+        "isMinimized": false,
+        "path": "src/auth.ts",
+        "line": 10,
+        "body": "Please add a docstring here.",
+        "author": "reviewer",
+        "authorType": "User",
+        "diffHunk": "@@ -8,6 +8,8 @@ function auth() {"
+      }
+    ],
+    "reviewSummaries": [
+      {
+        "id": "PRR_first",
+        "author": "alice",
+        "authorType": "User",
+        "body": "First-look comment — never seen before.",
+        "isMinimized": false
+      },
+      {
+        "id": "PRR_edited",
+        "author": "bob",
+        "authorType": "User",
+        "body": "Updated review comment.",
+        "isMinimized": false
+      },
+      {
+        "id": "PRR_seen",
+        "author": "carol",
+        "authorType": "User",
+        "body": "This PR looks good overall.",
+        "isMinimized": false
+      }
+    ],
+    "checks": [
+      {
+        "name": "CI / tests",
+        "status": "COMPLETED",
+        "conclusion": "SUCCESS",
+        "event": "pull_request",
+        "detailsUrl": "https://github.com/owner/repo/actions/runs/100",
+        "runId": "100"
+      }
+    ]
+  },
+  "seenMap": {
+    "PRR_edited": {
+      "seenAt": 1715000000,
+      "bodyHash": "984453e31788d96f"
+    },
+    "PRR_seen": {
+      "seenAt": 1715000000,
+      "bodyHash": "ac6d8b69317607e4"
+    }
+  },
+  "readyDelayState": {
+    "isReady": false,
+    "shouldCancel": false,
+    "remainingSeconds": 600
+  },
+  "expectedExitCode": 12
+}
