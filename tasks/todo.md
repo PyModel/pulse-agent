@@ -207,3 +207,11 @@ The code and documentation tree before this task record is `1997dce58c7ddbff12f0
 - Advisory output remains unchanged in scope. Biome reports 12 complexity warnings across the gate code and test suites. Shepherd reports seven Knip configuration hints. Its formatter uses the defaults.
 - BLOCKED hosted CI, repository rule inspection and PR delivery. No Git remote is configured. The owner must identify the target. First publication of the eleven existing commits needs explicit approval. Prefer a private repository.
 - NOT_RUN live GitHub PR and live model. No PR target was supplied. No publication, deployment or merge occurred.
+
+### Default PR suite speedup
+
+Both worktrees were clean at the start. At `bace096` the gate took 7.41 seconds before Shepherd ran for 142.37 seconds. Run these independent suites together on four or more available CPUs. Keep the eight-worker ceiling, per-file isolation and all timeouts. Use separate temporary directories and wait for both suites before cleanup.
+
+- PASS `bun run test:pr` with runner blob `5c0b8af` on case-sensitive APFS in 89.78 seconds. The 6.35-second Python suite overlapped Shepherd. Host load varied, so the total difference cannot establish a repeatable speedup. All 969 file names and counts matched. Python passed 73 tests. Shepherd passed 11,388 with the same two exclusions.
+- PASS three paired simulated runs of 200 ms and 300 ms tasks. Median wall time fell from 604 to 369 ms. Failure probes covered each suite, simultaneous failures, missing Python, serial success and serial failure. All temporary directories were cleaned.
+- PASS `bun run lint` and `git diff --cached --check`. Only the runner and this record changed. The upstream suites ran again. Other checks above cover unchanged inputs.
