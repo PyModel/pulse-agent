@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runInIsolatedWorktree } from "../../src/drivers/worktree.js";
 
 const DIRTY_FILES = 300;
@@ -65,7 +65,10 @@ describe("runInIsolatedWorktree", () => {
     cwd = realpathSync(mkdtempSync(join(tmpdir(), "pulse-worktree-")));
     git("init", "-q");
   });
-  afterEach(() => rmSync(cwd, { recursive: true, force: true }));
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(cwd, { recursive: true, force: true });
+  });
 
   it("keeps unrelated uncommitted edits on disk throughout a repair and a mid-apply cancel", async () => {
     const paths = Array.from({ length: DIRTY_FILES }, (_, i) => `f/${i}.txt`);
@@ -109,20 +112,36 @@ describe("runInIsolatedWorktree", () => {
   });
 
   it("leaves no worktree registration behind when cancelled while Git creates it", async () => {
-    seed(Object.fromEntries(Array.from({ length: 3000 }, (_, i) => [`f/${i}.txt`, `${i}\n`])));
+    seed({ "app.ts": "x\n" });
+    // Pause Git halfway through `worktree add`, while it still holds the lock on the registration.
+    const bin = join(cwd, ".git/fake-bin");
+    const registering = join(bin, "registering");
+    const resume = join(bin, "resume");
+    const realGit = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, "git"),
+      `#!/bin/sh
+case " $* " in *" worktree add "*) ;; *) exec "${realGit}" "$@" ;; esac
+"${realGit}" "$@" || exit
+for registration in "${cwd}"/.git/worktrees/*; do lock="$registration/locked"; done
+echo initializing > "$lock"
+: > "${registering}"
+until [ -e "${resume}" ]; do sleep 0.01; done
+rm "$lock"
+`,
+      { mode: 0o700 },
+    );
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+
     const controller = new AbortController();
-    const watch = setInterval(() => {
-      if (existsSync(join(cwd, ".git/worktrees"))) controller.abort();
-    }, 1);
-    try {
-      const res = await isolate(() => {}, controller.signal);
-      expect(res).toMatchObject({ applied: false, failureCode: "aborted" });
-    } finally {
-      clearInterval(watch);
-    }
+    const repair = isolate(() => {}, controller.signal);
+    await vi.waitFor(() => expect(existsSync(registering)).toBe(true), { timeout: 4_000 });
+    controller.abort();
+    writeFileSync(resume, "");
+    expect(await repair).toMatchObject({ applied: false, failureCode: "aborted" });
     expectNoResidue();
-    // Writing and staging thousands of files is slow on a busy machine.
-  }, 30_000);
+  });
 
   it("preserves non-UTF-8 bytes in new lines, surrounding context, and staged edits", async () => {
     const latin1 = Buffer.from("caf\xe9\nx\n", "latin1");
