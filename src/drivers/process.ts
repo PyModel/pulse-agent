@@ -507,6 +507,9 @@ export function filterDisableFlags(cfg: string): string[] {
     `filter.${n}.smudge=`,
     "-c",
     `filter.${n}.process=`,
+    // Git treats an empty command as a failure when the driver is required, as Git LFS is.
+    "-c",
+    `filter.${n}.required=false`,
   ]);
 }
 

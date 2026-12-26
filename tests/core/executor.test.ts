@@ -97,6 +97,17 @@ describe("process group lifetime", () => {
     expect(r.stdout).toBe("data\n");
     expect(r.stderr).toBe("warning\n");
   });
+  it("round-trips arbitrary bytes through stdin and stdout as latin1", async () => {
+    const bytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+    const options = {
+      cwd: "/tmp",
+      timeoutMs: 2000,
+      encoding: "latin1",
+      maxOutputBytes: 256,
+    } as const;
+    const r = await runProcess("cat", [], { ...options, stdin: bytes.toString("latin1") });
+    expect(Buffer.from(r.stdout, "latin1")).toEqual(bytes);
+  });
   it("preserves an output callback failure through termination", async () => {
     await expect(
       runProcess("sh", ["-c", "echo data;sleep 10"], {

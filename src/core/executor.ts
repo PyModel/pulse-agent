@@ -12,6 +12,8 @@ export interface RunProcessOptions {
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
   stdin?: string;
+  /** Encoding of stdin and stdout. Use `latin1` to carry arbitrary bytes without loss. */
+  encoding?: "utf8" | "latin1";
   onStdout?: (chunk: string) => void;
   onStderr?: (chunk: string) => void;
   maxOutputBytes?: number;
@@ -117,7 +119,7 @@ export async function runProcess(
   args: string[],
   options: RunProcessOptions,
 ): Promise<RunProcessResult> {
-  const { cwd, env, signal, timeoutMs } = options;
+  const { cwd, env, signal, timeoutMs, encoding = "utf8" } = options;
   const maxOutputBytes = options.maxOutputBytes ?? MAX_OUTPUT_BYTES;
   validateTimeout(timeoutMs);
   validateMaxOutputBytes(maxOutputBytes);
@@ -233,7 +235,7 @@ export async function runProcess(
           childStdin.destroy();
           return;
         }
-        childStdin.end(payload);
+        childStdin.end(payload, encoding);
       });
     }
 
@@ -254,10 +256,10 @@ export async function runProcess(
     signal?.addEventListener("abort", abort, { once: true });
 
     childStdout
-      .setEncoding("utf8")
+      .setEncoding(encoding)
       .on("data", (chunk: string) => {
         if (failure || settled) return;
-        outBytes += Buffer.byteLength(chunk);
+        outBytes += Buffer.byteLength(chunk, encoding);
         if (outBytes > maxOutputBytes) return fail(new Error(`stdout exceeded ${limitLabel}`));
         stdout += chunk;
         try {

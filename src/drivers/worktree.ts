@@ -3,8 +3,16 @@
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { runProcess } from "../core/executor.js";
-import { isPathInsideRoot, resolveRealPathLexical } from "../core/fs-guard.js";
+import { type RunProcessResult, runProcess } from "../core/executor.js";
+import {
+  type FileChange,
+  type Fingerprint,
+  MISSING,
+  applyFileChanges,
+  fingerprint,
+  isFileFingerprint,
+  lstatOrNull,
+} from "../core/file-transaction.js";
 import type { FixContext } from "../core/models.js";
 import { redact } from "../util.js";
 import { editEnvironment, filterDisableFlags } from "./process.js";
@@ -21,8 +29,17 @@ const GIT_SAFE_FLAGS = [
   "-c",
   "diff.external=",
 ] as const;
+const STAGED_PATCH = ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv"];
+const UNSTAGED_PATHS = ["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z"];
+const UNTRACKED_PATHS = ["ls-files", "--others", "--exclude-standard", "-z"];
+const FILTER_CONFIG = [
+  "config",
+  "--null",
+  "--get-regexp",
+  "^filter\\..*\\.(clean|smudge|process)$",
+];
+const CLEANUP_TIMEOUT_MS = 10_000;
 
-const BINARY_DIFF_FLAGS = ["diff", "--binary", "--no-ext-diff", "--no-textconv"] as const;
 const PROTECTED_TOP_DIRS = new Set([".git", ".github", ".githooks", ".husky", ".pulse"]);
 const PROTECTED_BASENAMES = new Set([
   ".gitignore",
@@ -35,100 +52,162 @@ const PROTECTED_BASENAMES = new Set([
   "policy.md",
 ]);
 
-function fail(
+/** An expected refusal. The message is safe to show and the checkout is unchanged. */
+class IsolationError extends Error {}
+
+interface GitOptions {
+  dir?: string;
+  stdin?: string;
+  allowExitOne?: boolean;
+  /** For a quick step that must finish, because stopping it halfway leaves state behind. */
+  uninterruptible?: boolean;
+  /** Byte-transparent `latin1` for patches, whose content may not be UTF-8. */
+  encoding?: "utf8" | "latin1";
+}
+type Git = (action: string, args: readonly string[], options?: GitOptions) => Promise<string>;
+
+/** Everything in the checkout that differs from HEAD, except untracked files. */
+interface Baseline {
+  head: string;
+  stagedPatch: string;
+  unstaged: Map<string, Fingerprint>;
+}
+
+const fail = (
   reason: string,
   driverLog = "",
   failureCode: DriverFailureCode = "spawn_error",
-): DriverResult {
-  return { applied: false, reason, driverLog, failureCode };
+): DriverResult => ({ applied: false, reason, driverLog, failureCode });
+
+function parsePaths(output: string): string[] {
+  const paths = output.split("\0").filter(Boolean);
+  const invalid = paths.find((path) => path.includes("\uFFFD"));
+  if (invalid) throw new IsolationError(`Unsupported file name encoding: ${invalid}`);
+  return paths;
 }
 
-function hasSymlinkComponent(root: string, segments: readonly string[]): boolean {
-  let cur = root;
-  for (const seg of segments) {
-    cur = join(cur, seg);
-    const st = fs.lstatSync(cur, { throwIfNoEntry: false });
-    if (!st) break;
-    if (st.isSymbolicLink()) return true;
+async function captureBaseline(git: Git, root: string): Promise<Baseline> {
+  const head = await git("resolve HEAD", ["rev-parse", "--verify", "HEAD"]);
+  const stagedPatch = await git("read staged edits", STAGED_PATCH, { encoding: "latin1" });
+  const unstaged = parsePaths(await git("read unstaged edits", UNSTAGED_PATHS));
+  return {
+    head: head.trim(),
+    stagedPatch,
+    unstaged: new Map(unstaged.map((path) => [path, fingerprint(join(root, path))])),
+  };
+}
+
+const sameBaseline = (a: Baseline, b: Baseline) =>
+  a.head === b.head &&
+  a.stagedPatch === b.stagedPatch &&
+  a.unstaged.size === b.unstaged.size &&
+  [...a.unstaged].every(([path, value]) => b.unstaged.get(path) === value);
+
+/** Reproduce the user's index and unstaged edits inside the new worktree. */
+async function seedWorktree(git: Git, root: string, tree: string, base: Baseline): Promise<void> {
+  if (base.stagedPatch) {
+    await git("seed staged edits", ["apply", "--index", "--binary", "--whitespace=nowarn", "-"], {
+      dir: tree,
+      stdin: base.stagedPatch,
+      encoding: "latin1",
+    });
   }
-  return false;
+  for (const [path, state] of base.unstaged) {
+    const source = join(root, path);
+    const target = join(tree, path);
+    if (fingerprint(target) === state) continue;
+    fs.rmSync(target, { recursive: true, force: true });
+    if (state === MISSING) continue;
+    fs.mkdirSync(dirname(target), { recursive: true });
+    if (isFileFingerprint(state)) fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
+    else if (state.startsWith("symlink:")) fs.symlinkSync(fs.readlinkSync(source), target);
+    else throw new IsolationError(`Unsupported file type in working tree: ${path}`);
+  }
+}
+
+function hasSymlinkedParent(root: string, segments: readonly string[]): boolean {
+  let current = root;
+  return segments.slice(0, -1).some((segment) => {
+    current = join(current, segment);
+    return lstatOrNull(current)?.isSymbolicLink() ?? false;
+  });
 }
 
 function isProtectedDestination(segments: readonly string[]): boolean {
-  const first = segments[0]?.toLowerCase() ?? "";
-  const last = segments[segments.length - 1]?.toLowerCase() ?? "";
-  if (PROTECTED_TOP_DIRS.has(first) || segments.some((s) => s.toLowerCase() === ".git")) {
-    return true;
-  }
-  return PROTECTED_BASENAMES.has(last);
+  const lower = segments.map((segment) => segment.toLowerCase());
+  return (
+    PROTECTED_TOP_DIRS.has(lower[0] ?? "") ||
+    lower.includes(".git") ||
+    PROTECTED_BASENAMES.has(lower.at(-1) ?? "")
+  );
 }
 
-function validateUntrackedCopies(
-  cwd: string,
-  wtDir: string,
-  untracked: readonly string[],
-): string | null {
-  const realRoot = fs.realpathSync(cwd);
-  for (const rel of untracked) {
-    const segments = rel.split("/").filter(Boolean);
-    if (!segments.length || segments.some((s) => s === "." || s === "..")) {
-      return `Invalid untracked path from isolated worktree: ${rel}`;
-    }
-    if (isProtectedDestination(segments)) {
-      return `Refused protected untracked destination from isolated worktree: ${rel}`;
-    }
-    if (hasSymlinkComponent(wtDir, segments) || hasSymlinkComponent(cwd, segments)) {
-      return `Refused symlink traversal for untracked file: ${rel}`;
-    }
-    const src = join(wtDir, ...segments);
-    const srcStat = fs.lstatSync(src, { throwIfNoEntry: false });
-    if (!srcStat || !srcStat.isFile()) {
-      return `Refused non-regular untracked file from isolated worktree: ${rel}`;
-    }
-    let resolvedDst: string;
-    try {
-      resolvedDst = resolveRealPathLexical(cwd, rel);
-    } catch {
-      return `Invalid untracked path from isolated worktree: ${rel}`;
-    }
-    const expectedDst = join(realRoot, ...segments);
-    if (!isPathInsideRoot(realRoot, resolvedDst) || resolvedDst !== expectedDst) {
-      return `Untracked file escapes or redirects inside repository: ${rel}`;
-    }
-    if (fs.lstatSync(expectedDst, { throwIfNoEntry: false }) !== undefined) {
-      return `Refused to overwrite existing file from isolated worktree: ${rel}`;
-    }
+function assertSafeChange(root: string, tree: string, change: FileChange, isNew: boolean): void {
+  const { path, before, after } = change;
+  const segments = path.split("/");
+  if (segments.some((segment) => !segment || segment === "." || segment === "..")) {
+    throw new IsolationError(`Invalid path from isolated worktree: ${path}`);
   }
-  return null;
-}
-
-function copyValidatedUntracked(cwd: string, wtDir: string, untracked: readonly string[]): void {
-  const realRoot = fs.realpathSync(cwd);
-  const copied: string[] = [];
-  try {
-    for (const rel of untracked) {
-      const segments = rel.split("/").filter(Boolean);
-      if (hasSymlinkComponent(cwd, segments)) {
-        throw new Error(`Symlink appeared along destination path: ${rel}`);
-      }
-      const src = join(wtDir, ...segments);
-      const dst = join(realRoot, ...segments);
-      fs.mkdirSync(dirname(dst), { recursive: true });
-      fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
-      copied.push(dst);
-    }
-  } catch (err) {
-    for (const path of copied) {
-      try {
-        fs.unlinkSync(path);
-      } catch {
-        // Best-effort rollback of partial untracked copies.
-      }
-    }
-    throw err;
+  if (isNew && isProtectedDestination(segments)) {
+    throw new IsolationError(`Refused protected destination from isolated worktree: ${path}`);
+  }
+  if (hasSymlinkedParent(tree, segments) || hasSymlinkedParent(root, segments)) {
+    throw new IsolationError(`Refused symlink traversal from isolated worktree: ${path}`);
+  }
+  if (after !== MISSING && !isFileFingerprint(after)) {
+    throw new IsolationError(`Refused symlink or special file from isolated worktree: ${path}`);
+  }
+  if (isNew && before !== MISSING) {
+    throw new IsolationError(`Refused to overwrite existing file: ${path}`);
   }
 }
 
+/** List what the agent changed. The user's own edits are part of the starting point, not a change. */
+async function collectChanges(
+  git: Git,
+  root: string,
+  tree: string,
+  originals: string,
+  base: Baseline,
+): Promise<FileChange[]> {
+  const inTree = { dir: tree };
+  const tracked = parsePaths(await git("read worktree edits", UNSTAGED_PATHS, inTree));
+  const untracked = parsePaths(await git("list new worktree files", UNTRACKED_PATHS, inTree));
+  const known = new Set([...tracked, ...base.unstaged.keys()]);
+  const changes: FileChange[] = [];
+  for (const path of new Set([...known, ...untracked])) {
+    const change = {
+      path,
+      source: join(tree, path),
+      before: base.unstaged.get(path) ?? fingerprint(join(root, path)),
+      after: fingerprint(join(tree, path)),
+    };
+    if (change.before === change.after) continue;
+    assertSafeChange(root, tree, change, !known.has(path));
+    changes.push(change);
+  }
+
+  // The agent edited Git's checkout of each clean file. Refuse if the user's copy holds other bytes,
+  // for example Git LFS content where the agent only saw a pointer.
+  const clean = changes.filter(({ path }) => known.has(path) && !base.unstaged.has(path));
+  if (clean.length) {
+    await git(
+      "read original files",
+      ["checkout-index", "-z", "--stdin", `--prefix=${originals}/`],
+      { dir: tree, stdin: clean.map(({ path }) => `${path}\0`).join("") },
+    );
+    const differs = clean.find(({ path, before }) => fingerprint(join(originals, path)) !== before);
+    if (differs) {
+      throw new IsolationError(`Checkout differs from the content the agent saw: ${differs.path}`);
+    }
+  }
+  return changes;
+}
+
+/**
+ * Run an agent in a detached worktree that mirrors the checkout, then land only the files it changed.
+ * The checkout is written once, in a synchronous transaction, after every check has passed.
+ */
 export async function runInIsolatedWorktree(
   context: FixContext,
   timeoutMs: number,
@@ -136,210 +215,84 @@ export async function runInIsolatedWorktree(
   runInDir: (worktreeDir: string) => Promise<DriverResult>,
 ): Promise<DriverResult> {
   if (signal?.aborted) return fail("Isolated worktree aborted before start", "", "aborted");
-  const cwd = context.repoRoot;
-  const gitEnv = editEnvironment();
+  const root = fs.realpathSync(context.repoRoot);
+  const env = editEnvironment();
   let filterFlags = filterDisableFlags("");
-  const git = (args: string[], dir = cwd, stdin?: string) =>
+  const execGit = (
+    args: readonly string[],
+    { dir = root, stdin, encoding }: GitOptions,
+    limits: { timeoutMs: number; signal?: AbortSignal },
+  ): Promise<RunProcessResult> =>
     runProcess("git", [...GIT_SAFE_FLAGS, ...filterFlags, ...args], {
       cwd: dir,
-      env: gitEnv,
+      env,
       stdin,
-      signal,
+      encoding,
+      ...limits,
+    });
+  const git: Git = async (action, args, options = {}) => {
+    const res = await execGit(args, options, {
       timeoutMs: Math.min(timeoutMs, 30_000),
+      signal: options.uninterruptible ? undefined : signal,
     });
-  // Uncancelled git helper for restoring user worktree state even after signal abort.
-  const rollbackGit = (args: string[], dir = cwd, stdin?: string) =>
-    runProcess("git", [...GIT_SAFE_FLAGS, ...filterFlags, ...args], {
-      cwd: dir,
-      env: gitEnv,
-      stdin,
-      timeoutMs: 10_000,
-    });
-  const gitFail = (res: { cancelled: boolean; stderr: string }, msg: string, log = "") =>
-    res.cancelled || signal?.aborted
-      ? fail("Isolated worktree aborted", log, "aborted")
-      : fail(`${msg}: ${redact(res.stderr)}`, log);
+    signal?.throwIfAborted();
+    if (res.exitCode !== 0 && !(options.allowExitOne && res.exitCode === 1)) {
+      throw new IsolationError(`Failed to ${action} for isolated worktree: ${redact(res.stderr)}`);
+    }
+    return res.stdout;
+  };
 
   const baseDir = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), "pulse-wt-"));
-  const wtDir = join(baseDir, "tree");
+  const tree = join(baseDir, "tree");
   let worktreeAdded = false;
+  let driverLog = "";
   try {
-    const fltCfg = await git([
-      "config",
-      "--null",
-      "--get-regexp",
-      "^filter\\..*\\.(clean|smudge|process)$",
-    ]);
-    if (fltCfg.cancelled || signal?.aborted) {
-      return fail("Isolated worktree aborted", "", "aborted");
-    }
-    if (fltCfg.exitCode === 0) filterFlags = filterDisableFlags(fltCfg.stdout);
-
-    const headRes = await git(["rev-parse", "--verify", "HEAD"]);
-    if (headRes.exitCode !== 0) {
-      return gitFail(headRes, "Failed to resolve HEAD for isolated worktree");
-    }
-    const headBefore = headRes.stdout.trim();
-
-    const add = await git(["worktree", "add", "--detach", "--quiet", wtDir, headBefore]);
-    if (add.exitCode !== 0) {
-      return gitFail(add, "Failed to create isolated worktree");
-    }
+    filterFlags = filterDisableFlags(
+      await git("read filter configuration", FILTER_CONFIG, { allowExitOne: true }),
+    );
+    const base = await captureBaseline(git, root);
     worktreeAdded = true;
+    // Git leaves a locked registration in the user's repository if `worktree add` stops halfway.
+    // Register the worktree first, which is instant, and keep only the checkout cancellable.
+    await git(
+      "register",
+      ["worktree", "add", "--detach", "--no-checkout", "--quiet", tree, base.head],
+      {
+        uninterruptible: true,
+      },
+    );
+    await git("check out files", ["reset", "--hard", "--quiet"], { dir: tree });
+    await seedWorktree(git, root, tree, base);
 
-    // Preserve staged (HEAD -> index) and unstaged (index -> worktree) baselines separately.
-    const stagedDiff = await git([...BINARY_DIFF_FLAGS, "--cached"]);
-    if (stagedDiff.exitCode !== 0) return gitFail(stagedDiff, "Failed to read staged baseline");
-    const unstagedDiff = await git([...BINARY_DIFF_FLAGS]);
-    if (unstagedDiff.exitCode !== 0) {
-      return gitFail(unstagedDiff, "Failed to read unstaged baseline");
-    }
+    const result = await runInDir(tree);
+    driverLog = result.driverLog;
+    if (!result.applied) return result;
+    signal?.throwIfAborted();
 
-    if (stagedDiff.stdout.length > 0) {
-      const seedStaged = await git(
-        ["apply", "--index", "--binary", "--whitespace=nowarn", "-"],
-        wtDir,
-        stagedDiff.stdout,
-      );
-      if (seedStaged.exitCode !== 0) {
-        return gitFail(seedStaged, "Failed to seed staged edits in isolated worktree");
-      }
+    const index = await git("read worktree index", STAGED_PATCH, { dir: tree, encoding: "latin1" });
+    if (index !== base.stagedPatch) {
+      return fail("Isolated worktree index changed unexpectedly during repair", driverLog);
     }
-    if (unstagedDiff.stdout.length > 0) {
-      const seedUnstaged = await git(
-        ["apply", "--binary", "--whitespace=nowarn", "-"],
-        wtDir,
-        unstagedDiff.stdout,
-      );
-      if (seedUnstaged.exitCode !== 0) {
-        return gitFail(seedUnstaged, "Failed to seed unstaged edits in isolated worktree");
-      }
-    }
-
-    const res = await runInDir(wtDir);
-    if (!res.applied) return res;
-    if (signal?.aborted) return fail("Isolated worktree aborted", res.driverLog, "aborted");
-
-    const wtStaged = await git([...BINARY_DIFF_FLAGS, "--cached"], wtDir);
-    if (wtStaged.exitCode !== 0) {
-      return gitFail(wtStaged, "Failed to read worktree index diff", res.driverLog);
-    }
-    if (wtStaged.stdout !== stagedDiff.stdout) {
-      return fail("Isolated worktree index changed unexpectedly during repair", res.driverLog);
-    }
-
-    const wtUnstaged = await git([...BINARY_DIFF_FLAGS], wtDir);
-    if (wtUnstaged.exitCode !== 0) {
-      return gitFail(wtUnstaged, "Failed to read worktree diff", res.driverLog);
-    }
-
-    const untrackedRaw = await git(["ls-files", "--others", "--exclude-standard", "-z"], wtDir);
-    if (untrackedRaw.exitCode !== 0) {
-      return gitFail(untrackedRaw, "Failed to list untracked worktree files", res.driverLog);
-    }
-    const untracked = untrackedRaw.stdout ? untrackedRaw.stdout.split("\0").filter(Boolean) : [];
-
-    // Validate untracked copies and verify cwd HEAD + diffs did not drift before mutating cwd.
-    const untrackedErr = validateUntrackedCopies(cwd, wtDir, untracked);
-    if (untrackedErr) return fail(untrackedErr, res.driverLog);
-
-    const curHead = await git(["rev-parse", "--verify", "HEAD"]);
-    const curStaged = await git([...BINARY_DIFF_FLAGS, "--cached"]);
-    const curUnstaged = await git([...BINARY_DIFF_FLAGS]);
-    if (signal?.aborted || curHead.cancelled || curStaged.cancelled || curUnstaged.cancelled) {
-      return fail("Isolated worktree aborted", res.driverLog, "aborted");
-    }
-    if (
-      curHead.exitCode !== 0 ||
-      curStaged.exitCode !== 0 ||
-      curUnstaged.exitCode !== 0 ||
-      curHead.stdout.trim() !== headBefore ||
-      curStaged.stdout !== stagedDiff.stdout ||
-      curUnstaged.stdout !== unstagedDiff.stdout
-    ) {
+    const changes = await collectChanges(git, root, tree, join(baseDir, "originals"), base);
+    if (!sameBaseline(base, await captureBaseline(git, root))) {
       return fail(
         "Working tree or HEAD changed concurrently during isolated worktree repair",
-        res.driverLog,
+        driverLog,
       );
     }
-
-    let reversedBaseline = false;
-    let appliedWorktreeDiff = false;
-    const restoreCwd = async () => {
-      if (appliedWorktreeDiff && wtUnstaged.stdout.length > 0) {
-        await rollbackGit(
-          ["apply", "--reverse", "--binary", "--whitespace=nowarn", "-"],
-          cwd,
-          wtUnstaged.stdout,
-        ).catch(() => {});
-      }
-      if (reversedBaseline && unstagedDiff.stdout.length > 0) {
-        await rollbackGit(
-          ["apply", "--binary", "--whitespace=nowarn", "-"],
-          cwd,
-          unstagedDiff.stdout,
-        ).catch(() => {});
-      }
-    };
-
-    if (wtUnstaged.stdout !== unstagedDiff.stdout) {
-      if (unstagedDiff.stdout.length > 0) {
-        const checkRev = await git(
-          ["apply", "--check", "--reverse", "--binary", "--whitespace=nowarn", "-"],
-          cwd,
-          unstagedDiff.stdout,
-        );
-        if (checkRev.exitCode !== 0) {
-          return gitFail(
-            checkRev,
-            "Failed to reconcile pre-existing edits before applying worktree patch",
-            res.driverLog,
-          );
-        }
-        const revert = await git(
-          ["apply", "--reverse", "--binary", "--whitespace=nowarn", "-"],
-          cwd,
-          unstagedDiff.stdout,
-        );
-        if (revert.exitCode !== 0) {
-          return gitFail(
-            revert,
-            "Failed to reconcile pre-existing edits before applying worktree patch",
-            res.driverLog,
-          );
-        }
-        reversedBaseline = true;
-      }
-
-      if (wtUnstaged.stdout.length > 0) {
-        const apply = await git(
-          ["apply", "--binary", "--whitespace=nowarn", "-"],
-          cwd,
-          wtUnstaged.stdout,
-        );
-        if (apply.exitCode !== 0) {
-          await restoreCwd();
-          return gitFail(apply, "Failed to apply verified worktree patch", res.driverLog);
-        }
-        appliedWorktreeDiff = true;
-      }
-    }
-
-    if (untracked.length > 0) {
-      try {
-        copyValidatedUntracked(cwd, wtDir, untracked);
-      } catch (err) {
-        await restoreCwd();
-        return fail(
-          `Failed to copy untracked files from isolated worktree: ${redact(String(err))}`,
-          res.driverLog,
-        );
-      }
-    }
-    return res;
+    applyFileChanges(root, changes);
+    return result;
+  } catch (error) {
+    if (signal?.aborted) return fail("Isolated worktree aborted", driverLog, "aborted");
+    const message = error instanceof IsolationError ? error.message : `Isolated repair: ${error}`;
+    return fail(redact(message), driverLog);
   } finally {
     if (worktreeAdded) {
-      await rollbackGit(["worktree", "remove", "--force", wtDir], cwd).catch(() => {});
+      await execGit(
+        ["worktree", "remove", "--force", tree],
+        {},
+        { timeoutMs: CLEANUP_TIMEOUT_MS },
+      ).catch(() => {});
     }
     fs.rmSync(baseDir, { recursive: true, force: true });
   }
