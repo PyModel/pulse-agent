@@ -15,6 +15,7 @@ import {
 } from "../core/file-transaction.js";
 import type { FixContext } from "../core/models.js";
 import { redact } from "../util.js";
+import { OTHER_CI_FILES } from "./ci-files.js";
 import { editEnvironment, filterDisableFlags } from "./process.js";
 import type { DriverFailureCode, DriverResult } from "./types.js";
 
@@ -40,7 +41,14 @@ const FILTER_CONFIG = [
 ];
 const CLEANUP_TIMEOUT_MS = 10_000;
 
-const PROTECTED_TOP_DIRS = new Set([".git", ".github", ".githooks", ".husky", ".pulse"]);
+const PROTECTED_TOP_DIRS = new Set([
+  ".git",
+  ".github",
+  ".githooks",
+  ".husky",
+  ".pulse",
+  ...OTHER_CI_FILES.map((path) => path.toLowerCase()),
+]);
 const PROTECTED_BASENAMES = new Set([
   ".gitignore",
   ".gitattributes",

@@ -45,3 +45,10 @@ jobs:
 # - llm: use the configured agent to classify (default, cached in .pulse/)
 # - none: skip model classification. Protected jobs remain excluded.
 classification: llm
+
+# Settings for `pulse steward`, which pushes fixes to open pull requests.
+# They are read from the default branch only. See docs/steward.md.
+# steward:
+#   start: manual             # off | manual | on | on-with-drafts
+#   verify: ["npm ci --ignore-scripts", "npm test"]
+#   max_usd_per_pr: 10

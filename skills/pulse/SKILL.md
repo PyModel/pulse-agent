@@ -47,6 +47,10 @@ Use whole seconds for `--wait`, up to 86400. The selected repair check also coun
 
 Use `pulse gate decide /path/to/evidence.json --verify-pr` to verify gate evidence against GitHub. Use `pulse gate policy-chain --root . path/to/file.ts` to inspect policy. Check readiness for automation with `pulse gate setup --repo . --ref origin/main`. Inspect historical outcomes with `pulse gate health --repo . --branch main` when those refs apply.
 
+## Hand over routine PR upkeep
+
+`pulse steward OWNER/REPO` pushes commits, comments and resolves threads on open PRs. Start it only when the user asks for unattended upkeep. Preview it with `--dry-run`. Do not run your own repair loop on a PR that has the `pulse-steward-watching` label. Comment `/steward stop` first, with permission to post. It never approves or merges.
+
 ## MCP and cleanup
 
 Start the stdio MCP server with `pulse mcp` to expose `pulse_doctor`, `pulse_list_agents`, `pulse_list_jobs`, `pulse_dry_run`, `pulse_run`, `pulse_generate`, `pulse_history`, `pulse_pr_status`, `pulse_task`, `pulse_gate_decide`, `pulse_gate_policy_chain`, `pulse_gate_health`, `pulse_gate_setup`, and the `pulse://skill` resource. Pass `async: true` to `pulse_run` or `pulse_pr_status` and inspect or cancel with `pulse_task`. Pass `pulse mcp --engine` (or `pulse engine mcp`) only when authorized PR write operations are needed.

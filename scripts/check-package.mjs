@@ -38,6 +38,7 @@ for (const path of [
   "dist/index.d.ts",
   "dist/shepherd-worker.js",
   "docs/consolidation.md",
+  "docs/steward.md",
   "docs/policy/README.md",
   "examples/gate-input.example.json",
   "skills/pulse/SKILL.md",

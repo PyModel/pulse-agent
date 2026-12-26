@@ -11,6 +11,7 @@ import {
   isKnownAgent,
   listBuiltinAgents,
 } from "../drivers/registry.js";
+import { StewardConfigSchema } from "../steward/config.js";
 import { redact } from "../util.js";
 import { assertContainedRegularFile, readBoundedFile } from "./fs-guard.js";
 
@@ -31,6 +32,7 @@ const ConfigSchema = z
       .strict()
       .optional(),
     classification: z.enum(["llm", "none"]).optional(),
+    steward: StewardConfigSchema.optional(),
   })
   .strict()
   .superRefine((data, ctx) => {

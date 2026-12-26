@@ -8,6 +8,7 @@ Use the [Pulse Agent skill](../skills/pulse/SKILL.md) for the full workflow. Ins
 | --- | --- | --- |
 | Local CI and repair | `pulse run` | Select local jobs, reproduce failures and rerun the same checks after each repair. |
 | PR readiness | `pulse pr OWNER/REPO NUMBER` | Read checks, reviews and merge rules in an isolated process. Optional repair stays in your checkout. |
+| PR upkeep | `pulse steward OWNER/REPO` | Fix checks, conflicts and review comments on open PRs, and [push the fixes](steward.md). Never approve or merge. |
 | Approval evidence | `pulse gate FILE` | Evaluate a [policy](policy/README.md) offline. Add `--gate FILE` to `pulse pr` to check current GitHub evidence. |
 | Advanced operations | `pulse engine --help` | Inspect [commands](../packages/pr-engine/docs/cli-usage.md) for stacks, reviews, queues and journals. |
 | MCP | `pulse mcp` | Expose the Pulse tools with explicit filesystem roots and access controls. |
