@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/PyModel/pulse-agent/compare/v0.1.0...v0.2.0) (2026-12-26)
+
+
+### Added
+
+* update global installs automatically ([#5](https://github.com/PyModel/pulse-agent/issues/5)) ([@elkaix](https://github.com/elkaix)) ([e8f1ab6](https://github.com/PyModel/pulse-agent/commit/e8f1ab67caa0c5f663d7e4dff8ae275ed5c0bdd3))
+
 ## 0.1.0 (2026-12-26)
 
 
