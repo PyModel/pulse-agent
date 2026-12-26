@@ -1,8 +1,8 @@
 ![Pulse Agent](assets/banner.svg)
 
-Pulse monitors GitHub pull requests and reproduces failed checks locally. It can ask a coding agent to make one scoped edit, rerun the same job, and report what changed.
+**Pulse Agent** runs CI locally, monitors GitHub pull requests, and verifies repairs. In repair mode, it reproduces a failed check, asks a coding agent for a scoped fix, and reruns the same job.
 
-**A local fix is separate from PR readiness.** The PR command leaves edits in your checkout. It never commits, pushes, comments, resolves threads, or merges.
+The `pulse pr` command leaves fixes in your checkout for review. It never commits, pushes, comments, resolves threads, or merges.
 
 ## Get started
 
@@ -42,8 +42,8 @@ pulse pr owner/repository 123 --expect-head "$HEAD_SHA" \
 
 - Repeat `--require-check` to supplement GitHub rules. A missing check stays pending. Required checks must succeed.
 - Prepare a trusted [gate input](vendor/autonomous-pr/assets/gate-input.example.json) outside the PR checkout. Set `"repo": "owner/repository"` and replace all sample values with observed evidence.
-- Pulse verifies the target, draft state, and counted GitHub approvals. It rejects waived signals, stale approvals, and session approvals. It reads GitHub again before reporting readiness.
-- On github.com, `--subscription ID` uses an existing GitHub CLI event subscription to wake the monitor. Polling still covers missed events. Pulse never creates or deletes subscriptions.
+- Pulse Agent verifies the target, draft state, and counted GitHub approvals. It rejects waived signals, stale approvals, and session approvals. It reads GitHub again before reporting readiness.
+- On github.com, `--subscription ID` uses an existing GitHub CLI event subscription to wake the monitor. Polling still covers missed events. The monitor never creates or deletes subscriptions.
 
 | PR exit code | Meaning |
 | --- | --- |
@@ -62,9 +62,9 @@ pulse pr owner/repository 123 --expect-head "$HEAD_SHA" \
 ```
 
 1. Map the exact check name to its workflow filename and job ID. Repeat `--files` for each allowed tracked file.
-2. Pulse requires the selected check on every read. Only its failure can start a repair, and only for a same-repository `pull_request` job.
-3. After reproducing the failure, Pulse rechecks the PR, run, attempt, check ID, and local checkout. Missing identity, a changed target, a draft, queue membership, or an execution error stops the edit.
-4. Pulse permits one edit per invocation and reruns the job. A passing rerun returns `local_candidate` with exit code `1`. Inspect the diff and run the full checks before publishing. Collect fresh gate evidence for the new SHA.
+2. Pulse Agent requires the selected check on every read. Only its failure can start a repair, and only for a same-repository `pull_request` job.
+3. After reproducing the failure, it rechecks the PR, run, attempt, check ID, and local checkout. Missing identity, a changed target, a draft, queue membership, or an execution error stops the edit.
+4. Each invocation permits one edit and reruns the job. A passing rerun returns `local_candidate` with exit code `1`. Inspect the diff and run the full checks before publishing. Collect fresh gate evidence for the new SHA.
 
 ## Run local CI
 
@@ -81,7 +81,7 @@ One attempt only verifies. Additional attempts permit repairs. Each edit invalid
 
 ## Connect a coding agent
 
-Pulse includes presets for `claude`, `codex`, `pi`, `opencode`, `omp`, and `gemini`.
+Pulse Agent includes presets for `claude`, `codex`, `pi`, `opencode`, `omp`, and `gemini`.
 
 | Interface | How to use it |
 | --- | --- |
@@ -93,10 +93,12 @@ MCP restricts filesystem access to the current directory by default. Add trusted
 
 Custom agents use `binary`, `fix_args`, `read_only_args`, and `prompt_mode` (`arg` or `stdin`). Built-in preset names are reserved.
 
-Structured JSON and NDJSON responses include `schema_version: 1` on stdout. Pulse validates them with Zod and writes redacted JSON errors to stderr. Single-format exports emit the requested content directly.
+Structured JSON and NDJSON responses include `schema_version: 1` on stdout. The CLI validates them with Zod and writes redacted JSON errors to stderr. Single-format exports emit the requested content directly.
 
-## Verify the project
+## Verify Pulse Agent
 
 Run `bun run verify` for the full suite. Python 3 runs the upstream gate parity tests. The CLI evaluates gates in TypeScript and accepts `-` for standard input.
 
-See [migration and coverage](docs/consolidation.md) for supported jobs, limitations, and rollback. Retain the MIT notices for [Pulse](LICENSE), [Shepherd](vendor/pr-shepherd/LICENSE), and [Autonomous PR](vendor/autonomous-pr/LICENSE).
+## License
+
+Pulse Agent is licensed under the [MIT License](LICENSE).
