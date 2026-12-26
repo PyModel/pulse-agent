@@ -1,31 +1,18 @@
 // SPDX-License-Identifier: MIT
 import { resolve } from "node:path";
-import { z } from "zod";
 import {
   DEFAULT_MAX_TEXT_BYTES,
   readBoundedFile,
   readContainedRepoFile,
 } from "../core/fs-guard.js";
+import { liveGateSchema } from "./evidence.js";
 import { InputError, decide, fetchPrState, verifyPr } from "./gate-engine.js";
 import { type Gate, type Target, resolveGitHubHost } from "./types.js";
 
 export interface CheckGateOptions {
   root?: string;
+  host?: string;
 }
-
-const schema = z
-  .object({
-    pr: z.number().int(),
-    head_sha: z.string().regex(/^[a-f0-9]{40}$/),
-    verdict: z.enum(["0_HUMAN", "1_HUMAN", "2_HUMAN"]),
-    verified_pr: z.literal(true),
-    may_land: z.boolean(),
-    blocked_by: z.array(z.string()),
-    inline_reads: z.array(z.string()),
-    waived: z.array(z.string()).length(0),
-    session_approvals: z.array(z.string()).length(0),
-  })
-  .passthrough();
 
 export function evaluateOfflineGate(raw: string) {
   let data: unknown;
@@ -77,7 +64,7 @@ export async function checkGate(
   if (decision.waived.length > 0) {
     throw new Error("waived signal");
   }
-  const host = resolveGitHubHost(process.env);
+  const host = options?.host ?? resolveGitHubHost();
   const state = await fetchPrState(options?.root ?? ".", target.pr, signal, {
     ...process.env,
     GH_REPO: `${host}/${target.repo}`,
@@ -89,7 +76,7 @@ export async function checkGate(
     throw new Error("draft or missing draft evidence");
   }
   const verified = verifyPr(data, decision, state);
-  const verdict = schema.parse(verified);
+  const verdict = liveGateSchema.parse(verified);
   if (
     verdict.head_sha !== head ||
     verdict.pr !== target.pr ||

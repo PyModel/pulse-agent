@@ -151,9 +151,12 @@ describe("Adversarial invariant 1: 10,000+ fuzzed gate & readiness transitions",
             if (postRepairThrows) throw new Error("post-repair observe failed");
             return second;
           },
-          repair: async () => {
-            repairCalls++;
-            return modified;
+          repair: {
+            check: "unit",
+            run: async () => {
+              repairCalls++;
+              return modified;
+            },
           },
           gate: async () => ({
             pr: 1,

@@ -14,11 +14,7 @@ import {
 } from "../core/fs-guard.js";
 import { currentBranch } from "../core/git.js";
 import { readHistory, recordRun } from "../core/history.js";
-import {
-  GateVerdictOutputSchema,
-  PROTOCOL_SCHEMA_VERSION,
-  PrOutputSchema,
-} from "../core/protocol.js";
+import { GateVerdictOutputSchema, PROTOCOL_SCHEMA_VERSION } from "../core/protocol.js";
 import { Runner } from "../core/runner.js";
 import { PulseLock } from "../core/watcher.js";
 import {
@@ -30,9 +26,7 @@ import {
 } from "../drivers/registry.js";
 import { checkName, oid } from "../pr/evidence.js";
 import { decide, healthAsync, policyChainAsync, setupAsync } from "../pr/gate-engine.js";
-import { checkGate } from "../pr/gate.js";
-import { observe } from "../pr/provider.js";
-import { steward } from "../pr/steward.js";
+import { monitorPr } from "../pr/monitor.js";
 import { redact, which } from "../util.js";
 import { VERSION } from "../version.js";
 import { inspectDoctor } from "./doctor.js";
@@ -631,32 +625,18 @@ function registerPrAndGateTools(server: McpServer, state: McpRuntimeState): void
     },
     async ({ repository, pr, wait_seconds, gate_path, expected_head, required_checks }, extra) =>
       trackMcpTask(state, extra.signal, async (signal) => {
-        const resolvedGate = gate_path ? resolveAllowedFile(gate_path, null, state) : undefined;
-        const result = await steward(
+        const result = await monitorPr(
           {
-            observe: (s) => observe(repository, pr, s, required_checks),
-            gate: resolvedGate
-              ? (head, s) =>
-                  checkGate(
-                    { repo: repository, pr },
-                    head,
-                    resolvedGate.filePath,
-                    s,
-                    resolvedGate.root ? { root: resolvedGate.root } : undefined,
-                  )
-              : undefined,
+            repo: repository,
+            pr,
+            expectedHead: expected_head,
+            requiredChecks: required_checks,
+            waitSeconds: wait_seconds,
+            gate: gate_path ? resolveAllowedFile(gate_path, null, state) : undefined,
           },
-          wait_seconds ?? 0,
           signal,
-          { expectedHead: expected_head },
         );
-        const output = PrOutputSchema.parse({
-          schema_version: PROTOCOL_SCHEMA_VERSION,
-          repo: repository,
-          pr,
-          ...result,
-        });
-        return jsonResult(output, result.status !== "ready");
+        return jsonResult(result, result.status !== "ready");
       }),
   );
 

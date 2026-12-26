@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: MIT
 import { z } from "zod";
-import { checkName, evidenceSchema, oid, targetSchema } from "../pr/evidence.js";
+import {
+  type Evidence,
+  checkName,
+  evidenceSchema,
+  hasFailureEvidence,
+  hasGreenEvidence,
+  liveGateSchema,
+  oid,
+  sameTarget,
+  targetSchema,
+} from "../pr/evidence.js";
+import { type Snapshot, isValidGitHubRepo } from "../pr/types.js";
 import { redact } from "../util.js";
 
 export const PROTOCOL_SCHEMA_VERSION = 1 as const;
@@ -263,41 +274,102 @@ export const GateVerdictOutputSchema = z
   })
   .passthrough();
 
-export const PrOutputSchema = z
+const snapshot: z.ZodType<Snapshot & { evidence: Evidence }> = z
+  .object({
+    head: oid,
+    state: z.enum(["pending", "failed", "blocked", "green"]),
+    draft: z.boolean(),
+    reasons: z.array(z.string()),
+    failedChecks: z.array(checkName),
+    readyDelayMs: z.number().nonnegative().finite().optional(),
+    target: targetSchema.optional(),
+    evidence: evidenceSchema,
+  })
+  .strict();
+
+const observed = z
   .object({
     schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
-    repo: z.string(),
+    repo: z.string().refine(isValidGitHubRepo),
     pr: z.number().int().positive(),
-    head: oid.optional(),
-    previousTarget: targetSchema.optional(),
-    snapshot: z
-      .object({
-        head: oid,
-        state: z.enum(["pending", "failed", "blocked", "green"]),
-        draft: z.boolean(),
-        reasons: z.array(z.string()),
-        failedChecks: z.array(checkName),
-        readyDelayMs: z.number().nonnegative().finite().optional(),
-        target: targetSchema.optional(),
-        evidence: evidenceSchema,
-      })
-      .strict()
-      .optional(),
-    files: z.array(z.string()).optional(),
-    verification: z.literal("unavailable").optional(),
-    status: z.enum([
-      "ready",
-      "pending",
-      "blocked",
-      "failed",
-      "stale",
-      "changed",
-      "gate_required",
-      "local_candidate",
-      "not_reproduced",
-    ]),
+    snapshot,
+    gate: z.never().optional(),
+    head: z.never().optional(),
+    previousTarget: z.never().optional(),
+    files: z.never().optional(),
+    verification: z.never().optional(),
+    error: z.never().optional(),
   })
   .passthrough();
+
+const readySnapshot = snapshot.refine((s) => hasGreenEvidence(s) && !s.readyDelayMs);
+const edits = z.array(z.string().min(1));
+const localResult = observed
+  .extend({
+    status: z.enum(["local_candidate", "not_reproduced"]),
+    files: edits,
+    snapshot: snapshot.optional(),
+    head: oid.optional(),
+    verification: z.literal("unavailable").optional(),
+    error: z.string().optional(),
+  })
+  .refine((r) => {
+    const edited = r.files.length > 0;
+    if ((r.status === "local_candidate") !== edited) return false;
+    return r.verification === "unavailable"
+      ? !r.snapshot && !!r.head && r.error !== undefined
+      : !!r.snapshot && !r.head && r.error === undefined;
+  });
+
+export const PrOutputSchema = z.discriminatedUnion("status", [
+  observed
+    .extend({
+      status: z.literal("ready"),
+      snapshot: readySnapshot,
+      gate: liveGateSchema,
+    })
+    .refine(
+      ({ gate, snapshot, pr }) =>
+        gate.pr === pr &&
+        gate.head_sha === snapshot.head &&
+        gate.may_land &&
+        !gate.blocked_by.length,
+    ),
+  observed.extend({ status: z.literal("gate_required"), snapshot: readySnapshot }),
+  observed
+    .extend({ status: z.literal("blocked"), gate: liveGateSchema.optional() })
+    .refine(
+      ({ gate, snapshot, pr }) =>
+        !gate ||
+        (gate.pr === pr &&
+          gate.head_sha === snapshot.head &&
+          !gate.may_land &&
+          gate.blocked_by.length > 0),
+    ),
+  observed.extend({
+    status: z.literal("failed"),
+    snapshot: snapshot.refine(hasFailureEvidence),
+  }),
+  observed.extend({
+    status: z.literal("pending"),
+    snapshot: snapshot.refine(
+      (s) => s.state === "pending" || (s.state === "green" && !!s.readyDelayMs),
+    ),
+  }),
+  observed.extend({ status: z.literal("changed") }),
+  observed
+    .extend({
+      status: z.literal("stale"),
+      head: oid,
+      previousTarget: targetSchema.optional(),
+      files: edits.optional(),
+    })
+    .refine(
+      ({ head, previousTarget, snapshot }) =>
+        !sameTarget({ head, target: previousTarget }, snapshot),
+    ),
+  localResult,
+]);
 
 export const ErrorOutputSchema = z
   .object({

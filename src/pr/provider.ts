@@ -6,12 +6,14 @@ import { redact, stripTerminalControl } from "../util.js";
 import {
   checkName,
   completedCheck,
+  completedChecks,
   count,
   identifier,
   mergeRequirements,
   oid,
   resolvedThreads,
   reviewDecision,
+  reviewEvidenceProblems,
 } from "./evidence.js";
 import { capture, shepherd, shepherdWorker } from "./process.js";
 import { type Snapshot, isValidGitHubHost, isValidGitHubRepo, resolveGitHubHost } from "./types.js";
@@ -138,29 +140,6 @@ function matchesExpectedRepo(returnedRepo: string, expectedRepo: string, host: s
   return false;
 }
 
-function reviewReasons(result: Status): string[] {
-  const issues: string[] = [];
-  const rules = result.mergeRequirements;
-  if (!rules) issues.push("Merge requirements unavailable");
-  else {
-    const { approvals, conversationsResolved } = rules;
-    if (
-      result.observation?.latestReviewsIncomplete ||
-      new Set(result.observation?.approvalIds).size !== approvals.current ||
-      result.observation?.approvalIds.length !== approvals.current
-    )
-      issues.push("Approval identities incomplete or inconsistent");
-    if (approvals.requiredCount === undefined || approvals.current < approvals.requiredCount)
-      issues.push("Required approvals incomplete");
-    if (!conversationsResolved.resolved || conversationsResolved.unresolvedCount !== 0)
-      issues.push("Review conversations unresolved or unknown");
-    if (rules.branchUpToDate?.current === false) issues.push("Branch behind base");
-  }
-  if (result.reviewDecision && result.reviewDecision !== "APPROVED")
-    issues.push(`Review ${result.reviewDecision}`);
-  return [...issues, ...reviewItems(result.triage), ...reviewItems(result.escalate)];
-}
-
 function reviewItems(details: Status["triage"]): string[] {
   const issues: string[] = [];
   if (details) {
@@ -194,12 +173,11 @@ function checkEvidence(result: Status, expectedChecks: readonly string[]) {
     ...(result.mergeRequirements?.requiredStatusChecks?.contexts ?? []),
     ...(result.branchProtection?.requiredStatusCheckContexts ?? []),
   ]);
-  const problems: string[] = [];
+  const { seen, failures, problems } = completedChecks(result.checks, result.headSha);
 
   if (result.branchProtection?.requiresStatusChecks && !required.size)
     problems.push("Required check list missing");
   for (const name of expectedChecks) required.add(name);
-  const { seen, failures } = completedChecks(result, problems);
   const inProgressNames = new Set((result.inProgressChecks ?? []).map((c) => c.name));
   checkSuppressed(result, required, seen, inProgressNames, problems);
   const missing = Array.from(required).filter((n) => !seen.has(n));
@@ -210,29 +188,6 @@ function checkEvidence(result: Status, expectedChecks: readonly string[]) {
     (n) => inProgressNames.has(n) || result.unreportedRequiredChecks?.includes(n),
   );
   return { problems, failures, missing, required: [...required].sort(), repeated };
-}
-
-function checkIdentityProblem(check: Status["checks"][number], head: string) {
-  if (check.scope || (check.commitOid && check.commitOid !== head))
-    return `Not a head check: ${check.name}`;
-  if (check.conclusion === "SUCCESS" && !check.checkRunId && !check.statusContextId)
-    return `Missing check identity: ${check.name}`;
-  return undefined;
-}
-
-function completedChecks(result: Status, problems: string[]) {
-  const seen = new Set<string>();
-  const failures: string[] = [];
-  for (const check of result.checks) {
-    const problem = checkIdentityProblem(check, result.headSha);
-    if (problem) problems.push(problem);
-    if (seen.has(check.name)) problems.push(`Ambiguous check: ${check.name}`);
-    seen.add(check.name);
-    if (check.conclusion === "SUCCESS") continue;
-    if (check.conclusion === "FAILURE" && check.runId) failures.push(check.name);
-    else problems.push(`${check.name} ${check.conclusion}`);
-  }
-  return { seen, failures };
 }
 
 function snapshotData(result: Status, required: string[]) {
@@ -289,7 +244,11 @@ function classify(result: Status, expectedChecks: readonly string[]): Snapshot {
     return report("blocked", ["Incomplete or reused provider evidence"]);
 
   checkTarget(result, base, problems);
-  const reviews = reviewReasons(result);
+  const reviews = [
+    ...reviewEvidenceProblems(base.evidence, result.observation?.latestReviewsIncomplete),
+    ...reviewItems(result.triage),
+    ...reviewItems(result.escalate),
+  ];
   if (problems.length) return report("blocked", [...problems, ...reviews]);
   if (failures.length && result.status === "FAILING") {
     if (repeated || result.action === "wait")
@@ -375,11 +334,13 @@ export async function observe(
   repo: string,
   pr: number,
   signal: AbortSignal,
-  expectedChecks: readonly string[] = [],
+  {
+    host = resolveGitHubHost(),
+    requiredChecks = [],
+  }: { host?: string; requiredChecks?: readonly string[] } = {},
 ): Promise<Snapshot> {
   if (!isValidGitHubRepo(repo) || !Number.isSafeInteger(pr) || pr < 1)
     throw new Error("Invalid repository or pull request number");
-  const host = resolveGitHubHost(process.env);
   signal.throwIfAborted();
   const api = pathToFileURL(join(dirname(shepherd), "api.mjs")).href;
   const raw = await capture("node", [shepherdWorker, api, `${repo}#${pr}`], signal, {
@@ -401,5 +362,5 @@ export async function observe(
     throw new Error(`Invalid Shepherd data at ${result.error.issues[0]?.path.join(".")}`);
   if (!matchesExpectedRepo(result.data.repo, repo, host) || result.data.pr !== pr)
     throw new Error("Shepherd returned a different repository or PR");
-  return classify(result.data, expectedChecks);
+  return classify(result.data, requiredChecks);
 }

@@ -41,7 +41,7 @@ Use the local path for changes without a PR. Check nontrivial code changes befor
 9. Repeat for new actionable evidence within the authorized budget. Never repeat a mutation after an uncertain result. Read the durable outcome first. Require fresh authorization where the target or scope changed.
 10. Report the SHA, checks, open feedback, gate, delivery state and remaining limits. Recheck the exact head and queue state immediately before any authorized landing.
 
-Use whole seconds for `--wait`, up to 86400. A missing caller-required check stays pending. A successful local edit returns `local_candidate` with exit 1. Only a passing gate between two matching green reads returns `ready` with exit 0. Preserve the current diff and inspect the remote state before any restart.
+Use whole seconds for `--wait`, up to 86400. The selected repair check also counts as required. A missing required check prevents readiness. Report unrelated failures without editing the selected job. A successful local edit returns `local_candidate` with exit 1. Only a passing gate between two matching green reads returns `ready` with exit 0. Preserve the current diff and inspect the remote state before any restart.
 
 Use `pulse gate decide /path/to/evidence.json --verify-pr` to verify gate evidence against GitHub. Use `pulse gate policy-chain --root . path/to/file.ts` to inspect policy. Check readiness for automation with `pulse gate setup --repo . --ref origin/main`. Inspect historical outcomes with `pulse gate health --repo . --branch main` when those refs apply.
 

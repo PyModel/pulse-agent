@@ -26,11 +26,19 @@ For advanced operations inspect `node vendor/pr-shepherd/bin/index.mjs --help` a
 
 ## Unattended monitoring
 
+The CLI and MCP share one monitor. It fixes the GitHub host and required checks for the invocation. MCP retains its allowed file roots and cannot request repair. The CLI adds the selected repair check to the required set.
+
 1. Pin the reviewed head with `--expect-head SHA`. Repeat `--require-check NAME` for each expected job. Use exact names, including spaces. The MCP tool `pulse_pr_status` accepts the same policy through `expected_head` and `required_checks`.
 2. Require a successful result for each required check. GitHub can accept skipped or neutral checks. Pulse withholds readiness in those cases. It also blocks queued PRs, conflicting or stale targets, unknown review evidence and incomplete approval identities. The latest-review query covers up to 100 reviewers. Pulse reports truncation and withholds readiness.
 3. Read the final snapshot. A different target returns `stale`. Different check or status IDs, approvals or merge requirements during confirmation return `changed` if both reads are otherwise green. Rebuild the gate from current evidence. Inspect `snapshot.evidence.resolvedThreads` for resolved thread IDs, comment IDs and outdated flags. These threads remain visible without blocking every poll. Unresolved threads still block readiness.
 4. For an eligible failure, use one trusted workflow filename and exact job ID. The tracked workflow and source files must be regular files with normal index flags. A local failure triggers a fresh read before any edit. A different job, run or attempt stops repair. A successful repair produces a local candidate. Inspect the diff and verify the full change before separate authorized delivery.
 5. Preserve the intended SHA and prior result across process restarts. Pulse keeps the wait state in memory. Start a new invocation only after checking the checkout, remote head and any prior delivery. Do not automatically replay an uncertain edit.
+
+### Result validation
+
+Use `PrOutputSchema.parse` or `safeParse` to validate a version 1 response. The schema now selects the contract by `status`. A bare `ready` label fails validation. Readiness requires the final green snapshot and a verified, passing gate for its PR and head. A stale result identifies the expected head and retains the original target after a prior observation.
+
+A `local_candidate` identifies the edited files. A `not_reproduced` result has an empty file list. If the post-repair read fails, the result keeps the original head, file list and redacted error with `verification: "unavailable"`. Inspect the checkout before taking another action.
 
 ### CI configuration
 

@@ -59,7 +59,9 @@ pulse pr owner/repository 123 --expect-head "$HEAD_SHA" --fix codex --check "uni
 pulse pr owner/repository 123 --expect-head "$HEAD_SHA" --fix custom --agent-cmd "my-agent --fix {prompt}" --check "unit" --job ci.yml:unit --files src/parser.ts
 ```
 
-Map the exact check name to the workflow filename and job ID. Repeat `--files PATH` for each allowed tracked file. Pulse reproduces the failure, then rechecks the PR, run, attempt, check ID and local checkout before the edit. Missing job identity, a changed target, a draft, queue membership or an execution error prevents the edit.
+Map the exact check name to the workflow filename and job ID. Pulse automatically requires the selected check on every read. If only another check fails, Pulse reports that failure and leaves the checkout unchanged. A missing selected check prevents readiness.
+
+Repeat `--files PATH` for each allowed tracked file. Pulse reproduces the failure, then rechecks the PR, run, attempt, check ID and local checkout before the edit. Missing job identity, a changed target, a draft, queue membership or an execution error prevents the edit.
 
 Pulse allows one edit per invocation and reruns the same job. A passing rerun produces `local_candidate` and exit 1. Inspect the diff and run the complete required checks. Publish only with authority. Collect new gate evidence for the resulting SHA. The PR command never commits, pushes, posts, resolves or merges.
 

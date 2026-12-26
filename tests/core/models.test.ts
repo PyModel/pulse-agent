@@ -278,7 +278,7 @@ describe("Protocol schemas strictness (R104, EN14)", () => {
     ).toThrow();
   });
 
-  it("keeps passthrough fields on GateVerdictOutputSchema and PrOutputSchema", () => {
+  it("keeps passthrough fields on GateVerdictOutputSchema", () => {
     const gate = GateVerdictOutputSchema.parse({
       schema_version: PROTOCOL_SCHEMA_VERSION,
       head_sha: "a".repeat(40),
@@ -300,14 +300,89 @@ describe("Protocol schemas strictness (R104, EN14)", () => {
       verified_pr: true,
     });
     expect(gate.verified_pr).toBe(true);
+  });
+});
 
-    const pr = PrOutputSchema.parse({
-      schema_version: PROTOCOL_SCHEMA_VERSION,
-      repo: "org/repo",
-      pr: 1,
-      status: "ready",
-      extra_field: "kept",
-    });
-    expect(pr.extra_field).toBe("kept");
+describe("verified PR output", () => {
+  const head = "c".repeat(40);
+  const gate = {
+    pr: 7,
+    head_sha: head,
+    verdict: "0_HUMAN",
+    verified_pr: true,
+    may_land: true,
+    blocked_by: [],
+    inline_reads: [],
+    waived: [],
+    session_approvals: [],
+  };
+  const evidence = {
+    checks: [{ name: "unit", checkRunId: "CR_1", conclusion: "SUCCESS" }],
+    required: ["unit"],
+    approvalIds: [],
+    reviewDecision: null,
+    requirements: {
+      approvals: { current: 0, requiredCount: 0 },
+      conversationsResolved: { resolved: true, unresolvedCount: 0 },
+    },
+  };
+  const snapshot = {
+    head,
+    state: "green",
+    draft: false,
+    reasons: [],
+    failedChecks: [],
+    evidence,
+    target: { baseBranch: "main", baseRefOid: head, baseTipOid: head, headRepo: "owner/repo" },
+  };
+  const base = { schema_version: 1, repo: "owner/repo", pr: 7 };
+  const ready = { ...base, status: "ready", gate, snapshot };
+  it.each([
+    { repo: "not a repository" },
+    { gate: undefined },
+    { snapshot: undefined },
+    { verification: "unavailable" },
+    { files: ["a.ts"] },
+    { gate: { ...gate, pr: 8 } },
+    { gate: { ...gate, head_sha: "d".repeat(40) } },
+    { gate: { ...gate, verified_pr: false } },
+    { gate: { ...gate, may_land: false, blocked_by: ["approval"] } },
+    { snapshot: { ...snapshot, target: undefined } },
+    { snapshot: { ...snapshot, draft: true } },
+    { snapshot: { ...snapshot, readyDelayMs: 100 } },
+    { snapshot: { ...snapshot, evidence: { ...evidence, checks: [] } } },
+    { snapshot: { ...snapshot, evidence: { ...evidence, required: ["lint"] } } },
+    { snapshot: { ...snapshot, evidence: { ...evidence, reviewDecision: "CHANGES_REQUESTED" } } },
+  ])("rejects inconsistent readiness %#", (patch) => {
+    expect(PrOutputSchema.safeParse({ ...ready, ...patch }).success).toBe(false);
+  });
+  it.each([
+    { status: "stale", snapshot },
+    { status: "stale", head, previousTarget: snapshot.target, snapshot },
+    { status: "failed", snapshot: { ...snapshot, state: "failed", failedChecks: ["unit"] } },
+    { status: "blocked", snapshot, gate },
+    {
+      status: "blocked",
+      snapshot,
+      gate: { ...gate, pr: 8, may_land: false, blocked_by: ["review"] },
+    },
+    { status: "failed", snapshot },
+    { status: "local_candidate", files: [], snapshot },
+    { status: "not_reproduced", files: ["unexpected"], snapshot },
+    { status: "local_candidate", files: ["a"], verification: "unavailable" },
+  ])("rejects inconsistent non-ready status %#", (patch) => {
+    expect(PrOutputSchema.safeParse({ ...base, ...patch }).success).toBe(false);
+  });
+  it("retains extension fields on ready and preserves unavailable refresh evidence", () => {
+    expect(PrOutputSchema.parse({ ...ready, extra_field: "kept" }).extra_field).toBe("kept");
+    const unavailable = {
+      ...base,
+      status: "local_candidate",
+      files: ["src/a.ts"],
+      head,
+      verification: "unavailable",
+      error: "offline",
+    };
+    expect(PrOutputSchema.parse(unavailable)).toEqual(unavailable);
   });
 });

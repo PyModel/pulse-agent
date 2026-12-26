@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { isDeepStrictEqual } from "node:util";
 import { redact } from "../util.js";
-import { ObservationChanged, oid, sameTarget } from "./evidence.js";
+import { ObservationChanged, hasGreenEvidence, oid, sameTarget } from "./evidence.js";
 import { ProviderRetry } from "./provider.js";
 import type { Gate, Snapshot, StewardProgressEvent } from "./types.js";
 
@@ -20,31 +20,32 @@ function pause(ms: number, signal: AbortSignal) {
   });
 }
 
+interface RepairAction {
+  check: string;
+  run: (snapshot: Snapshot, signal: AbortSignal) => Promise<string[]>;
+}
+
 export interface Operations {
   event?: (ms: number, signal: AbortSignal) => Promise<void>;
   observe: (signal: AbortSignal) => Promise<Snapshot>;
   gate?: (head: string, signal: AbortSignal) => Promise<Gate>;
-  repair?: (snapshot: Snapshot, signal: AbortSignal) => Promise<string[]>;
+  repair?: RepairAction;
   onEvent?: (event: StewardProgressEvent) => void;
 }
-
-export type StewardPorts = Operations;
 
 export interface StewardOptions {
   expectedHead?: string;
   onEvent?: (event: StewardProgressEvent) => void;
 }
 
-interface WaitState {
-  expectedHead?: string;
-  initial?: Snapshot;
-  quietUntil?: number;
-  throttles: number;
-}
-
-function green(snapshot: Snapshot) {
-  return snapshot.state === "green" && !snapshot.draft && !snapshot.failedChecks.length;
-}
+type WatchStep =
+  | { status: "wait"; snapshot: Snapshot; minimum: number }
+  | { status: "retry"; minimum: number }
+  | { status: "repair"; snapshot: Snapshot; action: RepairAction }
+  | { status: "stale"; snapshot: Snapshot; head: string; previousTarget?: Snapshot["target"] }
+  | { status: "ready"; snapshot: Snapshot; gate: Gate }
+  | { status: "blocked"; snapshot: Snapshot; gate?: Gate }
+  | { status: "failed" | "changed" | "gate_required"; snapshot: Snapshot };
 
 function readyDelay(snapshot: Snapshot): number {
   const delay = snapshot.readyDelayMs ?? 0;
@@ -53,7 +54,7 @@ function readyDelay(snapshot: Snapshot): number {
 }
 
 function stale(initial: Snapshot, snapshot: Snapshot) {
-  return { status: "stale", head: initial.head, previousTarget: initial.target, snapshot };
+  return { status: "stale" as const, head: initial.head, previousTarget: initial.target, snapshot };
 }
 
 function safeEmit(
@@ -69,12 +70,12 @@ function safeEmit(
 }
 
 async function repairOnce(
-  ops: Operations,
+  action: RepairAction,
+  observe: Operations["observe"],
   snapshot: Snapshot,
   signal: AbortSignal,
   onEvent?: (event: StewardProgressEvent) => void,
 ) {
-  if (!ops.repair) throw new Error("Missing repair operation");
   safeEmit(onEvent, {
     type: "repair_start",
     head: snapshot.head,
@@ -83,19 +84,21 @@ async function repairOnce(
   signal.throwIfAborted();
   let files: string[];
   try {
-    files = await ops.repair(snapshot, signal);
+    files = await action.run(snapshot, signal);
   } catch (error) {
     signal.throwIfAborted();
     if (!(error instanceof ObservationChanged)) throw error;
     return sameTarget(snapshot, error.current)
-      ? { status: "changed", snapshot: error.current }
+      ? { status: "changed" as const, snapshot: error.current }
       : stale(snapshot, error.current);
   }
   signal.throwIfAborted();
-  const status = files.length ? "local_candidate" : "not_reproduced";
+  const status: "local_candidate" | "not_reproduced" = files.length
+    ? "local_candidate"
+    : "not_reproduced";
   const head = snapshot.head;
   try {
-    const current = await ops.observe(signal);
+    const current = await observe(signal);
     signal.throwIfAborted();
     if (!sameTarget(snapshot, current)) return { ...stale(snapshot, current), files };
     return { status, snapshot: current, files };
@@ -111,90 +114,78 @@ async function repairOnce(
   }
 }
 
+function readWindow(seconds: number, external: AbortSignal) {
+  const deadline = seconds ? performance.now() + seconds * 1000 : Number.POSITIVE_INFINITY;
+  const controller = new AbortController();
+  const signal = AbortSignal.any([external, controller.signal]);
+  const expire = () => controller.abort(new Error("PR wait deadline expired"));
+  const timer = seconds ? setTimeout(expire, seconds * 1000) : undefined;
+  function check() {
+    // Synchronous work can exhaust the budget before the timer gets a turn.
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) expire();
+    signal.throwIfAborted();
+    return remaining;
+  }
+  return { signal, check, close: () => clearTimeout(timer) };
+}
+
+type ReadWindow = ReturnType<typeof readWindow>;
+
 async function confirm(
   ops: Operations,
   snapshot: Snapshot,
-  quietUntil: number | undefined,
-  signal: AbortSignal,
-  onEvent?: (event: StewardProgressEvent) => void,
-) {
+  window: ReadWindow,
+): Promise<WatchStep> {
   if (!ops.gate) return { status: "gate_required", snapshot };
-  const head = snapshot.head;
-  safeEmit(onEvent, { type: "gate_check", head });
-  signal.throwIfAborted();
-  const gate = await ops.gate(head, signal);
-  signal.throwIfAborted();
+  const { head } = snapshot;
+  safeEmit(ops.onEvent, { type: "gate_check", head });
+  window.check();
+  const gate = await ops.gate(head, window.signal);
+  window.check();
   if (!gate.may_land || gate.blocked_by.length || gate.head_sha !== head)
     return { status: "blocked", snapshot, gate };
-  const last = await ops.observe(signal);
-  signal.throwIfAborted();
+  const last = await ops.observe(window.signal);
+  window.check();
   if (!sameTarget(snapshot, last)) return stale(snapshot, last);
-  const now = performance.now();
   if (
-    !green(last) ||
+    !hasGreenEvidence(last) ||
     readyDelay(last) > 0 ||
-    !isDeepStrictEqual(snapshot.evidence, last.evidence) ||
-    (quietUntil !== undefined && now < quietUntil)
-  ) {
+    !isDeepStrictEqual(snapshot.evidence, last.evidence)
+  )
     return { status: "changed", snapshot: last };
-  }
   return { status: "ready", snapshot: last, gate };
 }
 
-async function tick(
+function decide(
   ops: Operations,
-  state: WaitState,
-  signal: AbortSignal,
-  onEvent?: (event: StewardProgressEvent) => void,
-) {
-  const snapshot = await ops.observe(signal);
-  signal.throwIfAborted();
-  if (state.expectedHead && snapshot.head !== state.expectedHead)
-    return { done: { status: "stale", head: state.expectedHead, snapshot } };
-  state.initial ??= snapshot;
-  if (!sameTarget(state.initial, snapshot)) return { done: stale(state.initial, snapshot) };
-  if (snapshot.draft) return { done: { status: "blocked", snapshot } };
-  if (snapshot.state === "failed" && ops.repair && snapshot.failedChecks.length)
-    return { repair: snapshot };
-  if (!green(snapshot)) {
-    state.quietUntil = undefined;
-    if (snapshot.state === "pending") return { pending: snapshot, minimum: 0 };
-    return { done: { status: snapshot.state === "green" ? "blocked" : snapshot.state, snapshot } };
+  snapshot: Snapshot,
+  window: ReadWindow,
+): WatchStep | Promise<WatchStep> {
+  if (snapshot.draft) return { status: "blocked", snapshot };
+  switch (snapshot.state) {
+    case "pending":
+      return { status: "wait", snapshot, minimum: 0 };
+    case "blocked":
+      return { status: "blocked", snapshot };
+    case "failed":
+      return ops.repair && snapshot.failedChecks.includes(ops.repair.check)
+        ? { status: "repair", action: ops.repair, snapshot }
+        : { status: "failed", snapshot };
+    case "green": {
+      if (!hasGreenEvidence(snapshot)) return { status: "blocked", snapshot };
+      const minimum = readyDelay(snapshot);
+      return minimum > 0 ? { status: "wait", snapshot, minimum } : confirm(ops, snapshot, window);
+    }
   }
-  const now = performance.now();
-  const requestedDelay = readyDelay(snapshot);
-  if (requestedDelay > 0) {
-    state.quietUntil = Math.max(state.quietUntil ?? 0, now + requestedDelay);
-  }
-  const remaining = state.quietUntil !== undefined ? state.quietUntil - now : 0;
-  if (remaining > 0) return { pending: snapshot, minimum: remaining };
-  return { done: await confirm(ops, snapshot, state.quietUntil, signal, onEvent) };
 }
 
-async function readTick(
-  ops: Operations,
-  state: WaitState,
-  signal: AbortSignal,
-  waitSeconds: number,
-  onEvent?: (event: StewardProgressEvent) => void,
-) {
-  try {
-    const result = await tick(ops, state, signal, onEvent);
-    state.throttles = 0;
-    return result;
-  } catch (error) {
-    if (!(error instanceof ProviderRetry) || !waitSeconds) throw error;
-    state.quietUntil = undefined;
-    if (!Number.isFinite(error.retryAfterMs) || error.retryAfterMs < 0)
-      throw new Error("Invalid provider retry delay");
-    let minimum = error.retryAfterMs;
-    if (error.rateLimited) {
-      if (state.throttles >= 5) throw error;
-      if (state.throttles > 0) minimum = Math.max(minimum, 60_000 * 2 ** state.throttles);
-      state.throttles++;
-    }
-    return { done: undefined, repair: undefined, pending: undefined, minimum };
-  }
+function retryDelay(error: ProviderRetry, throttles: number) {
+  const minimum = error.retryAfterMs;
+  if (!Number.isFinite(minimum) || minimum < 0) throw new Error("Invalid provider retry delay");
+  if (!error.rateLimited) return minimum;
+  if (throttles >= 5) throw error;
+  return throttles ? Math.max(minimum, 60_000 * 2 ** throttles) : minimum;
 }
 
 async function waitForChange(
@@ -203,42 +194,45 @@ async function waitForChange(
   bounded: number,
   stop: AbortSignal,
 ) {
+  const started = performance.now();
+  let minimum = bounded;
   if (ops.event && pending?.state === "pending" && bounded > 1000) {
-    // Attach first. GitHub does not replay events that occur before subscription.
-    const started = performance.now();
+    minimum = 1000;
     await ops.event(bounded, stop);
-    const cooldown = 1000 - (performance.now() - started);
-    if (cooldown > 0) await pause(cooldown, stop);
-  } else await pause(bounded, stop);
+  }
+  // A timer can wake early. Only an event can shorten a normal poll interval.
+  const until = started + minimum;
+  let remaining = until - performance.now();
+  while (remaining > 0) {
+    await pause(remaining, stop);
+    remaining = until - performance.now();
+  }
 }
 
-function computeWaitSlice(
-  minimum: number,
-  interval: number,
-  deadline: number,
-): { bounded: number; remainingMs: number } {
-  const delay = minimum > 0 ? minimum : interval * (0.9 + Math.random() * 0.2);
-  const remainingMs = Math.max(0, deadline - performance.now());
-  return { bounded: Math.max(1, Math.min(remainingMs, delay)), remainingMs };
-}
-
-function emitWaitTick(
-  onEvent: ((event: StewardProgressEvent) => void) | undefined,
+async function waitForNextRead(
+  ops: Operations,
+  window: ReadWindow,
+  step: Extract<WatchStep, { status: "wait" | "retry" }>,
   attempt: number,
-  head: string | undefined,
-  pending: Snapshot | undefined,
-  bounded: number,
-  remainingMs: number,
+  interval: number,
+  head?: string,
 ) {
-  safeEmit(onEvent, {
+  const pending = step.status === "wait" ? step.snapshot : undefined;
+  const delay = step.minimum || interval * (0.9 + Math.random() * 0.2);
+  const remaining = window.check();
+  const bounded = Math.min(delay, remaining);
+  safeEmit(ops.onEvent, {
     type: "wait_tick",
     attempt,
     head,
-    state: pending ? pending.state : "retry",
+    state: pending?.state ?? "retry",
     delayMs: Math.ceil(bounded),
-    remainingMs: Math.ceil(remainingMs),
-    reasons: pending ? pending.reasons : ["Temporary GitHub error or quota limit"],
+    remainingMs: Math.ceil(remaining),
+    reasons: pending ? [...pending.reasons] : ["Temporary GitHub error or quota limit"],
   });
+  window.check();
+  await waitForChange(ops, pending, bounded, window.signal);
+  return step.minimum ? interval : Math.min(interval * 2, 60_000);
 }
 
 function validateWaitOptions(waitSeconds: number, expectedHead?: string) {
@@ -256,39 +250,55 @@ export async function steward(
 ) {
   const expectedHead = options?.expectedHead;
   validateWaitOptions(waitSeconds, expectedHead);
-  const onEvent = options?.onEvent ?? ops.onEvent;
-  const deadline = performance.now() + waitSeconds * 1000;
-  const controller = new AbortController();
-  const stop = AbortSignal.any([signal, controller.signal]);
-  const expire = () => controller.abort(new Error("PR wait deadline expired"));
-  const timer = waitSeconds ? setTimeout(expire, waitSeconds * 1000) : undefined;
-  const state: WaitState = { expectedHead, throttles: 0 };
+  const ports = { ...ops, onEvent: options?.onEvent ?? ops.onEvent };
+  const window = readWindow(waitSeconds, signal);
+  let initial: Snapshot | undefined;
+  let throttles = 0;
   let interval = 5000;
-  let attempt = 0;
-  function check() {
-    if (waitSeconds && performance.now() >= deadline) expire();
-    stop.throwIfAborted();
+
+  async function read(): Promise<WatchStep> {
+    try {
+      const snapshot = await ports.observe(window.signal);
+      window.check();
+      if (initial && !sameTarget(initial, snapshot)) return stale(initial, snapshot);
+      if (expectedHead && snapshot.head !== expectedHead)
+        return { status: "stale", head: expectedHead, snapshot };
+      initial ??= snapshot;
+      const step = await decide(ports, snapshot, window);
+      throttles = 0;
+      return step;
+    } catch (error) {
+      window.check();
+      if (!(error instanceof ProviderRetry) || !waitSeconds) throw error;
+      const minimum = retryDelay(error, throttles);
+      if (error.rateLimited) throttles++;
+      return { status: "retry", minimum };
+    }
   }
+
   try {
-    for (;;) {
-      check();
-      attempt += 1;
-      const result = await readTick(ops, state, stop, waitSeconds, onEvent);
-      check();
-      if (result.done) return result.done;
-      // Local work has its own budgets. No path from here can replay an edit.
-      if (result.repair) return repairOnce(ops, result.repair, signal, onEvent);
-      if (!waitSeconds) return { status: "pending", snapshot: result.pending };
-      const { bounded, remainingMs } = computeWaitSlice(result.minimum, interval, deadline);
-      emitWaitTick(onEvent, attempt, state.initial?.head, result.pending, bounded, remainingMs);
-      check();
-      await waitForChange(ops, result.pending, bounded, stop);
-      if (result.minimum <= 0) interval = Math.min(interval * 2, 60_000);
+    for (let attempt = 1; ; attempt++) {
+      window.check();
+      const step = await read();
+      window.check();
+      switch (step.status) {
+        case "repair":
+          // Admission ends the read loop. Local work has its own budget and cannot replay.
+          return repairOnce(step.action, ports.observe, step.snapshot, signal, ports.onEvent);
+        case "retry":
+        case "wait":
+          if (step.status === "wait" && !waitSeconds)
+            return { status: "pending" as const, snapshot: step.snapshot };
+          interval = await waitForNextRead(ports, window, step, attempt, interval, initial?.head);
+          break;
+        default:
+          return step;
+      }
     }
   } catch (error) {
-    stop.throwIfAborted();
+    window.signal.throwIfAborted();
     throw error;
   } finally {
-    clearTimeout(timer);
+    window.close();
   }
 }

@@ -99,6 +99,76 @@ describe("Shepherd snapshots", () => {
       await shutdownPulseMcpServer(server);
     }
   });
+  it("pins the GitHub host and confirms MCP gate evidence under the allowed root", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pulse-mcp-gate-"));
+    const server = createPulseMcpServer({ allowedRoots: [root] });
+    const client = new Client({ name: "pulse-monitor", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    try {
+      const input = JSON.parse(
+        readFileSync("vendor/autonomous-pr/assets/gate-input.example.json", "utf8"),
+      );
+      const gatePath = join(root, "gate.json");
+      for (const item of Object.values(input.signals) as { sha: string }[]) item.sha = head;
+      writeFileSync(gatePath, JSON.stringify({ ...input, head_sha: head, repo: ref, pr: 5 }));
+      writeFileSync(
+        join(root, "gh"),
+        `#!/bin/sh
+test "$GH_REPO" = "github.com/${ref}" && test "$1 $2 $3" = "pr view 5" || exit 99
+printf '{"isDraft":false,"headRefOid":"${head}","reviews":[]}'
+`,
+        { mode: 0o700 },
+      );
+      vi.stubEnv("PATH", root);
+      await Promise.all([server.connect(st), client.connect(ct)]);
+      const call = (gate_path: string) =>
+        client.callTool({
+          name: "pulse_pr_status",
+          arguments: {
+            repository: ref,
+            pr: 5,
+            gate_path,
+            required_checks: ["unit"],
+            expected_head: head,
+          },
+        });
+      expect((await call(resolve("package.json"))).isError).toBe(true);
+      expect(capture).not.toHaveBeenCalled();
+      for (const changed of [false, true]) {
+        vi.stubEnv("GH_HOST", "github.com");
+        vi.mocked(capture)
+          .mockImplementationOnce(async () => {
+            vi.stubEnv("GH_HOST", "other.example.com");
+            return JSON.stringify(ready);
+          })
+          .mockResolvedValueOnce(
+            JSON.stringify(
+              changed ? { ...ready, checks: [{ ...success, checkRunId: "CR_2" }] } : ready,
+            ),
+          );
+        const response = await call(gatePath);
+        expect(response.structuredContent).toMatchObject({
+          status: changed ? "changed" : "ready",
+          repo: ref,
+          pr: 5,
+          snapshot: { head },
+        });
+        expect(response.isError).toBe(changed);
+        if (!changed)
+          expect(response.structuredContent).toMatchObject({
+            gate: { verified_pr: true, may_land: true },
+          });
+      }
+      expect(vi.mocked(capture).mock.calls.map((call) => call[3]?.GH_HOST)).toEqual(
+        Array(4).fill("github.com"),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      await client.close();
+      await shutdownPulseMcpServer(server);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   it("uses only the read-only API and forwards cancellation and pinned GH_HOST", async () => {
     expect(await read()).toEqual({
       head,

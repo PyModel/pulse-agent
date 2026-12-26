@@ -7,11 +7,9 @@ import {
   ErrorOutputSchema,
   GateVerdictOutputSchema,
   PROTOCOL_SCHEMA_VERSION,
-  PrOutputSchema,
   formatValidatedJson,
 } from "../core/protocol.js";
 import { createDriver, isValidAgentName, listBuiltinAgents } from "../drivers/registry.js";
-import { checkName, requireRepairEvidence, revalidateFailure } from "../pr/evidence.js";
 import {
   InputError,
   fetchPrState,
@@ -20,11 +18,8 @@ import {
   setupAsync,
   verifyPr,
 } from "../pr/gate-engine.js";
-import { checkGate, evaluateOfflineGate } from "../pr/gate.js";
-import { waitForEvent } from "../pr/process.js";
-import { observe } from "../pr/provider.js";
-import { repair } from "../pr/repair.js";
-import { steward } from "../pr/steward.js";
+import { evaluateOfflineGate } from "../pr/gate.js";
+import { monitorPr } from "../pr/monitor.js";
 import { type StewardProgressEvent, isValidGitHubRepo, resolveGitHubHost } from "../pr/types.js";
 import { redact } from "../util.js";
 
@@ -101,17 +96,11 @@ async function supervised(work: (signal: AbortSignal) => Promise<number>) {
   }
 }
 
-function repairDriver(opts: {
-  fix?: string;
-  agentCmd?: string;
-  check?: string;
-  files?: string[];
-  job?: string;
-}) {
+function repairSelection(opts: PrActionOptions) {
   const hasRepairFlag = Boolean(
     opts.fix || opts.agentCmd || opts.check || opts.job || opts.files?.length,
   );
-  if (!hasRepairFlag) return null;
+  if (!hasRepairFlag) return undefined;
   const agentName = opts.fix || (opts.agentCmd ? "custom" : "");
   if (agentName && !isValidAgentName(agentName)) {
     throw new Error(`Invalid agent name: ${agentName}`);
@@ -125,7 +114,7 @@ function repairDriver(opts: {
       `Repair requires --fix <agent> (${listBuiltinAgents().join("|")} or --agent-cmd) --check NAME --job FILE:ID --files PATH`,
     );
   }
-  return driver;
+  return { driver, check: opts.check, job: opts.job, files: opts.files };
 }
 
 function parseTarget(repo: string, number: string) {
@@ -134,14 +123,6 @@ function parseTarget(repo: string, number: string) {
     throw new Error("Expected owner/repo and positive PR number");
   }
   return pr;
-}
-
-function validateSubscription(opts: { subscription?: string; wait: number }) {
-  if (
-    opts.subscription !== undefined &&
-    (!opts.wait || !/^[a-zA-Z0-9_-]+$/.test(opts.subscription))
-  )
-    throw new Error("An existing subscription ID and --wait are required");
 }
 
 function readBoundedStdin(maxBytes: number, signal: AbortSignal): Promise<string> {
@@ -350,57 +331,23 @@ async function runPrAction(
     throw new InputError(["Expected --output json|ndjson"]);
   }
   const pr = parseTarget(repo, number);
-  const driver = repairDriver(opts);
-  validateSubscription(opts);
-  if (opts.subscription && resolveGitHubHost() !== "github.com")
-    throw new InputError(["GitHub event subscriptions require github.com"]);
-  const repoDir = opts.repo !== undefined ? requireExistingDir(opts.repo, "--repo") : undefined;
-  const gateOpts = repoDir ? { root: repoDir } : undefined;
-  const { subscription, gate: gatePath, check, job } = opts;
-  if (opts.requireCheck.some((name) => !checkName.safeParse(name).success))
-    throw new InputError(["Expected a nonempty check name without control characters"]);
-  const read = (s: AbortSignal) => observe(repo, pr, s, opts.requireCheck);
-  const result = await steward(
+  const selection = repairSelection(opts);
+  const root = opts.repo !== undefined ? requireExistingDir(opts.repo, "--repo") : undefined;
+  const result = await monitorPr(
     {
-      event: subscription ? (ms, s) => waitForEvent(subscription, ms, s) : undefined,
-      observe: read,
-      gate: gatePath
-        ? (head, s) => checkGate({ repo, pr }, head, gatePath, s, gateOpts)
-        : undefined,
-      repair:
-        driver && check && job
-          ? async (snapshot, s) => {
-              requireRepairEvidence(snapshot, repo, check);
-              return repair(
-                snapshot,
-                {
-                  repo,
-                  driver,
-                  check,
-                  job,
-                  files: opts.files,
-                  repoRoot: repoDir,
-                  beforeFix: async (signal) =>
-                    revalidateFailure(snapshot, await read(signal), check),
-                },
-                s,
-              );
-            }
-          : undefined,
-      onEvent: opts.output === "ndjson" ? (event) => emitPrProgress(repo, pr, event) : undefined,
-    },
-    opts.wait,
-    signal,
-    { expectedHead: opts.expectHead },
-  );
-  console.log(
-    formatValidatedJson(PrOutputSchema, {
-      schema_version: PROTOCOL_SCHEMA_VERSION,
       repo,
       pr,
-      ...result,
-    }),
+      expectedHead: opts.expectHead,
+      requiredChecks: opts.requireCheck,
+      waitSeconds: opts.wait,
+      subscription: opts.subscription,
+      gate: opts.gate ? { filePath: opts.gate, root } : undefined,
+      repair: selection && { ...selection, repoRoot: root },
+      onEvent: opts.output === "ndjson" ? (event) => emitPrProgress(repo, pr, event) : undefined,
+    },
+    signal,
   );
+  console.log(JSON.stringify(result));
   return result.status === "ready" ? 0 : 1;
 }
 
@@ -437,7 +384,7 @@ export function registerPr(program: Command) {
       "--agent-cmd <spec>",
       "Inline CLI agent command template or JSON spec (e.g. 'my-agent --fix {prompt}')",
     )
-    .option("--check <name>", "Exact remote check name")
+    .option("--check <name>", "Required remote check to repair by exact name")
     .option("--job <workflow:job>", "Trusted workflow filename and exact job id")
     .option(
       "--files <path>",

@@ -5,9 +5,23 @@ import type { Snapshot, StewardProgressEvent } from "../../src/pr/types.js";
 
 const head = "a".repeat(40);
 const next = "b".repeat(40);
+const target = { baseBranch: "main", baseTipOid: next, baseRefOid: next, headRepo: "owner/demo" };
+const evidence: NonNullable<Snapshot["evidence"]> = {
+  checks: [{ name: "unit", conclusion: "SUCCESS", checkRunId: "CR_1", runId: "7" }],
+  required: ["unit"],
+  approvalIds: ["PRR_1"],
+  requirements: {
+    approvals: { current: 1, requiredCount: 1 },
+    conversationsResolved: { resolved: true, unresolvedCount: 0 },
+  },
+  reviewDecision: "APPROVED",
+};
+
 function snapshot(state: Snapshot["state"], sha = head): Snapshot {
   return {
     head: sha,
+    target,
+    evidence,
     state,
     reasons: [],
     failedChecks: state === "failed" ? ["unit"] : [],
@@ -59,7 +73,7 @@ it("cannot promote a repair or a non-reproduction to ready", async () => {
     const result = await steward(
       {
         observe: async () => snapshot(reads++ ? "green" : "failed"),
-        repair: async () => files,
+        repair: { check: "unit", run: async () => files },
         gate: async () => pass,
       },
       0,
@@ -145,7 +159,7 @@ it("never replays local repairs on a transient post-repair read failure", async 
         if (++reads === 2) throw new ProviderRetry(1);
         return snapshot(reads === 1 ? "failed" : "green");
       },
-      repair,
+      repair: { check: "unit", run: repair },
       gate: async () => pass,
     },
     1,
@@ -315,7 +329,7 @@ it("streams structured StewardProgressEvent callbacks via options and ops (EN12)
   const rOut = await steward(
     {
       observe: async () => snapshot(rReads++ ? "green" : "failed"),
-      repair: async () => ["a.ts"],
+      repair: { check: "unit", run: async () => ["a.ts"] },
       onEvent: (event) => repairEvents.push(event),
     },
     0,
@@ -328,7 +342,10 @@ it("streams structured StewardProgressEvent callbacks via options and ops (EN12)
 it("refuses a draft before the repair callback", async () => {
   const repair = vi.fn(async () => ["src.ts"]);
   const result = await steward(
-    { observe: async () => ({ ...snapshot("failed"), draft: true }), repair },
+    {
+      observe: async () => ({ ...snapshot("failed"), draft: true }),
+      repair: { check: "unit", run: repair },
+    },
     0,
     signal,
   );
@@ -343,7 +360,7 @@ it("does not act on a repair_start callback that cancels the operation", async (
     steward(
       {
         observe: async () => snapshot("failed"),
-        repair,
+        repair: { check: "unit", run: repair },
         onEvent: () => controller.abort(new Error("cancel")),
       },
       0,
@@ -366,13 +383,6 @@ it("never confirms a malformed final countdown", async () => {
   await expect(result).rejects.toThrow(/delay/i);
 });
 
-const target = { baseBranch: "main", baseTipOid: next, baseRefOid: next, headRepo: "owner/demo" };
-const evidence: NonNullable<Snapshot["evidence"]> = {
-  checks: [{ name: "unit", conclusion: "SUCCESS", checkRunId: "CR_1", runId: "7" }],
-  required: ["unit"],
-  approvalIds: ["PRR_1"],
-  reviewDecision: "APPROVED",
-};
 it.each([
   ["base branch", { target: { ...target, baseBranch: "prod" } }, "stale"],
   ["live base", { target: { ...target, baseTipOid: head } }, "stale"],
@@ -427,7 +437,7 @@ it("retains the first base through pending and throttled reads", async () => {
         if (reads === 2) throw new ProviderRetry(1000);
         return { ...snapshot("failed"), target: { ...target, baseTipOid: head } };
       },
-      repair,
+      repair: { check: "unit", run: repair },
     },
     20,
     signal,
@@ -463,3 +473,106 @@ it("bounds repeated quota responses and backs off without subscribing", async ()
   expect(observe).toHaveBeenCalledTimes(6);
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it("reports the original target on a later head change with --expect-head", async () => {
+  vi.useFakeTimers();
+  let reads = 0;
+  const done = steward(
+    {
+      observe: async () => ({ ...snapshot("pending", reads++ ? next : head), target }),
+    },
+    10,
+    signal,
+    { expectedHead: head },
+  );
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(await done).toMatchObject({
+    status: "stale",
+    head,
+    previousTarget: target,
+    snapshot: { head: next },
+  });
+});
+
+it.each(["target", "evidence"] as const)(
+  "does not call the gate for green without %s",
+  async (field) => {
+    const gate = vi.fn(async () => pass);
+    const result = await steward(
+      {
+        observe: async () => ({ ...snapshot("green"), target, evidence, [field]: undefined }),
+        gate,
+      },
+      0,
+      signal,
+    );
+    expect(result.status).toBe("blocked");
+    expect(gate).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["gate_check", "gate"] as const)(
+  "does not start another operation if %s consumes the wait budget",
+  async (stage) => {
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      const observe = vi.fn(async () => ({ ...snapshot("green"), target, evidence }));
+      const gate = vi.fn(async () => {
+        now = 1001;
+        return pass;
+      });
+      await expect(
+        steward(
+          {
+            observe,
+            gate,
+            onEvent: (event) => {
+              if (event.type === stage) now = 1001;
+            },
+          },
+          1,
+          signal,
+        ),
+      ).rejects.toThrow(/deadline/);
+      expect(gate).toHaveBeenCalledTimes(stage === "gate" ? 1 : 0);
+      expect(observe).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
+
+it.each(["quota", "countdown"])(
+  "honors the monotonic %s minimum after an early timer",
+  async (source) => {
+    vi.useFakeTimers();
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    let reads = 0;
+    try {
+      const done = steward(
+        {
+          observe: async () => {
+            if (reads++) return snapshot("green");
+            if (source === "quota") throw new ProviderRetry(1000, true);
+            return { ...snapshot("green"), readyDelayMs: 1000 };
+          },
+          gate: async () => pass,
+        },
+        10,
+        signal,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      now = 999;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(reads).toBe(1);
+      now = 1000;
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await done).status).toBe("ready");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);

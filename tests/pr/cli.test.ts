@@ -297,3 +297,48 @@ it("combines caller expectations with the observed rules before running the gate
   });
   expect(invoke(["--require-check", " "]).code).toBe(2);
 });
+
+it.each([true, false])(
+  "requires the selected repair check when only lint reports (passing=%s)",
+  (passing) => {
+    remote(passing);
+    const input = JSON.parse(readFileSync(file("snapshot"), "utf8"));
+    input.checks[0].name = "lint";
+    input.mergeRequirements.requiredStatusChecks.contexts = ["lint"];
+    write("snapshot", JSON.stringify(input));
+    const response = invoke([...fix, "--gate", "evidence"]);
+    expect(response).toMatchObject({
+      code: 1,
+      output: {
+        status: passing ? "pending" : "failed",
+        snapshot: {
+          failedChecks: passing ? [] : ["lint"],
+          evidence: { required: ["lint", "unit"] },
+        },
+      },
+    });
+    expect(git("status", "--porcelain")).toBe("");
+  },
+);
+
+it("does not accept a missing repair check in the final gate read", () => {
+  remote(true);
+  const input = JSON.parse(readFileSync(file("snapshot"), "utf8"));
+  input.mergeRequirements.requiredStatusChecks.contexts = [];
+  input.checks.push({ ...input.checks[0], name: "lint", checkRunId: "CR_2" });
+  input.summary.passing = 2;
+  write("snapshot", JSON.stringify(input));
+  input.checks.shift();
+  input.summary.passing = 1;
+  write(".git/next", JSON.stringify(input));
+  expect(invoke([...fix, "--gate", "evidence"])).toMatchObject({
+    code: 1,
+    output: {
+      status: "changed",
+      snapshot: {
+        state: "pending",
+        reasons: ["Shepherd READY, queued 0, running 0", "Unreported: unit"],
+      },
+    },
+  });
+});

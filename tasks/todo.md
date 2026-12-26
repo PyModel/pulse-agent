@@ -215,3 +215,28 @@ Both worktrees were clean at the start. At `bace096` the gate took 7.41 seconds 
 - PASS `bun run test:pr` with runner blob `5c0b8af` on case-sensitive APFS in 89.78 seconds. The 6.35-second Python suite overlapped Shepherd. Host load varied, so the total difference cannot establish a repeatable speedup. All 969 file names and counts matched. Python passed 73 tests. Shepherd passed 11,388 with the same two exclusions.
 - PASS three paired simulated runs of 200 ms and 300 ms tasks. Median wall time fell from 604 to 369 ms. Failure probes covered each suite, simultaneous failures, missing Python, serial success and serial failure. All temporary directories were cleaned.
 - PASS `bun run lint` and `git diff --cached --check`. Only the runner and this record changed. The upstream suites ran again. Other checks above cover unchanged inputs.
+
+## Shared PR monitoring and repair flow
+
+Continue the local candidate at `654caa1` in `fix/pr-loop-reliability`. Both checkouts were clean. The owner requested a replacement implementation and verification. Keep CLI JSON, NDJSON, MCP, one local edit, read-only remote behavior and the existing authorization boundary. No new dependencies or remote changes.
+
+- [x] F1 Route CLI and MCP through one monitored request. Include the repair check on every read and preserve path restrictions.
+- [x] F2 Validate status-specific output and require matching target, policy, complete check and review evidence for readiness.
+- [x] F3 Make decisions explicit. Preserve the pinned target through retries, check deadlines before I/O and keep edits outside retries.
+- [x] F4 Verify the parallel suite runner handles cancellation, spawn failure, simultaneous failure and cleanup.
+- [x] F5 Review and run the affected tests, full suite and compiled CLI and MCP checks. Record results and delivery limits.
+
+### Findings and verification
+
+- F1 A green lint job could produce `ready` when the selected unit job was missing. An unrelated failure could reach the repair adapter. The common monitor pins the host and checks on each read. Only the selected failure can start repair. MCP stays read-only and enforces allowed roots.
+- F2 The version 1 parser accepted incomplete and contradictory results. It now checks each status against the evidence. Existing wire names and exit codes remain. Consumers that introspect the Zod schema must use the union's `.options` instead of object `.shape`.
+- F3 A later observation could lose the original target. The read loop now retains it, bounds I/O admission and enforces minimum delays after early wakeups. Local work starts once, outside provider retries. A failed refresh preserves the file list and marks verification unavailable.
+- F4 Interrupting the parallel runner could leave workers alive. It now terminates both process groups, waits for closure and checks the original temporary directory before cleanup. Twelve runner tests cover serial and parallel execution, signal exits, failed spawns and cleanup.
+- F5 Independent review prompted more tests for contradictory results and MCP confirmation. Regression probes failed before each repair. The compiled test with a missing selected job returned pending without starting the editor.
+
+Local results apply to tree `d2d9fe3d746e505563e7c5eace86123d165948d0` before this record. The staged tree and input hashes matched after verification.
+
+- PASS `actionlint .github/workflows/ci.yml`, `bun install --frozen-lockfile --ignore-scripts` and `git diff --cached --check`.
+- PASS `bun run verify` on case-sensitive APFS in 153.35 seconds. All 805 Pulse, 11,388 Shepherd and 73 gate tests passed. Shepherd kept two existing Codecov exclusions. The stress test cancelled 1,000 process trees with 2,000 PIDs. Package validation covered 652 files. Biome reported 12 complexity warnings. Knip reported seven configuration hints.
+- PASS `GITHUB_ACTIONS=true bun run test` locally with all 805 tests. PASS compiled Node library, gate, CLI JSON and NDJSON, skill exports and stdio MCP with 12 tools. A disposable Git fixture used SIMULATED_PROVIDER for GitHub and the editor. A changed attempt stopped the edit. A stable failure produced one verified local change with no commit or remaining lock.
+- BLOCKED_INCOMPLETE / WAITING_AUTHORIZATION for publication and hosted CI. No remote is configured. The owner must identify the destination and authorize first publication of the existing history if needed. Live GitHub and real model runs remain NOT_RUN. No push, merge or deployment occurred.

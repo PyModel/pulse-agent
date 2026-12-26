@@ -63,8 +63,12 @@ export async function capture(
 
 // Listen only on an existing subscription. Creating or deleting a subscription
 // would turn a read-only watch into a remote write.
-export async function waitForEvent(subscription: string, ms: number, signal: AbortSignal) {
-  const host = resolveGitHubHost(process.env);
+export async function waitForEvent(
+  subscription: string,
+  ms: number,
+  signal: AbortSignal,
+  host = resolveGitHubHost(),
+) {
   const result = await runProcess(
     "gh",
     ["event", "listen", "--subscription", subscription, "--timeout", `${Math.ceil(ms)}ms`],
