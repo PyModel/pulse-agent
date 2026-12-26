@@ -1,5 +1,8 @@
 ![Pulse Agent](assets/banner.svg)
 
+[![npm version](https://img.shields.io/npm/v/%40pymodel%2Fpulse-agent?logo=npm&logoColor=white&color=CB3837)](https://www.npmjs.com/package/@pymodel/pulse-agent)
+[![npm downloads](https://img.shields.io/npm/dt/%40pymodel%2Fpulse-agent?label=downloads&color=CB3837)](https://www.npmjs.com/package/@pymodel/pulse-agent)
+
 **Pulse Agent** runs CI locally, monitors GitHub pull requests, and verifies repairs. In repair mode, it reproduces a failed check, asks a coding agent for a scoped fix, and reruns the same job.
 
 The `pulse pr` command leaves fixes in your checkout for review. It never commits, pushes, comments, resolves threads, or merges.
