@@ -114,7 +114,9 @@
     "typescript": "7.1.2",
     "vitest": "5.1.2"
   },
-  "workspaces": ["packages/pr-engine"],
+  "workspaces": [
+    "packages/pr-engine"
+  ],
   "imports": {
     "#engine": "./packages/pr-engine/bin/api.mjs",
     "#engine-cli": "./packages/pr-engine/bin/index.mjs"
