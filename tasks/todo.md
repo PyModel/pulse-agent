@@ -292,3 +292,11 @@ Start from published `ac8f6ef` in the isolated `pr-loop` worktree. The owner req
 The initial integration passed 12,645 local tests. Two whole-report classifier cases have explicit exclusions. The clean checkout must have a commit for Git HEAD checks. Publication used the task branch grant.
 
 An independent review found two cases at `c192697`. An empty trusted ref fell back to working-tree policy. A NUL-delimited path with a literal leading quote was misidentified as Git-quoted output. Both failed the new tests before correction. Validate explicit refs across policy, health and setup. Treat NUL-delimited paths as literal. Preserve the existing rejection of Git-quoted text input. The example now stops if a revision lookup fails. The PR verification report tracks the final tree and hosted status.
+
+### Local speedup for Git tests
+
+Both worktrees were clean before the retro on `33751b5`. Keep this follow-up local. The published PR has its own verification results.
+
+- [x] Build the two initial Git histories once per test run. Preserve the trailing newline in the hardening fixture. Copy the entire repository for each test and create each bare remote separately. No persistent cache or shared writable Git state is needed.
+- [x] PASS `bun run test tests/core/git.test.ts` with the same 25 test bodies. One timed pair took 10.03 seconds before and 6.21 seconds after. PASS shuffled execution with seed 33751. No fixture directories remained in the isolated temporary directory.
+- [x] PASS `bun run test` with 821 tests in 39 files. PASS `bun run typecheck`, `bun run lint` with 12 existing warnings, and `git diff --check`. Run the full verification workflow again before publishing this separate test change.

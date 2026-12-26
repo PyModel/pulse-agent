@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { execSync } from "node:child_process";
-import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { captureFiles, commit, pulseStateIgnored, push, snapshot } from "../../src/core/git.js";
 
 function git(args: string, cwd: string) {
@@ -21,23 +29,40 @@ function git(args: string, cwd: string) {
   });
 }
 
+// Create both initial commits once per run. Each test owns a full copy, including
+// its index, refs, hooks and config. No Git objects or worktrees are shared.
+let fixtures: string;
+
+beforeAll(() => {
+  fixtures = mkdtempSync(join(tmpdir(), "pulse-git-fixtures-"));
+  for (const name of ["plain", "newline"]) {
+    const repo = join(fixtures, name);
+    mkdirSync(repo);
+    git("init", repo);
+    git("checkout -b main", repo);
+    git("config user.email test@test.com", repo);
+    git("config user.name test", repo);
+    writeFileSync(join(repo, "file.txt"), name === "plain" ? "initial" : "initial\n");
+    git("add .", repo);
+    git("commit -m init", repo);
+  }
+});
+
+afterAll(() => {
+  if (fixtures) rmSync(fixtures, { recursive: true, force: true });
+});
+
+function copyRepo(name: "plain" | "newline" = "plain") {
+  const dir = mkdtempSync(join(fixtures, "repo-"));
+  cpSync(join(fixtures, name), dir, { recursive: true });
+  return dir;
+}
+
 describe("git snapshot", () => {
   let tmp: string;
 
   beforeEach(() => {
-    tmp = join(tmpdir(), `pulse-git-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-    mkdirSync(tmp, { recursive: true });
-    git("init", tmp);
-    git("checkout -b main", tmp);
-    git("config user.email test@test.com", tmp);
-    git("config user.name test", tmp);
-    writeFileSync(join(tmp, "file.txt"), "initial");
-    git("add .", tmp);
-    git("commit -m init", tmp);
-  });
-
-  afterEach(() => {
-    rmSync(tmp, { recursive: true, force: true });
+    tmp = copyRepo();
   });
 
   it("detects clean working tree", () => {
@@ -77,19 +102,7 @@ describe("git commit", () => {
   let tmp: string;
 
   beforeEach(() => {
-    tmp = join(tmpdir(), `pulse-git-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-    mkdirSync(tmp, { recursive: true });
-    git("init", tmp);
-    git("checkout -b main", tmp);
-    git("config user.email test@test.com", tmp);
-    git("config user.name test", tmp);
-    writeFileSync(join(tmp, "file.txt"), "initial");
-    git("add .", tmp);
-    git("commit -m init", tmp);
-  });
-
-  afterEach(() => {
-    rmSync(tmp, { recursive: true, force: true });
+    tmp = copyRepo();
   });
 
   it("commits with fix(pulse) message", () => {
@@ -193,23 +206,9 @@ describe("git push", () => {
   let remote: string;
 
   beforeEach(() => {
-    tmp = join(tmpdir(), `pulse-push-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-    remote = join(tmpdir(), `pulse-remote-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-    mkdirSync(tmp, { recursive: true });
-    mkdirSync(remote, { recursive: true });
+    tmp = copyRepo();
+    remote = mkdtempSync(join(fixtures, "remote-"));
     git("init --bare", remote);
-    git("init", tmp);
-    git("checkout -b main", tmp);
-    git("config user.email test@test.com", tmp);
-    git("config user.name test", tmp);
-    writeFileSync(join(tmp, "file.txt"), "initial");
-    git("add .", tmp);
-    git("commit -m init", tmp);
-  });
-
-  afterEach(() => {
-    rmSync(tmp, { recursive: true, force: true });
-    rmSync(remote, { recursive: true, force: true });
   });
 
   it("fails when no remote is configured at all", () => {
@@ -257,19 +256,7 @@ describe("git hardening regressions (R36, R37, R38, R39, R40, R41, EN15)", () =>
   let tmp: string;
 
   beforeEach(() => {
-    tmp = join(tmpdir(), `pulse-git-hard-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-    mkdirSync(tmp, { recursive: true });
-    git("init", tmp);
-    git("checkout -b main", tmp);
-    git("config user.email test@test.com", tmp);
-    git("config user.name test", tmp);
-    writeFileSync(join(tmp, "file.txt"), "initial\n");
-    git("add .", tmp);
-    git("commit -m init", tmp);
-  });
-
-  afterEach(() => {
-    rmSync(tmp, { recursive: true, force: true });
+    tmp = copyRepo("newline");
   });
 
   it("resolves git toplevel accurately when invoked from a monorepo subdirectory (R36, EN15)", () => {
