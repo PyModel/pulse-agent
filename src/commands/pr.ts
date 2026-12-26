@@ -291,7 +291,13 @@ function registerGateSubcommands(program: Command): void {
       supervised(async (signal) => {
         const repoRoot = requireExistingDir(opts.root, "--root");
         const requested = paths.length ? paths : await readPolicyPaths(signal, opts.z);
-        const result = await policyChainAsync(repoRoot, requested, opts.ref ?? null, signal);
+        const result = await policyChainAsync(
+          repoRoot,
+          requested,
+          opts.ref ?? null,
+          signal,
+          !paths.length && opts.z ? "nul" : "plain",
+        );
         console.log(JSON.stringify({ schema_version: PROTOCOL_SCHEMA_VERSION, ...result }));
         return 0;
       }),

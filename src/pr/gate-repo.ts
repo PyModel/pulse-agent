@@ -485,12 +485,19 @@ function buildHealthReport(
   };
 }
 
+function validateRef(ref: string): void {
+  if (ref.trim().length === 0 || ref.startsWith("-") || ref.includes("\0")) {
+    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
+  }
+}
+
 export function health(opts: HealthOptions) {
-  const branch = opts.ref || opts.branch;
+  if (opts.ref != null) validateRef(opts.ref);
+  const branch = opts.ref ?? opts.branch;
   const changes = landedChanges(opts.repo, branch, opts.since, opts.until);
   let rows: OutcomeRow[];
   let ledgerFound: string | null;
-  if (opts.ref) {
+  if (opts.ref != null) {
     const ledgerText = opts.outcomes ? showAtRef(opts.repo, opts.ref, opts.outcomes) : null;
     rows =
       ledgerText !== null
@@ -505,11 +512,12 @@ export function health(opts: HealthOptions) {
 }
 
 export async function healthAsync(opts: HealthOptions, signal?: AbortSignal) {
-  const branch = opts.ref || opts.branch;
+  if (opts.ref != null) validateRef(opts.ref);
+  const branch = opts.ref ?? opts.branch;
   const changes = await landedChangesAsync(opts.repo, branch, opts.since, opts.until, signal);
   let rows: OutcomeRow[];
   let ledgerFound: string | null;
-  if (opts.ref) {
+  if (opts.ref != null) {
     const ledgerText = opts.outcomes
       ? await showAtRefAsync(opts.repo, opts.ref, opts.outcomes, signal)
       : null;
@@ -534,9 +542,7 @@ function collectPolicyFiles(out: string): Set<string> {
 }
 
 function policyFilesAt(root: string, ref: string): Set<string> {
-  if (ref.startsWith("-")) {
-    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
-  }
+  validateRef(ref);
   return collectPolicyFiles(gitOrThrow(root, "ls-tree", "-r", "--name-only", "-z", ref, "--"));
 }
 
@@ -545,9 +551,7 @@ async function policyFilesAtAsync(
   ref: string,
   signal?: AbortSignal,
 ): Promise<Set<string>> {
-  if (ref.startsWith("-")) {
-    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
-  }
+  validateRef(ref);
   return collectPolicyFiles(
     await gitOrThrowAsync(root, ["ls-tree", "-r", "--name-only", "-z", ref, "--"], signal),
   );
@@ -582,10 +586,12 @@ function evaluatePolicyChains(
   paths: string[],
   ref: string | null,
   atRef: Set<string> | null,
+  pathFormat: "plain" | "nul" = "plain",
 ) {
   const chains: Record<string, string[]> = Object.create(null);
   for (const raw of paths) {
-    if (raw.startsWith('"')) {
+    // Git -z never quotes paths. A leading quote there is part of the filename.
+    if (pathFormat === "plain" && raw.startsWith('"')) {
       throw new InputError([
         `${raw}: quoted by git; list paths with "git -c core.quotepath=off diff --no-renames --name-only -z" and pass -z`,
       ]);
@@ -618,7 +624,7 @@ export function policyChain(rootDir: string, paths: string[], ref: string | null
     throw new InputError([`root: ${rootDir} is not a directory`]);
   }
   const root = realpathSync(rootDir);
-  const atRef = ref ? policyFilesAt(root, ref) : null;
+  const atRef = ref === null ? null : policyFilesAt(root, ref);
   return evaluatePolicyChains(root, paths, ref, atRef);
 }
 
@@ -627,13 +633,14 @@ export async function policyChainAsync(
   paths: string[],
   ref: string | null = null,
   signal?: AbortSignal,
+  pathFormat: "plain" | "nul" = "plain",
 ) {
   if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) {
     throw new InputError([`root: ${rootDir} is not a directory`]);
   }
   const root = realpathSync(rootDir);
-  const atRef = ref ? await policyFilesAtAsync(root, ref, signal) : null;
-  return evaluatePolicyChains(root, paths, ref, atRef);
+  const atRef = ref === null ? null : await policyFilesAtAsync(root, ref, signal);
+  return evaluatePolicyChains(root, paths, ref, atRef, pathFormat);
 }
 
 function sectionLines(policy: string, section: string): string[] {
@@ -748,9 +755,7 @@ function resolveLedgerPath(policy: string | null): string {
 }
 
 export function setup(repo: string, ref = "origin/main", since = "30 days ago") {
-  if (ref.startsWith("-")) {
-    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
-  }
+  validateRef(ref);
   const changes = landedChanges(repo, ref, since);
   const policy = showAtRef(repo, ref, POLICY_FILE);
   const ledger = resolveLedgerPath(policy);
@@ -764,9 +769,7 @@ export async function setupAsync(
   since = "30 days ago",
   signal?: AbortSignal,
 ) {
-  if (ref.startsWith("-")) {
-    throw new InputError([`ref: ${JSON.stringify(ref)} is not a revision`]);
-  }
+  validateRef(ref);
   const changes = await landedChangesAsync(repo, ref, since, null, signal);
   const policy = await showAtRefAsync(repo, ref, POLICY_FILE, signal);
   const ledger = resolveLedgerPath(policy);

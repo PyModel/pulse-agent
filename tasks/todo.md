@@ -275,7 +275,7 @@ Start from published `ac8f6ef` in the isolated `pr-loop` worktree. The owner req
 - [x] F2 Incorporate the PR engine as a private workspace. Support the full CLI, programmatic API, MCP, plugins, schemas and GraphQL assets. Preserve isolated observation and all review and repair safeguards.
 - [x] F3 Incorporate gate evidence, policy guidance and parity tests. Keep one production TypeScript gate and a test-only Python reference.
 - [x] F4 Check the clean package and installed CLI outside the repository. Reject missing resources or dependency on either old tree.
-- [ ] F5 Review, run all checks including both original suites, confirm removal and publish the verified task branch for hosted checks.
+- [x] F5 Review, run all checks including both original suites, confirm removal and publish the verified task branch for hosted checks.
 
 ### Decisions and evidence
 
@@ -286,3 +286,9 @@ Start from published `ac8f6ef` in the isolated `pr-loop` worktree. The owner req
 - Installing the tarball outside the checkout verified all four engine imports, strict consumer types, the offline gate, playbooks and separate stdio MCP tool lists.
 - The shorter adapter removed seven measured benchmark losses. Remove exactly those stale allowances. The original 92 accepted cases now total 85, with zero new allowances. Run the offline cost check in the default suite.
 - Verify the staged tree on a case-sensitive filesystem and record the final results on the pull request. No registry publication or live PR mutation belongs to the checks.
+
+### Review follow-up on PR 2
+
+The initial integration passed 12,645 local tests. Two whole-report classifier cases have explicit exclusions. The clean checkout must have a commit for Git HEAD checks. Publication used the task branch grant.
+
+An independent review found two cases at `c192697`. An empty trusted ref fell back to working-tree policy. A NUL-delimited path with a literal leading quote was misidentified as Git-quoted output. Both failed the new tests before correction. Validate explicit refs across policy, health and setup. Treat NUL-delimited paths as literal. Preserve the existing rejection of Git-quoted text input. The example now stops if a revision lookup fails. The PR verification report tracks the final tree and hosted status.

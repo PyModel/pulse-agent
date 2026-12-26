@@ -9,11 +9,11 @@ For a PR, read the current base branch, head SHA and draft state. Refresh the re
 Run the following in Bash from the repository root. Replace the refs with the actual target, source and trusted default branch.
 
 ```bash
-set -o pipefail
+set -euo pipefail
 BASE_REF=origin/main
 HEAD_SHA=$(git rev-parse --verify HEAD)
 BASE_SHA=$(git merge-base "$BASE_REF" "$HEAD_SHA")
-POLICY_REF=$(git rev-parse --verify origin/main)
+POLICY_REF=$(git rev-parse --verify "origin/main^{commit}")
 git diff --no-renames --name-only -z "$BASE_SHA" "$HEAD_SHA" |
   pulse gate policy-chain --root . --ref "$POLICY_REF" -z
 ```

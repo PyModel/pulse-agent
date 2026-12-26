@@ -439,6 +439,31 @@ describe("Native TS Gate Engine: Repo health, setup & policyChain parity", () =>
     expect(openIncAsync).toEqual(openInc);
   });
 
+  it("uses the pinned policy for a literal leading quote from Git -z", () => {
+    const file = '"dir/a.ts';
+    const policy = '"dir/POLICY.md';
+    const ref = commitFile("Add quoted path", { [file]: "", [policy]: "# Policy\n" });
+    git("rm", "-q", "--", policy);
+    const result = spawnSync(
+      "bun",
+      ["src/cli.ts", "gate", "policy-chain", "--root", repo, "--ref", ref, "-z"],
+      { input: git("ls-files", "-z", "--", file), encoding: "utf8", timeout: 4000 },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ ref, paths: { [file]: [policy] } });
+  });
+
+  it.each(["", "  "])("rejects an explicit blank revision %j across policy reads", async (ref) => {
+    commitFile("Add policy", { "POLICY.md": "# Policy\n" });
+    const opts = { repo, branch: "main", since: SINCE, ref };
+    expect(() => policyChain(repo, ["a.ts"], ref)).toThrow(/not a revision/);
+    await expect(policyChainAsync(repo, ["a.ts"], ref)).rejects.toThrow(/not a revision/);
+    expect(() => health(opts)).toThrow(/not a revision/);
+    await expect(healthAsync(opts)).rejects.toThrow(/not a revision/);
+    expect(() => setup(repo, ref)).toThrow(/not a revision/);
+    await expect(setupAsync(repo, ref)).rejects.toThrow(/not a revision/);
+  });
+
   it("matches setup readiness, setup failures, symlink/prototype containment, and async policyChain parity", async () => {
     // Setup failure cases on repo with no POLICY.md
     commitFile("Initial without policy", { "README.md": "# demo\n" });

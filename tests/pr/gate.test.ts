@@ -64,6 +64,24 @@ describe("pulse gate policy-chain path streams", () => {
     });
   });
 
+  it("does not silently switch an empty trusted ref to working tree policy", () => {
+    const result = run("src/a.ts\0", "--ref", "", "-z");
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe("");
+    expect(JSON.parse(result.stderr).message).toContain("not a revision");
+  });
+
+  it("preserves a literal leading quote in a NUL-delimited policy path", () => {
+    const dir = '"sub';
+    mkdirSync(join(root, dir));
+    writeFileSync(join(root, dir, "POLICY.md"), "# Nested\n");
+    const result = run('"sub/file.ts\0', "-z");
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).paths).toEqual({
+      '"sub/file.ts': ['"sub/POLICY.md', "POLICY.md"],
+    });
+  });
+
   it.each([
     ["\r\n", false, "path"],
     ["src/ok\0../outside\0", true, "outside"],
