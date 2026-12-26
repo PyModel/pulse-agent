@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
@@ -9,6 +9,7 @@ import {
   formatValidatedJson,
 } from "../core/protocol.js";
 import { listBuiltinAgents } from "../drivers/registry.js";
+import { findInstall } from "../install.js";
 import { VERSION } from "../version.js";
 
 const SAFE_COMMAND_RE = /^[a-zA-Z0-9._/@:+-]+$/;
@@ -42,7 +43,11 @@ export interface ResolveCliOptions {
 }
 
 export function resolvePulseCliPath(options?: ResolveCliOptions): string {
-  const here = options?.baseDir ?? dirname(fileURLToPath(import.meta.url));
+  // An update lives in a versioned directory that is removed later. Point clients at npm's copy.
+  const install = options?.baseDir ? null : findInstall();
+  const here =
+    options?.baseDir ??
+    (install ? join(install.root, "dist") : dirname(fileURLToPath(import.meta.url)));
   const candidates = [
     resolve(here, "cli.js"), // bundled dist/chunk-*.js -> dist/cli.js
     resolve(here, "../../dist/cli.js"), // source src/commands/integrate.ts -> dist/cli.js

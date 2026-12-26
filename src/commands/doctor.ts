@@ -23,7 +23,10 @@ import {
   formatValidatedJson,
 } from "../core/protocol.js";
 import { listBuiltinAgents, listConfiguredAgents, resolveDriverSpec } from "../drivers/registry.js";
+import { findInstall } from "../install.js";
+import { autoUpdateEnabled, readLastCheck } from "../update.js";
 import { redact, which } from "../util.js";
+import { VERSION } from "../version.js";
 import { CLI_COLORS, type Palette, makePalette, pad } from "./cli-util.js";
 import { shouldUseAnsiColor } from "./history.js";
 
@@ -207,6 +210,20 @@ function checkWritePermissions(repoRoot: string): CheckResult {
   }
 }
 
+function checkUpdates(): CheckResult {
+  const name = "Updates";
+  const install = findInstall();
+  if (!install) return { name, status: "skip", message: "Not a global npm install" };
+  if (!autoUpdateEnabled(install))
+    return { name, status: "pass", message: `${VERSION}, automatic updates off` };
+  const last = readLastCheck(install);
+  if (last?.error) {
+    return { name, status: "warn", message: `${VERSION}, last update failed: ${last.error}` };
+  }
+  const checked = last ? `last checked ${last.at.slice(0, 10)}` : "not checked yet";
+  return { name, status: "pass", message: `${VERSION}, automatic updates on, ${checked}` };
+}
+
 function inspectPulseConfig(repoRoot: string): {
   config: PulseConfig | null;
   check: CheckResult | null;
@@ -245,9 +262,10 @@ async function runChecks(
   );
   const jobs = checkJobsParseable(repoRoot, ci.status);
   const perms = checkWritePermissions(repoRoot);
+  const updates = checkUpdates();
   const results = configCheck
-    ? [runtime, git, configCheck, ci, agentCheck, jobs, perms]
-    : [runtime, git, ci, agentCheck, jobs, perms];
+    ? [runtime, git, configCheck, ci, agentCheck, jobs, perms, updates]
+    : [runtime, git, ci, agentCheck, jobs, perms, updates];
   return { results, agents };
 }
 

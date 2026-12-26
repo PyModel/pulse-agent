@@ -34,6 +34,21 @@ node dist/cli.js gate examples/gate-input.example.json
 
 The examples below use the installed `pulse` command. For a source build, substitute `node /absolute/path/to/pulse-agent/dist/cli.js`.
 
+## Updates
+
+From version 0.2.0, a global npm install updates itself. Pulse Agent checks npm once a day in the background and installs releases that are at least three days old. The new version starts with your next command, and running processes keep the version they started with.
+
+```sh
+pulse update             # install the newest release now
+pulse update --auto off  # turn automatic updates off, or on again
+pulse doctor             # show the version and the last update result
+```
+
+- An update installs only if npm verifies every package signature and the signature of this repository's release workflow. This needs npm 11.12 or later.
+- Automatic updates never run in CI or npm scripts. Set `PULSE_AUTO_UPDATE=0` to turn them off for one environment.
+- Project dependencies, `npx` and other package managers keep the version they chose.
+- Updates live in `~/.local/share/pulse-agent`, or under `XDG_DATA_HOME`. To return to a specific version, turn automatic updates off and install it with `npm install --global`. When you uninstall Pulse Agent, delete that directory too.
+
 ## Monitor a pull request
 
 ```sh
