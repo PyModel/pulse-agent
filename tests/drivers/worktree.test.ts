@@ -136,9 +136,14 @@ rm "$lock"
 
     const controller = new AbortController();
     const repair = isolate(() => {}, controller.signal);
-    await vi.waitFor(() => expect(existsSync(registering)).toBe(true), { timeout: 4_000 });
-    controller.abort();
-    writeFileSync(resume, "");
+    try {
+      await vi.waitFor(() => expect(existsSync(registering)).toBe(true), { timeout: 4_000 });
+    } finally {
+      // Let the paused Git finish even when the wait fails, before teardown removes its files.
+      controller.abort();
+      writeFileSync(resume, "");
+      await repair;
+    }
     expect(await repair).toMatchObject({ applied: false, failureCode: "aborted" });
     expectNoResidue();
   });
