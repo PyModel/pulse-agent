@@ -65,7 +65,7 @@ Start with [Pulse Agent](../../../README.md) for installation, monitoring and re
 | [hook-harness.md](hook-harness.md)       | Event-driven poll waits from a hook-harness relay (opt-in)           |
 | [cloud.md](cloud.md)                     | Single ticks, Claude Code cloud, `nextCheck`, durable state          |
 | [configuration.md](configuration.md)     | `.pr-shepherdrc.yml` and environment variables                       |
-| [api.md](api.md)                         | Pulse Agent exports under `pulse-agent/engine`                       |
+| [api.md](api.md)                         | Pulse Agent exports under `@pymodel/pulse-agent/engine`              |
 | [migrating-to-v1.md](migrating-to-v1.md) | Upgrading from 0.x: config keys, commands, actions, MCP, and library |
 
 ## Internals

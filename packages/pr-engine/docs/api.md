@@ -2,19 +2,19 @@
 
 [← README](../README.md)
 
-The TypeScript entry points of the `pulse-agent/engine` npm package and what each method accepts and returns. MCP host setup: [mcp.md](mcp.md).
+The TypeScript entry points of the `@pymodel/pulse-agent/engine` npm package and what each method accepts and returns. MCP host setup: [mcp.md](mcp.md).
 
-| Entry point                   | Exports                                                                                          | I/O                                              |
-| ----------------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------ |
-| `pulse-agent/engine`          | `createPrShepherd`, `PrShepherdValidationError`, `PartialApplyError`                             | GitHub, local git, configuration                 |
-| `pulse-agent/engine/journal`  | `extractShepherdJournal`, `reconcileShepherdJournal`, `appendJournalItem`, `validateJournalItem` | None — pure; no GitHub, tokens, or configuration |
-| `pulse-agent/engine/mcp`      | `createPrShepherdMcpServer`, `runPrShepherdMcpStdio`                                             | Same as `pulse-agent/engine`                     |
-| `pulse-agent/engine/classify` | `ClassifyRule`, `ClassifyItem` types                                                             | None                                             |
+| Entry point                            | Exports                                                                                          | I/O                                              |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------ |
+| `@pymodel/pulse-agent/engine`          | `createPrShepherd`, `PrShepherdValidationError`, `PartialApplyError`                             | GitHub, local git, configuration                 |
+| `@pymodel/pulse-agent/engine/journal`  | `extractShepherdJournal`, `reconcileShepherdJournal`, `appendJournalItem`, `validateJournalItem` | None — pure; no GitHub, tokens, or configuration |
+| `@pymodel/pulse-agent/engine/mcp`      | `createPrShepherdMcpServer`, `runPrShepherdMcpStdio`                                             | Same as `@pymodel/pulse-agent/engine`            |
+| `@pymodel/pulse-agent/engine/classify` | `ClassifyRule`, `ClassifyItem` types                                                             | None                                             |
 
-## `pulse-agent/engine`
+## `@pymodel/pulse-agent/engine`
 
 ```ts
-import { createPrShepherd } from "pulse-agent/engine";
+import { createPrShepherd } from "@pymodel/pulse-agent/engine";
 
 const shepherd = createPrShepherd({ cwd: "/path/to/repo", transport: "auto" });
 
@@ -197,7 +197,7 @@ Accepts one or more `{ threadId, message, description? }` items and returns an o
 
 Reads 1 to 100 review threads, reviews, or comments of one PR again by ID and returns `{ pr, repo, items, notFound? }` with full bodies, in request order. A `thread` item carries its whole transcript in `comments[]`; its `isResolved` is absent when the transport cannot read thread state. IDs not matched on the PR come back in `notFound`; over REST that includes a GraphQL thread ID Shepherd never recorded, even when the thread exists. It makes no GitHub mutation and writes no seen markers.
 
-## `pulse-agent/engine/journal`
+## `@pymodel/pulse-agent/engine/journal`
 
 ```ts
 import {
@@ -205,7 +205,7 @@ import {
   extractShepherdJournal,
   reconcileShepherdJournal,
   validateJournalItem,
-} from "pulse-agent/engine/journal";
+} from "@pymodel/pulse-agent/engine/journal";
 
 const extracted = extractShepherdJournal(liveBody);
 if (!extracted.ok) throw new Error(extracted.error);
@@ -229,10 +229,10 @@ const updatedBody = validation.ok
 
 Extracted entries keep their leading hyphen-and-space marker and continuation indentation, with line endings normalized to LF; an empty journal returns `entries: []`. Journal-shaped examples inside fenced code, comments, raw HTML, quotes, and list containers are ignored. `<details>` tags inside raw HTML blocks still count toward nesting, so bodies such as Dependabot release notes, whose `</details>` closers follow HTML without a blank line, reconcile normally.
 
-## `pulse-agent/engine/mcp`
+## `@pymodel/pulse-agent/engine/mcp`
 
 ```ts
-import { createPrShepherdMcpServer, runPrShepherdMcpStdio } from "pulse-agent/engine/mcp";
+import { createPrShepherdMcpServer, runPrShepherdMcpStdio } from "@pymodel/pulse-agent/engine/mcp";
 
 const server = createPrShepherdMcpServer({ cwd: "/path/to/repo" });
 await runPrShepherdMcpStdio({ cwd: "/path/to/repo" });
@@ -240,10 +240,10 @@ await runPrShepherdMcpStdio({ cwd: "/path/to/repo" });
 
 `createPrShepherdMcpServer` accepts an optional `shepherd` for tests and exposes `iterate`, `stack`, `apply`, `show`, `suggest`, `extract_journal`, `get_journal`, and `playbook`. Selectors, projections, and tool schemas: [mcp.md](mcp.md).
 
-## `pulse-agent/engine/classify`
+## `@pymodel/pulse-agent/engine/classify`
 
 ```ts
-import type { ClassifyRule } from "pulse-agent/engine/classify";
+import type { ClassifyRule } from "@pymodel/pulse-agent/engine/classify";
 
 const rule: ClassifyRule = (item) => {
   if (item.author !== "gemini-code-assist") return null;

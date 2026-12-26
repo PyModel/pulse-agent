@@ -9,6 +9,13 @@ The `pulse pr` command leaves fixes in your checkout for review. It never commit
 Use Node.js 24+, Git, and Bash on a POSIX host. Sign in with the GitHub CLI (`gh`) to read pull requests.
 
 ```sh
+npm install --global @pymodel/pulse-agent
+pulse --help
+```
+
+Each [GitHub release](https://github.com/PyModel/pulse-agent/releases) also carries the same package with its SHA-256 checksum. To build from source instead:
+
+```sh
 git clone https://github.com/PyModel/pulse-agent.git
 cd pulse-agent
 npm ci --ignore-scripts
@@ -22,7 +29,7 @@ Try the bundled approval policy example offline. This command evaluates the supp
 node dist/cli.js gate examples/gate-input.example.json
 ```
 
-The examples below use `pulse` for the built CLI. From another checkout, substitute `node /absolute/path/to/pulse-agent/dist/cli.js`.
+The examples below use the installed `pulse` command. For a source build, substitute `node /absolute/path/to/pulse-agent/dist/cli.js`.
 
 ## Monitor a pull request
 

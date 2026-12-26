@@ -8,10 +8,10 @@ Treat every classifier as executable code. Review its source and imports before 
 
 Place an `.mjs` file in `.pr-shepherd/classification/` in the project, or in `~/.pr-shepherd/classification/` for rules that apply to every project. Pulse loads the first classification directory on the working directory's ancestor chain, plus the home one from any working directory. Every loaded rule runs, so a project rule cannot turn off a home rule. Files ending in `.ts`, `.mts`, `.mjs`, or `.js` load, except names beginning with `_` or `.`. Prefer `.mjs`; an `.mts` rule also works if it uses only erasable TypeScript syntax.
 
-Each file default-exports a `ClassifyRule` from `pulse-agent/engine/classify`. A rule receives one of `review-thread`, `review-thread-reply`, `pr-comment`, `review-summary`, or `changes-requested`, with `author`, `authorType`, `body`, `id`, optional `url` or thread `path`, and `threadId` on `review-thread-reply`. Match the observed `kind`, login, and distinctive body text. For example:
+Each file default-exports a `ClassifyRule` from `@pymodel/pulse-agent/engine/classify`. A rule receives one of `review-thread`, `review-thread-reply`, `pr-comment`, `review-summary`, or `changes-requested`, with `author`, `authorType`, `body`, `id`, optional `url` or thread `path`, and `threadId` on `review-thread-reply`. Match the observed `kind`, login, and distinctive body text. For example:
 
 ```js
-/** @type {import("pulse-agent/engine/classify").ClassifyRule} */
+/** @type {import("@pymodel/pulse-agent/engine/classify").ClassifyRule} */
 const rule = (item) => {
   if (item.kind !== "pr-comment") return null;
   if (item.author.toLowerCase() !== "gemini-code-assist") return null;

@@ -10,7 +10,7 @@ const result = JSON.parse(
     maxBuffer: 4 * 1024 * 1024,
   }),
 );
-const manifest = Array.isArray(result) ? result[0] : result["pulse-agent"];
+const manifest = Array.isArray(result) ? result[0] : result["@pymodel/pulse-agent"];
 const paths = new Set(manifest.files.map((f) => f.path));
 const root = process.cwd();
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -87,9 +87,11 @@ if (exportedSkill !== skillSource) {
 }
 
 const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(skillSource);
-const skillVersionMatch = frontmatter?.[1].match(/^version:\s*["']?([^"'\r\n#]+?)["']?\s*$/m);
+const skillVersionMatch = frontmatter?.[1].match(/^version:\s*(\S+) # x-release-please-version$/m);
 if (!skillVersionMatch) {
-  throw new Error("skills/pulse/SKILL.md frontmatter must declare version");
+  throw new Error(
+    "skills/pulse/SKILL.md frontmatter must declare version with its release-please marker",
+  );
 }
 if (skillVersionMatch[1].trim() !== pkg.version) {
   throw new Error(

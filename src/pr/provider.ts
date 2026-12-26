@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MIT
-import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { redact, stripTerminalControl } from "../util.js";
 import {
@@ -346,20 +344,11 @@ export async function observe(
   const prRef = `${repo}#${pr}`;
   const raw = session
     ? await session.query(prRef, signal)
-    : await capture(
-        "node",
-        [
-          shepherdWorker,
-          pathToFileURL(createRequire(import.meta.url).resolve("pulse-agent/engine")).href,
-          prRef,
-        ],
-        signal,
-        {
-          ...process.env,
-          GH_HOST: host,
-          GH_PROMPT_DISABLED: "1",
-        },
-      );
+    : await capture("node", [shepherdWorker, import.meta.resolve("#engine"), prRef], signal, {
+        ...process.env,
+        GH_HOST: host,
+        GH_PROMPT_DISABLED: "1",
+      });
   signal.throwIfAborted();
   let value: unknown;
   try {

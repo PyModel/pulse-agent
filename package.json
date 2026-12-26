@@ -1,5 +1,5 @@
 {
-  "name": "pulse-agent",
+  "name": "@pymodel/pulse-agent",
   "version": "0.1.0",
   "description": "Run CI locally, monitor GitHub pull requests, and verify fixes against the exact failing check. Works with coding agents through the CLI and MCP.",
   "repository": {
@@ -96,10 +96,10 @@
     "node": ">=24"
   },
   "dependencies": {
-    "commander": "13.1.0",
+    "commander": "15.1.0",
     "zod": "4.6.7",
-    "@modelcontextprotocol/sdk": "1.32.2",
-    "hook-harness": "0.10.1",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "hook-harness": "0.11.0",
     "picomatch": "4.0.7",
     "undici": "8.14.1",
     "yaml": "2.9.1"
@@ -107,15 +107,16 @@
   "devDependencies": {
     "@types/node": "26.6.12",
     "@vitest/coverage-v8": "5.1.2",
-    "knip": "6.56.0",
-    "oxfmt": "0.83.0",
-    "oxlint": "1.98.0",
-    "tsup": "8.5.1",
-    "typescript": "7.0.2",
+    "knip": "6.58.0",
+    "oxfmt": "0.84.0",
+    "oxlint": "1.99.0",
+    "tsup": "9.0.0",
+    "typescript": "7.1.2",
     "vitest": "5.1.2"
   },
   "workspaces": ["packages/pr-engine"],
   "imports": {
+    "#engine": "./packages/pr-engine/bin/api.mjs",
     "#engine-cli": "./packages/pr-engine/bin/index.mjs"
   }
 }

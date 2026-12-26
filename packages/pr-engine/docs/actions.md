@@ -1011,7 +1011,7 @@ Drop `.ts`, `.mts`, `.mjs`, or `.js` files under `.pr-shepherd/classification/` 
 Each file must have a default export matching:
 
 ```ts
-import type { ClassifyRule } from "pulse-agent/engine/classify";
+import type { ClassifyRule } from "@pymodel/pulse-agent/engine/classify";
 export default function rule(item: ClassifyItem): ClassifyAction | null {}
 ```
 

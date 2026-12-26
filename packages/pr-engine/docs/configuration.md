@@ -67,7 +67,7 @@ A pre-v1 key never takes effect. The error names its replacement, as in the exam
 The npm package ships `pr-shepherd.schema.json`, generated from the validator Shepherd uses. For completion and inline validation in editors that use the YAML language server, add this first line to your config file:
 
 ```yaml
-# yaml-language-server: $schema=./node_modules/pulse-agent/packages/pr-engine/pr-shepherd.schema.json
+# yaml-language-server: $schema=./node_modules/@pymodel/pulse-agent/packages/pr-engine/pr-shepherd.schema.json
 ```
 
 Adjust the relative path for files outside the repository root, or for a global install.

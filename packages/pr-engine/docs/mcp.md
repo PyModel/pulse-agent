@@ -252,7 +252,7 @@ Token-like strings (`ghp_…`, `github_pat_…`, `Authorization: Bearer …`) ar
 To run the server in process instead of spawning `pulse engine mcp`, import the factory:
 
 ```ts
-import { createPrShepherdMcpServer, runPrShepherdMcpStdio } from "pulse-agent/engine/mcp";
+import { createPrShepherdMcpServer, runPrShepherdMcpStdio } from "@pymodel/pulse-agent/engine/mcp";
 
 const server = createPrShepherdMcpServer({ cwd: "/path/to/repo" });
 // or

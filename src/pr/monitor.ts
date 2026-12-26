@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MIT
-import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
 import { PROTOCOL_SCHEMA_VERSION, PrOutputSchema } from "../core/protocol.js";
 import { checkName, requireRepairEvidence, revalidateFailure } from "./evidence.js";
 import { checkGate } from "./gate.js";
@@ -40,10 +38,11 @@ export async function monitorPr(request: MonitorRequest, signal: AbortSignal) {
   // Node boot and engine import overhead while preserving read-only per-tick freshness.
   const session =
     waitSeconds > 0
-      ? createShepherdSession(
-          pathToFileURL(createRequire(import.meta.url).resolve("pulse-agent/engine")).href,
-          { ...process.env, GH_HOST: host, GH_PROMPT_DISABLED: "1" },
-        )
+      ? createShepherdSession(import.meta.resolve("#engine"), {
+          ...process.env,
+          GH_HOST: host,
+          GH_PROMPT_DISABLED: "1",
+        })
       : undefined;
 
   const policy = { host, requiredChecks: [...required], session };
