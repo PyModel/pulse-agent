@@ -259,3 +259,10 @@ The owner selected `PyModel/pulse-agent` and requested publication of `main`, a 
 - [x] Check the distribution. The added package assertion first failed because the README banner was absent. The package now includes the SVG among 653 files. The package description matches GitHub.
 
 Publication requires a passing `bun run verify` on the final tree. Use the GitHub Actions result on the published SHA for hosted verification.
+
+### Hosted MCP conformance
+
+GitHub accepted the public push of `a0d6d17`. The local suite passed. [Hosted CI](https://github.com/PyModel/pulse-agent/actions/runs/51960784880) failed on the doctor success assertion in `tests/commands/protocol-mcp-integrate.test.ts`. Reproduced at line 453 with no agent on PATH. The only failed diagnostic was Agent CLI. The test depended on a developer's installed tools.
+
+- Keep the production doctor and its failure semantics. Exercise the real MCP client with Git alone, then with an executable agent fixture. Restore PATH before the other tools run.
+- Verify both host configurations, the packaged CLI and the full suite. Check the published revision on GitHub.
