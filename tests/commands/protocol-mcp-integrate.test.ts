@@ -232,7 +232,7 @@ describe("100% CLI JSON/NDJSON Schema conformance & integrate", () => {
     });
     expect(plainCode).toBe(0);
     expect(existsSync(join(cwd, ".pulse.lock"))).toBe(false);
-  }, 15_000);
+  });
 
   it("supports native TS gate subcommands and safe unbuilt integrate fallback (EN6, R101)", () => {
     const gateDecide = runCli(["gate", "decide", EXAMPLE_GATE]);
