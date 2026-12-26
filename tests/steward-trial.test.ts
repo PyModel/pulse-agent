@@ -9,5 +9,5 @@ it("greets", () => {
 });
 
 it("counts", () => {
-  expect(message.lenght).toBe(5);
+  expect(message.length).toBe(5);
 });
