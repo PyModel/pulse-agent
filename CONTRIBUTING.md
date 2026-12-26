@@ -21,3 +21,25 @@ The private `packages/pr-engine` workspace and Pulse share a single root `packag
 
 - Format: `type(scope): description`
 - Types: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `perf`
+
+A squash merge takes the pull request title, so write that title in the same format.
+
+## Releases
+
+Versions run 0.1.0, 0.2.0, 0.3.0 and so on. Every release raises the minor version, whatever the commit types. The version stays below 1.0.0.
+
+1. A push to `main` with a `feat`, `fix`, `perf`, `security`, `refactor` or `docs` commit opens or updates one release pull request. `pymodel-release-bot` writes the version and `CHANGELOG.md`, with each author credited. Never edit either by hand.
+2. Merge that pull request to release. The workflow tags the commit, runs `npm run verify`, installs the packed tarball in an empty project, and starts it.
+3. The GitHub release goes public with the tarball, its checksum and thanks to the authors, reviewers and issue reporters. The same tarball then goes to npm.
+
+If a job fails, fix the cause and rerun the failed jobs. The release stays a draft until its package passes. A finished step is safe to repeat.
+
+### One-time setup
+
+- Give this repository access to the `pymodel-release-bot` installation, the `RELEASE_BOT_PRIVATE_KEY` organization secret and the `RELEASE_BOT_CLIENT_ID` organization variable. Without them, the workflow uses `GITHUB_TOKEN` and warns.
+- npm accepts a trusted publisher only for an existing package, so the npm job of the first release fails. Publish that release once by hand, add the publisher, then rerun the job:
+
+```bash
+npm publish https://github.com/PyModel/pulse-agent/releases/download/v0.1.0/pymodel-pulse-agent-0.1.0.tgz --access public
+npm trust github @pymodel/pulse-agent --repo PyModel/pulse-agent --file release.yml --env npm --allow-publish
+```

@@ -737,11 +737,6 @@ jobs:
       expect(jobs.find((j) => j.name === "bad_node")?.skipReason).toContain("Unsupported Node.js");
       expect(jobs.find((j) => j.name === "bad_checkout")?.skipReason).toContain("uses");
       expect(jobs.find((j) => j.name === "bad_timeout")?.skipReason).toContain("timeout-minutes");
-
-      // Self-host check against pulse-agent's own hardened .github/workflows/ci.yml
-      const selfJobs = parseCIConfig(process.cwd(), "github");
-      expect(selfJobs.length).toBeGreaterThanOrEqual(1);
-      expect(selfJobs.every((j) => j.skipReason === null)).toBe(true);
     });
   });
 

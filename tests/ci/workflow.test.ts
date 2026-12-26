@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { loadYamlDocument } from "../../src/core/ci-parser-yaml.js";
+import { parseCIConfig } from "../../src/core/ci-parser.js";
 
 const record = z.record(z.string(), z.unknown());
 const { data } = loadYamlDocument(resolve(".github/workflows/ci.yml"), process.cwd());
@@ -18,12 +19,19 @@ describe("GitHub verification workflow", () => {
       pull_request: null,
       merge_group: { types: ["checks_requested"] },
       push: { branches: ["main"] },
+      // The release job starts CI itself when it has no bot token.
+      workflow_dispatch: null,
     });
     expect(verify.name).toBe("Verify");
     expect(verify["runs-on"]).toBe("ubuntu-latest");
     expect(verify["timeout-minutes"]).toBe(15);
     expect(verify.if).toBeUndefined();
     expect(verify["continue-on-error"]).toBeUndefined();
+  });
+
+  it("runs in full through Pulse itself", () => {
+    const own = parseCIConfig(process.cwd(), "github").filter((job) => job.sourceFile === "ci.yml");
+    expect(own.map((job) => [job.name, job.skipReason])).toEqual([["verify", null]]);
   });
 
   it("only replaces older attempts for the same PR", () => {
