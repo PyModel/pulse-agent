@@ -162,7 +162,7 @@ export async function classifyWithLLM(
 
   const cwd = repoRoot ?? process.cwd();
   const invocation = resolveReadOnlyInvocation(agent, prompt, cwd, config, agentCmd, options);
-  if (!invocation || !which(invocation.binary)) return null;
+  if (!invocation || !which(invocation.binary, cwd)) return null;
   const result = await runProcess(invocation.binary, invocation.args, {
     cwd,
     env: editEnvironment(invocation.env, invocation.allowEnv),

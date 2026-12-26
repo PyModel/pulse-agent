@@ -4,6 +4,7 @@ import { join } from "node:path";
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 Elkaix — Org PyModel LLC
 import { describe, expect, it, vi } from "vitest";
+import { parseCIConfig } from "../../src/core/ci-parser.js";
 import { LocalExecutor, runProcess } from "../../src/core/executor.js";
 import type { CIJob } from "../../src/core/models.js";
 
@@ -360,4 +361,47 @@ it("caps the returned log after redaction expands a diagnostic", async () => {
   expect(result.exitCode).toBe(0);
   expect(result.log.endsWith("TOKEN=[redacted]\n")).toBe(true);
   expect(Buffer.byteLength(result.log)).toBeLessThanOrEqual(1024 * 1024);
+});
+
+describe("timeout bounds (S6)", () => {
+  it("caps job.timeoutSeconds to LocalExecutor.timeoutSeconds instead of extending it", async () => {
+    const exec = new LocalExecutor("/tmp", 1);
+    const result = await exec.runJob(
+      ciJob(['sleep 1.5 && printf "%s%s\\n" RAN_ PAST_CAP'], { timeoutSeconds: 60 }),
+    );
+    expect(result.timedOut).toBe(true);
+    expect(result.exitCode).toBe(124);
+    expect(result.log).not.toContain("RAN_PAST_CAP");
+    expect(result.log).toContain("timed out after 1s");
+  });
+
+  it("reports step timeout duration when a shorter per-step timeout fires", async () => {
+    const exec = new LocalExecutor("/tmp", 30);
+    const result = await exec.runJob(
+      ciJob(["sleep 10"], { timeoutSeconds: 30, stepTimeouts: [1] }),
+    );
+    expect(result.timedOut).toBe(true);
+    expect(result.exitCode).toBe(124);
+    expect(result.log).toContain("timed out after 1s");
+  });
+
+  it("clamps sub-second workflow timeout-minutes to >= 1s and executes cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pulse-subsec-"));
+    try {
+      mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
+      writeFileSync(
+        join(dir, ".github", "workflows", "subsec.yml"),
+        "on: push\njobs:\n  fast:\n    runs-on: ubuntu-latest\n    timeout-minutes: 0.001\n    steps:\n      - timeout-minutes: 0.001\n        run: echo subsec-ok\n",
+      );
+      const fast = parseCIConfig(dir, "github").find((j) => j.name === "fast");
+      expect(fast?.skipReason).toBeNull();
+      expect(fast?.timeoutSeconds).toBe(1);
+      expect(fast?.stepTimeouts).toEqual([1]);
+      const result = await new LocalExecutor(dir, 30).runJob(fast!);
+      expect(result.exitCode).toBe(0);
+      expect(result.log).toContain("subsec-ok");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

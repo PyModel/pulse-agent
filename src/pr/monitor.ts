@@ -37,7 +37,7 @@ export async function monitorPr(request: MonitorRequest, signal: AbortSignal) {
   }
 
   // Keep a persistent warm Shepherd worker across multi-tick waits to eliminate per-tick
-  // Node boot + engine import overhead and preserve conditional REST ETag caches.
+  // Node boot and engine import overhead while preserving read-only per-tick freshness.
   const session =
     waitSeconds > 0
       ? createShepherdSession(

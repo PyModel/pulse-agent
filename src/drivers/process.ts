@@ -494,7 +494,7 @@ function allowedMatcher(cwd: string, paths: readonly string[]): (p: string) => b
   };
 }
 
-function filterDisableFlags(cfg: string): string[] {
+export function filterDisableFlags(cfg: string): string[] {
   const names = new Set(["lfs"]);
   for (const e of cfg.split("\0")) {
     const m = /^filter\.(.+)\.(?:clean|smudge|process)$/i.exec(e.split("\n", 1)[0] ?? "");
@@ -719,10 +719,11 @@ export async function verifyPostFixChanges(
     workDir: string,
     runSignal?: AbortSignal,
   ) => Promise<{ exitCode: number; timedOut: boolean; cancelled: boolean; error: string | null }>,
+  alreadyIsolated = false,
 ): Promise<DriverResult> {
-  return runInIsolatedWorktree(context, timeoutMs, signal, (wtDir) =>
+  const runVerified = (workDir: string) =>
     runVerifiedSession(
-      { ...context, repoRoot: wtDir },
+      { ...context, repoRoot: workDir },
       "ACP agent",
       timeoutMs,
       allowedPaths,
@@ -745,8 +746,10 @@ export async function verifyPostFixChanges(
         }
         return { refusal: null, reason: "ACP session completed", driverLog: "" };
       },
-    ),
-  );
+    );
+  return alreadyIsolated
+    ? runVerified(context.repoRoot)
+    : runInIsolatedWorktree(context, timeoutMs, signal, runVerified);
 }
 
 export async function invokeFixer(
@@ -763,7 +766,7 @@ export async function invokeFixer(
       durationMs: 0,
     };
   }
-  if (!which(binary)) {
+  if (!which(binary, context.repoRoot)) {
     return {
       applied: false,
       reason: `${binary} CLI not found in PATH`,

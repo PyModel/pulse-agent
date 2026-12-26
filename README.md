@@ -6,13 +6,13 @@ The `pulse pr` command leaves fixes in your checkout for review. It never commit
 
 ## Get started
 
-Use Node.js 24+, Git, and Bash on a POSIX host. Building from source requires Bun. Sign in with the GitHub CLI (`gh`) to read pull requests.
+Use Node.js 24+, Git, and Bash on a POSIX host. Sign in with the GitHub CLI (`gh`) to read pull requests.
 
 ```sh
 git clone https://github.com/PyModel/pulse-agent.git
 cd pulse-agent
-bun install --frozen-lockfile --ignore-scripts
-bun run build
+npm ci --ignore-scripts
+npm run build
 node dist/cli.js --help
 ```
 
@@ -80,7 +80,7 @@ One attempt only verifies. Additional attempts permit repairs. Each edit invalid
 
 ## Connect a coding agent
 
-Pulse Agent includes presets for `claude`, `codex`, `pi`, `opencode`, `omp`, and `gemini`.
+Pulse Agent includes presets for `claude`, `codex`, `pi`, `opencode`, `omp`, `gemini`, `agy`, and `acp`.
 
 | Interface | How to use it |
 | --- | --- |
@@ -104,7 +104,7 @@ See the [PR engine reference](packages/pr-engine/docs/README.md) and [approval p
 
 ## Verify Pulse Agent
 
-Run `bun run verify` for the full suite. Python 3 runs the gate parity tests. The CLI evaluates gates in TypeScript and accepts `-` for standard input.
+Run `npm run verify` for the full suite. Gate parity is verified natively in TypeScript against frozen cross-differential vectors. The CLI evaluates gates in TypeScript and accepts `-` for standard input.
 
 ## License
 

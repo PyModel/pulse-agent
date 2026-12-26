@@ -506,4 +506,24 @@ describe("repair integration: duplicate job IDs, repoRoot/monorepo subdir, and U
     expect(readFileSync(join(repo, ".github", "workflows", "ci.yml"), "utf8")).toBe(workflowBefore);
     expect(existsSync(join(repo, "untracked-pwn.txt"))).toBe(false);
   });
+
+  it("passes alreadyIsolated: true so ACP drivers do not nest a second worktree (S8)", async () => {
+    let seenAlreadyIsolated: boolean | undefined;
+    let seenWorktreeDir = "";
+    const spyDriver: AgentDriver = {
+      name: "spy-acp",
+      onOutput: null,
+      async fix(ctx, _sig, opts) {
+        seenAlreadyIsolated = opts?.alreadyIsolated;
+        seenWorktreeDir = ctx.repoRoot;
+        writeFileSync(join(ctx.repoRoot, target), "good\n", "utf8");
+        return { applied: true, reason: "edited", driverLog: "ok" };
+      },
+    };
+    const modified = await runRepair({ driver: spyDriver });
+    expect(modified).toEqual([target]);
+    expect(seenAlreadyIsolated).toBe(true);
+    expect(seenWorktreeDir).not.toBe(repo);
+    expect(readFileSync(join(repo, target), "utf8")).toBe("good\n");
+  });
 });

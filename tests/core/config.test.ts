@@ -110,4 +110,28 @@ classification: none
     symlinkSync(external, join(tmp, ".pulse.yml"));
     expect(() => loadConfig(tmp)).toThrow(ConfigError);
   });
+
+  it("accepts custom ACP agents with protocol: acp in .pulse.yml", () => {
+    writeFileSync(
+      join(tmp, ".pulse.yml"),
+      [
+        "agent: my-acp",
+        "agents:",
+        "  my-acp:",
+        "    binary: my-acp-bin",
+        "    protocol: acp",
+        "    fix_args: [acp, --stdio]",
+      ].join("\n"),
+    );
+    expect(loadConfig(tmp)).toEqual({
+      agent: "my-acp",
+      agents: {
+        "my-acp": {
+          binary: "my-acp-bin",
+          protocol: "acp",
+          fix_args: ["acp", "--stdio"],
+        },
+      },
+    });
+  });
 });

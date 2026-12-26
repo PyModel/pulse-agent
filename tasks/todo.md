@@ -300,3 +300,26 @@ Both worktrees were clean before the retro on `33751b5`. Keep this follow-up loc
 - [x] Build the two initial Git histories once per test run. Preserve the trailing newline in the hardening fixture. Copy the entire repository for each test and create each bare remote separately. No persistent cache or shared writable Git state is needed.
 - [x] PASS `bun run test tests/core/git.test.ts` with the same 25 test bodies. One timed pair took 10.03 seconds before and 6.21 seconds after. PASS shuffled execution with seed 33751. No fixture directories remained in the isolated temporary directory.
 - [x] PASS `bun run test` with 821 tests in 39 files. PASS `bun run typecheck`, `bun run lint` with 12 existing warnings, and `git diff --check`. Run the full verification workflow again before publishing this separate test change.
+
+## Streamline hardening and PR delivery (`feat/streamline-pulse-agent`)
+
+Target: `PyModel/pulse-agent` (public, base `main` at `d7f9acb`, account `elkaix`, no `POLICY.md` or branch protection on `origin/main`).
+Authorized actions: repair `B-pulse-streamline-1` items `S1`-`S9` (Option A, skip live model probe `S10`), reconcile independent review findings, verify locally, commit and push `feat/streamline-pulse-agent`, open a PR against `main`, and monitor hosted `Verify` CI read-only via `pulse pr` (no merge).
+
+- [x] `S1` + independent review #1/#2/#4/#6 (`src/drivers/worktree.ts`): separate staged/unstaged patch baselines, pin and verify `HEAD`, disable `filter.*` git drivers, pre-validate untracked copies (no symlinks, ancestor symlink walk in both `wtDir` and `cwd`, exact canonical destination, protected-path and collision refusal), check all git exit codes, handle revert-to-HEAD, and use uncancelled rollback on apply/copy failure or abort.
+- [x] `S2` + independent review #8 (`src/pr/process.ts`): per-instance worker ownership in `createShepherdSession` so delayed `close` cannot kill a replacement worker, `stdin` error/writable guards against uncaught `EPIPE`, pre-parse 16 MiB line cap, `signalCode === null` reuse guard, and direct `proc.kill("SIGKILL")` fallback.
+- [x] `S3` + independent review #7 (`src/drivers/acp.ts`): `stdin` error/writable guards against uncaught `EPIPE`, non-empty `sessionId` and `stopReason` validation, pre-parse 8 MiB line cap, `-32601` replies for unknown server JSON-RPC requests, bounded child-exit await in `finally`, repo-relative binary resolution, explicit `--model` refusal, and finite timeout clamping.
+- [x] `S4` + independent review #9 (`src/commands/mcp.ts`): hard `MAX_TASKS` (64) cap on concurrent active async tasks, non-read-only `pulse_task` annotations, teardown-awaiting cancel, and separate lock-error vs caller-cancel status classification.
+- [x] `S5` + `S9` + independent review #3/#12 (`.github/workflows/ci.yml`, `package.json`, `package-lock.json`, `README.md`, `CONTRIBUTING.md`, `docs/consolidation.md`, `.pulse.example.yml`, `src/commands/integrate.ts`): exact dependency pins, committed `package-lock.json`, `npm ci --ignore-scripts --no-audit --no-fund` in CI, workspace-scoped `npm run knip`, and updated Node 24 / npm documentation.
+- [x] `S6` + independent review #10 (`src/core/executor.ts`, `src/core/ci-parser-github.ts`): cap `job.timeoutSeconds` to `LocalExecutor.timeoutSeconds`, clamp sub-second `timeout-minutes` to `>= 1s`, and log step timeout duration on step expiry.
+- [x] `S7` (`src/cli.ts`): fail closed (exit 2) when `pulse mcp --engine` is combined with `--root`, `--allow-any-root`, `--allow-agent-cmd`, or `--trust-repo-agents`.
+- [x] `S8` (`src/pr/repair.ts`, `src/drivers/{types,process,acp}.ts`): propagate `alreadyIsolated: true` so `pulse pr --fix acp` uses one isolated worktree without nesting.
+- [x] Independent review #5/#11 (`src/core/config.ts`, `src/drivers/registry.ts`, `src/drivers/process.ts`, `src/core/filter.ts`): share `CustomAgentConfigSchema` (allowing `protocol: acp` in `.pulse.yml`), refuse read-only CLI invocation for ACP specs without explicit `read_only_args`, and pass `repoRoot` to `which()`.
+- [ ] `S10` skipped per owner selection (live `agy acp` model call not authorized).
+
+### Local verification record
+
+- PASS `npm ci --ignore-scripts --no-audit --no-fund` (208 packages, 1s).
+- PASS `npm run verify` (1m11s, Node v24.24.0 / npm 11.21.3): 0 oxlint warnings/errors, 100 files formatted, `tsc` typecheck clean, 40/40 Pulse test files (817/817 tests), 1,000 cancelled trees / 2,000 terminated PIDs (2,362 ms), 1,365 packaged files verified, PR evals bench gate 85/85 accepted (0 pending), `check:pr` clean, `test:pr` 966 passed / 3 skipped (11,400 passed / 26 skipped on case-insensitive APFS).
+- PASS `npm run knip` (0 issues across `.` and `packages/pr-engine`), `GITHUB_ACTIONS=true npm run test` (40/40, 817/817), `node dist/cli.js doctor --output json` (`ok: true`), `node dist/cli.js run --dry-run --output json` (1 runnable job `verify`), and `git diff --check`.
+- Coverage gaps: no case-sensitive local volume (26 APFS skips, covered by hosted Ubuntu CI), no local `actionlint`, no live model calls or PR mutations.

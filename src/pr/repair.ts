@@ -240,7 +240,7 @@ export async function repair(snapshot: Snapshot, plan: RepairPlan, external: Abo
                 command: `${context.command}\nOnly edit these tracked files: ${JSON.stringify(selected)}`,
               },
               abort,
-              { allowedPaths: selected },
+              { allowedPaths: selected, alreadyIsolated: true },
             );
             if (!inner.applied) return inner;
             const wtStatus = await capture(

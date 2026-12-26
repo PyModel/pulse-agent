@@ -47,6 +47,8 @@ interface AsyncTaskRecord {
   createdAt: string;
   finishedAt?: string;
   controller: AbortController;
+  callerCancelled: boolean;
+  done: Promise<void>;
   result?: ToolResponse;
 }
 
@@ -85,6 +87,12 @@ const RUN_HINTS = {
   destructiveHint: true,
   idempotentHint: false,
   openWorldHint: true,
+} as const;
+const TASK_HINTS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
 } as const;
 const DENIED_REPO =
   "Repository path outside allowed MCP roots. Restart 'pulse mcp' with --root <dir> to authorize it.";
@@ -226,31 +234,47 @@ function spawnAsyncTask(
       }
     }
   }
+  if (state.tasks.size >= MAX_TASKS) {
+    return errorResult(
+      new Error(
+        `Maximum concurrent async tasks (${MAX_TASKS}) reached; cancel or wait for existing tasks`,
+      ),
+    );
+  }
   const id = randomUUID();
   const controller = new AbortController();
+  let resolveDone!: () => void;
+  const done = new Promise<void>((r) => {
+    resolveDone = r;
+  });
   const rec: AsyncTaskRecord = {
     id,
     tool,
     status: "working",
     createdAt: new Date().toISOString(),
     controller,
+    callerCancelled: false,
+    done,
   };
   state.tasks.set(id, rec);
   state.activeControllers.add(controller);
   const p = (async () => {
     try {
-      rec.result = await work(controller.signal, controller);
-      rec.status = controller.signal.aborted
-        ? "cancelled"
-        : rec.result.isError
-          ? "failed"
-          : "completed";
+      const outcome = await work(controller.signal, controller);
+      if (rec.callerCancelled) {
+        rec.status = "cancelled";
+        rec.result = errorResult(new Error("Task cancelled by caller"));
+      } else {
+        rec.result = outcome;
+        rec.status = outcome.isError ? "failed" : "completed";
+      }
     } catch (err) {
       rec.result = errorResult(err);
-      rec.status = controller.signal.aborted ? "cancelled" : "failed";
+      rec.status = rec.callerCancelled ? "cancelled" : "failed";
     } finally {
       rec.finishedAt = new Date().toISOString();
       state.activeControllers.delete(controller);
+      resolveDone();
     }
   })();
   state.activeRuns.add(p);
@@ -303,16 +327,21 @@ async function executeMcpLocalCi(
     });
     requireSelection(selected, params.jobs);
     if (signal.aborted) return errorResult(new Error("Run aborted"));
+    let lockError: Error | null = null;
     lock = new PulseLock(repoRoot, {
       inStateDir: true,
       registerSignals: false,
-      onError: (err) => controller.abort(err),
+      onError: (err) => {
+        lockError = err;
+        controller.abort(err);
+      },
     });
     lock.acquire();
     const report = await new Runner(repoRoot, driver, {
       maxAttempts: params.max_attempts ?? 1,
       failFast: params.fail_fast ?? false,
     }).run(selected, false, signal);
+    if (lockError) return errorResult(lockError);
     if (signal.aborted) return errorResult(new Error("Run aborted"));
     lock.assertHeld();
     recordRun(report, {
@@ -583,7 +612,7 @@ function registerTools(server: McpServer, state: McpRuntimeState): void {
         action: z.enum(["status", "result", "cancel", "list"]),
         task_id: z.string().optional(),
       },
-      annotations: RO_LOCAL,
+      annotations: TASK_HINTS,
     },
     async ({ action, task_id }) => {
       if (action === "list") {
@@ -602,8 +631,9 @@ function registerTools(server: McpServer, state: McpRuntimeState): void {
       if (!rec) return errorResult(new Error(`Unknown task_id: ${task_id}`));
       if (action === "cancel") {
         if (rec.status === "working") {
+          rec.callerCancelled = true;
           rec.controller.abort(new Error("Task cancelled by caller"));
-          rec.status = "cancelled";
+          await rec.done;
         }
         return jsonResult({ task_id: rec.id, tool: rec.tool, status: rec.status });
       }

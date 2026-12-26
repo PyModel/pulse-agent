@@ -574,4 +574,71 @@ export function createPrShepherd(opts) {
       await pending.catch(() => {});
     }
   });
+
+  it("isolates per-instance worker teardown so delayed close never kills a replacement worker and closed stdin never throws EPIPE (S2)", async () => {
+    const apiPath = join(workDir, "abort-then-ok-api.mjs");
+    writeFileSync(
+      apiPath,
+      `export function createPrShepherd() {
+  return {
+    async status({ pr }) {
+      if (pr.endsWith("#1")) return new Promise(() => {});
+      await new Promise((r) => setTimeout(r, 150));
+      return { ok: true, pr };
+    },
+  };
+}
+`,
+      "utf8",
+    );
+    const session = createShepherdSession(pathToFileURL(apiPath).href, {
+      PATH: process.env.PATH,
+      HOME: workDir,
+      TMPDIR: workDir,
+    });
+    try {
+      const c1 = new AbortController();
+      const q1 = session.query("owner/repo#1", c1.signal).catch((e: Error) => e.message);
+      await new Promise((r) => setTimeout(r, 100));
+      c1.abort(new Error("abort q1"));
+      expect(await q1).toBe("abort q1");
+
+      const c2 = new AbortController();
+      const raw2 = await session.query("owner/repo#2", c2.signal);
+      expect(JSON.parse(raw2)).toEqual({ ok: true, pr: "owner/repo#2" });
+    } finally {
+      session.close();
+    }
+
+    const epipeBin = join(workDir, "epipe-worker.mjs");
+    writeFileSync(
+      epipeBin,
+      `#!${process.execPath}
+import { closeSync } from "node:fs";
+closeSync(0);
+process.stdout.write(JSON.stringify({ id: 1, payload: '{"ok":true}' }) + "\\n");
+setTimeout(() => process.exit(0), 400);
+`,
+      { mode: 0o700 },
+    );
+    let uncaught: unknown = null;
+    const onUncaught = (err: Error) => {
+      uncaught = err;
+    };
+    process.on("uncaughtException", onUncaught);
+    const epipeSession = createShepherdSession("unused", process.env, epipeBin);
+    try {
+      await expect(epipeSession.query("owner/repo#1", new AbortController().signal)).resolves.toBe(
+        '{"ok":true}',
+      );
+      await expect(
+        epipeSession.query("owner/repo#2", new AbortController().signal),
+      ).rejects.toThrow();
+      await new Promise((r) => setTimeout(r, 100));
+      expect(uncaught).toBeNull();
+    } finally {
+      epipeSession.close();
+      process.off("uncaughtException", onUncaught);
+    }
+  });
 });

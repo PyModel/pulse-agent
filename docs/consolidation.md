@@ -42,7 +42,7 @@ A `local_candidate` identifies the edited files. A `not_reproduced` result has a
 
 ### CI configuration
 
-The hosted `Verify` job runs on PRs, merge groups and pushes to `main`. Only newer runs of the same PR can cancel earlier work. Keep the full check on every candidate. Use [merge group events](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) and [pinned actions with minimum permissions](https://docs.github.com/en/actions/reference/security/secure-use). Configure the required check and expected GitHub App in repository rules. The workflow alone cannot enforce those rules. Use `bun run verify` to reproduce this project's full suite because the local job interpreter does not emulate setup actions.
+The hosted `Verify` job runs on PRs, merge groups and pushes to `main`. Only newer runs of the same PR can cancel earlier work. Keep the full check on every candidate. Use [merge group events](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) and [pinned actions with minimum permissions](https://docs.github.com/en/actions/reference/security/secure-use). Configure the required check and expected GitHub App in repository rules. The workflow alone cannot enforce those rules. Use `npm run verify` to reproduce this project's full suite locally.
 
 See GitHub's [required status check rules](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks), [rate limits](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api) and [event listener manual](https://cli.github.com/manual/gh_event_listen). GitHub CLI event subscriptions are a public preview on github.com. They expire after 24 hours and do not replay missed events.
 
@@ -57,4 +57,4 @@ See GitHub's [required status check rules](https://docs.github.com/en/pull-reque
 
 ## Verification
 
-Run `bun run verify` from a prepared source checkout. The suite includes deterministic two-observation scenarios, cancellation of 1,000 real process trees and temporary Git checkouts with simulated provider and editor responses. It checks package contents, CLI dispatch, PR scenarios and the native TypeScript gate against the Python reference. The reference runs only in tests. Live credentials and write permissions require separate verification.
+Run `npm run verify` from a prepared source checkout. The suite includes deterministic two-observation scenarios, cancellation of 1,000 real process trees and temporary Git checkouts with simulated provider and editor responses. It checks package contents, CLI dispatch, PR scenarios and the native TypeScript gate against frozen cross-differential parity vectors. Live credentials and write permissions require separate verification.

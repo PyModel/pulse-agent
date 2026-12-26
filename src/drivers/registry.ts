@@ -153,16 +153,16 @@ export interface ResolveDriverOptions {
   model?: string;
 }
 
-export const SafeBinarySchema = z
+const SafeBinarySchema = z
   .string()
   .transform((v) => v.trim())
   .refine((v) => v.length > 0 && !v.startsWith("-") && !v.includes("\0"), {
     message: "Invalid binary name",
   });
 
-export const SafeTimeoutSecondsSchema = z.number().int().positive().max(MAX_AGENT_TIMEOUT_SECONDS);
+const SafeTimeoutSecondsSchema = z.number().int().positive().max(MAX_AGENT_TIMEOUT_SECONDS);
 
-export const SafeEnvMapSchema = z.record(z.string(), z.string()).superRefine((env, ctx) => {
+const SafeEnvMapSchema = z.record(z.string(), z.string()).superRefine((env, ctx) => {
   for (const key of Object.keys(env)) {
     if (!VALID_ENV_KEY_RE.test(key)) {
       ctx.addIssue({
@@ -184,7 +184,7 @@ const protocolSchema = z.enum(["cli", "acp"]).optional();
 const promptModeSchema = z.enum(["arg", "stdin"]).optional();
 const outputParserSchema = z.enum(["plain", "claude-stream-json"]).optional();
 
-const CustomAgentConfigSchema = z
+export const CustomAgentConfigSchema = z
   .object({
     binary: SafeBinarySchema,
     protocol: protocolSchema,
@@ -298,7 +298,8 @@ export function parseAgentCmd(raw: string, fallbackName = "custom"): AgentDriver
     }
     const d = res.data;
     const fixArgs = d.fixArgs ?? d.fix_args ?? [];
-    const readOnlyArgs = d.readOnlyArgs ?? d.read_only_args ?? fixArgs;
+    const readOnlyArgs =
+      d.readOnlyArgs ?? d.read_only_args ?? (d.protocol === "acp" ? [] : fixArgs);
     const explicit = d.promptMode ?? d.prompt_mode;
     return {
       name: d.name ?? safeFallback,
@@ -359,7 +360,7 @@ export function resolveDriverSpec(
   }
   const d = res.data;
   const fixArgs = d.fix_args ?? [];
-  const readOnlyArgs = d.read_only_args ?? fixArgs;
+  const readOnlyArgs = d.read_only_args ?? (d.protocol === "acp" ? [] : fixArgs);
   return {
     name: agentName,
     binary: d.binary,
@@ -403,6 +404,7 @@ export function resolveReadOnlyInvocation(
 ): ReadOnlyInvocation | null {
   const spec = resolveDriverSpec(agentName, config, agentCmd, options);
   if (!spec) return null;
+  if (spec.protocol === "acp" && spec.readOnlyArgs.length === 0) return null;
   const mode = spec.readOnlyPromptMode ?? inferMode(spec.readOnlyArgs, spec.promptMode);
   let { args, stdin } = renderArgs(spec.readOnlyArgs, { prompt, repoRoot }, mode);
   if (options.model && spec.modelFlag) args = injectModelArgs(args, spec.modelFlag, options.model);

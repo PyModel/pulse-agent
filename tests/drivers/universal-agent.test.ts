@@ -612,6 +612,24 @@ describe("R81: Tokenization, binary trimming, custom config validation, per-arg 
     });
     expect(ro?.args).toEqual(["inspect", "--stdin"]);
     expect(ro?.stdin).toBe("check jobs");
+
+    // Custom ACP spec without read_only_args refuses read-only CLI invocation (instead of piping text to JSON-RPC)
+    const acpOnlyCfg: { agents: Record<string, CustomAgentConfig> } = {
+      agents: {
+        "custom-acp": {
+          binary: "my-acp",
+          protocol: "acp",
+          fix_args: ["acp", "--stdio"],
+        },
+      },
+    };
+    expect(
+      resolveReadOnlyInvocation("custom-acp", "classify", "/tmp", acpOnlyCfg, undefined, {
+        trustRepoAgents: true,
+      }),
+    ).toBeNull();
+    // Built-in acp preset defines explicit readOnlyArgs and remains usable read-only
+    expect(resolveReadOnlyInvocation("acp", "classify", "/tmp")).not.toBeNull();
   });
 });
 

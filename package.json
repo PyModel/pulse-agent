@@ -67,7 +67,7 @@
     "lint": "node scripts/size.mjs && oxlint src/ tests/ scripts/ && oxfmt --check src/ tests/ scripts/",
     "format": "oxfmt src/ tests/ scripts/",
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
-    "knip": "knip --no-exit-code",
+    "knip": "knip --workspace . && npm --prefix packages/pr-engine run knip",
     "check:pr": "npm --prefix packages/pr-engine run lint && npm --prefix packages/pr-engine run format:check && npm --prefix packages/pr-engine run typecheck",
     "test:pr": "node scripts/test-pr.mjs",
     "test:stress": "node tests/core/process-stress.mjs",
@@ -96,7 +96,7 @@
     "node": ">=24"
   },
   "dependencies": {
-    "commander": "^13.0.0",
+    "commander": "13.1.0",
     "zod": "4.6.7",
     "@modelcontextprotocol/sdk": "1.32.2",
     "hook-harness": "0.10.1",
@@ -110,7 +110,7 @@
     "knip": "6.56.0",
     "oxfmt": "0.83.0",
     "oxlint": "1.98.0",
-    "tsup": "^8.0.0",
+    "tsup": "8.5.1",
     "typescript": "7.0.2",
     "vitest": "5.1.2"
   },

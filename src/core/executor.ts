@@ -358,12 +358,14 @@ function buildJobSteps(job: CIJob): Array<{ header: string; cmd: string; timeout
     return {
       header: `$ ${cmd}\n`,
       cmd,
-      ...(stepSec !== undefined ? { timeoutMs: stepSec * 1000 } : {}),
+      ...(stepSec !== undefined && Number.isFinite(stepSec) && stepSec > 0
+        ? { timeoutMs: Math.round(stepSec * 1000) }
+        : {}),
     };
   });
 }
 
-type StepResult = Omit<ExecResult, "durationSeconds" | "log">;
+type StepResult = Omit<ExecResult, "durationSeconds" | "log"> & { timedOutSeconds?: number };
 
 export class LocalExecutor {
   constructor(
@@ -378,6 +380,7 @@ export class LocalExecutor {
     cwd: string,
     env: NodeJS.ProcessEnv,
     deadline: number,
+    effectiveTimeoutSeconds: number,
     appendLog: (chunk: string) => void,
     signal?: AbortSignal,
   ): Promise<StepResult> {
@@ -385,17 +388,33 @@ export class LocalExecutor {
       if (signal?.aborted) return { exitCode: -1, timedOut: false, cancelled: true };
       appendLog(step.header);
       const remaining = deadline - performance.now();
-      if (remaining <= 0) return { exitCode: 124, timedOut: true, cancelled: false };
-      const stepBudget =
-        step.timeoutMs !== undefined ? Math.min(remaining, step.timeoutMs) : remaining;
+      if (remaining <= 0) {
+        return {
+          exitCode: 124,
+          timedOut: true,
+          cancelled: false,
+          timedOutSeconds: effectiveTimeoutSeconds,
+        };
+      }
+      const stepCapped = step.timeoutMs !== undefined && step.timeoutMs < remaining;
+      const stepBudget = stepCapped ? step.timeoutMs! : remaining;
       const output = await executeBashCommand(step.cmd, cwd, env, stepBudget, appendLog, signal);
       if ("failedError" in output) {
         appendLog(output.failedError);
         return { exitCode: 1, timedOut: false, cancelled: false, executionError: "process" };
       }
       if (output.cancelled) return { exitCode: -1, timedOut: false, cancelled: true };
-      if (output.timedOut || performance.now() >= deadline)
-        return { exitCode: 124, timedOut: true, cancelled: false };
+      if (output.timedOut || performance.now() >= deadline) {
+        return {
+          exitCode: 124,
+          timedOut: true,
+          cancelled: false,
+          timedOutSeconds:
+            output.timedOut && stepCapped
+              ? Math.max(1, Math.round(stepBudget / 1000))
+              : effectiveTimeoutSeconds,
+        };
+      }
       if (output.exitCode !== 0)
         return { exitCode: output.exitCode, timedOut: false, cancelled: false };
     }
@@ -408,7 +427,7 @@ export class LocalExecutor {
       job.timeoutSeconds !== undefined &&
       Number.isFinite(job.timeoutSeconds) &&
       job.timeoutSeconds > 0
-        ? job.timeoutSeconds
+        ? Math.min(this.timeoutSeconds, job.timeoutSeconds)
         : this.timeoutSeconds;
     const deadline = start + effectiveTimeoutSeconds * 1000;
     const env = buildJobEnv(job);
@@ -426,11 +445,14 @@ export class LocalExecutor {
       }
       options?.onLog?.(redact(chunk));
     };
-    const result = (outcome: StepResult): ExecResult => ({
-      log: trimTailBytes(redact(log), MAX_JOB_LOG_BYTES),
-      ...outcome,
-      durationSeconds: (performance.now() - start) / 1000,
-    });
+    const result = (outcome: StepResult): ExecResult => {
+      const { timedOutSeconds: _timedOutSeconds, ...execOutcome } = outcome;
+      return {
+        log: trimTailBytes(redact(log), MAX_JOB_LOG_BYTES),
+        ...execOutcome,
+        durationSeconds: (performance.now() - start) / 1000,
+      };
+    };
 
     if (signal?.aborted) return result({ exitCode: -1, timedOut: false, cancelled: true });
     if (!job.script.some((cmd) => cmd.trim())) {
@@ -459,11 +481,14 @@ export class LocalExecutor {
       dir.cwd,
       env,
       deadline,
+      effectiveTimeoutSeconds,
       appendLog,
       signal,
     );
     if (outcome.timedOut) {
-      appendLog(`\nPulse: command timed out after ${effectiveTimeoutSeconds}s\n`);
+      appendLog(
+        `\nPulse: command timed out after ${outcome.timedOutSeconds ?? effectiveTimeoutSeconds}s\n`,
+      );
     }
     return result(outcome);
   }

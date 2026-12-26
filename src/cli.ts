@@ -209,11 +209,16 @@ program
   )
   .option(
     "--engine",
-    "Start the write-capable PR engine MCP server instead of the read-only Pulse MCP server",
+    "Start the write-capable PR engine MCP server instead of the default Pulse MCP server",
     false,
   )
   .action(async (opts) => {
     if (opts.engine) {
+      if (opts.root.length > 0 || opts.allowAnyRoot || opts.allowAgentCmd || opts.trustRepoAgents) {
+        throw usageErr(
+          "--engine cannot be combined with --root, --allow-any-root, --allow-agent-cmd, or --trust-repo-agents",
+        );
+      }
       const { runEngineCli } = await import("#engine-cli");
       await runEngineCli(["mcp"]);
       return;

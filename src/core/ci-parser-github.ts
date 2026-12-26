@@ -31,7 +31,7 @@ const unsupported = (field: string) => `Unsupported GitHub Actions field: ${fiel
 function parseTimeoutMinutes(raw: unknown): { ok: true; seconds?: number } | { ok: false } {
   if (raw === undefined) return { ok: true };
   if (typeof raw === "number" && Number.isFinite(raw) && raw > 0 && raw <= MAX_TIMEOUT_MINUTES) {
-    return { ok: true, seconds: Math.round(raw * 60) };
+    return { ok: true, seconds: Math.max(1, Math.round(raw * 60)) };
   }
   return { ok: false };
 }

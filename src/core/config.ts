@@ -6,9 +6,7 @@ import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import {
   AGENT_NAME_PATTERN,
-  SafeBinarySchema,
-  SafeEnvMapSchema,
-  SafeTimeoutSecondsSchema,
+  CustomAgentConfigSchema,
   isBuiltinAgent,
   isKnownAgent,
   listBuiltinAgents,
@@ -19,22 +17,10 @@ import { assertContainedRegularFile, readBoundedFile } from "./fs-guard.js";
 const MAX_CONFIG_BYTES = 256 * 1024;
 const MAX_ATTEMPTS_LIMIT = 20;
 
-const CustomAgentSchema = z
-  .object({
-    binary: SafeBinarySchema,
-    fix_args: z.array(z.string()).optional(),
-    read_only_args: z.array(z.string()).optional(),
-    prompt_mode: z.enum(["arg", "stdin"]).optional(),
-    output_parser: z.enum(["plain", "claude-stream-json"]).optional(),
-    timeout_seconds: SafeTimeoutSecondsSchema.optional(),
-    env: SafeEnvMapSchema.optional(),
-  })
-  .strict();
-
 const ConfigSchema = z
   .object({
     agent: z.string().regex(AGENT_NAME_PATTERN).optional(),
-    agents: z.record(z.string().regex(AGENT_NAME_PATTERN), CustomAgentSchema).optional(),
+    agents: z.record(z.string().regex(AGENT_NAME_PATTERN), CustomAgentConfigSchema).optional(),
     max_attempts: z.number().int().min(1).max(MAX_ATTEMPTS_LIMIT).optional(),
     push: z.boolean().optional(),
     jobs: z

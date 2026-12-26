@@ -849,16 +849,45 @@ exec "${realGit}" "$@"
         arguments: { action: "cancel", task_id: slowId },
       });
       expect(cancelled.structuredContent).toMatchObject({ task_id: slowId, status: "cancelled" });
-
-      const killDeadline = performance.now() + 3000;
-      while (existsSync(join(cwd, ".pulse", ".pulse.lock")) && performance.now() < killDeadline) {
-        await new Promise((r) => setTimeout(r, 20));
-      }
+      // S4: cancel awaits teardown so the lock is released and process group is dead before returning
       expect(existsSync(join(cwd, ".pulse", ".pulse.lock"))).toBe(false);
       expect(() => process.kill(childPid, 0)).toThrow(/ESRCH/);
+
+      // S4: pulse_task is not marked read-only and active async tasks are capped at MAX_TASKS (64)
+      const toolDefs = await client.listTools();
+      const taskTool = toolDefs.tools.find((t) => t.name === "pulse_task");
+      expect(taskTool?.annotations?.readOnlyHint).toBe(false);
+
+      const spawns = Array.from({ length: 66 }, () =>
+        client.callTool({
+          name: "pulse_run",
+          arguments: { repo: cwd, jobs: ["hang"], max_attempts: 1, async: true },
+        }),
+      );
+      const outcomes = await Promise.all(spawns);
+      const okTasks = outcomes.filter((r) => !r.isError);
+      const rejectedTasks = outcomes.filter((r) => r.isError);
+      expect(okTasks.length).toBeLessThanOrEqual(64);
+      expect(rejectedTasks.length).toBeGreaterThanOrEqual(2);
+      expect(
+        (rejectedTasks[0]?.content as Array<{ text: string }> | undefined)?.[0]?.text ?? "",
+      ).toContain("Maximum concurrent async tasks");
     } finally {
       await client.close().catch(() => {});
       await shutdownPulseMcpServer(server);
+    }
+  });
+
+  it("rejects incompatible confinement flags with pulse mcp --engine (S7)", () => {
+    for (const extra of [
+      ["--root", cwd],
+      ["--allow-any-root"],
+      ["--allow-agent-cmd"],
+      ["--trust-repo-agents"],
+    ]) {
+      const res = runCli(["mcp", "--engine", ...extra]);
+      expect(res.status).toBe(2);
+      expect(res.stderr).toContain("--engine cannot be combined");
     }
   });
 

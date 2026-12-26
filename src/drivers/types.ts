@@ -39,6 +39,7 @@ export interface FixOptions {
   model?: string;
   timeoutSeconds?: number;
   retryDiff?: string;
+  alreadyIsolated?: boolean;
 }
 
 /** Declarative specification for any CLI or ACP coding agent backend. */

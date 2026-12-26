@@ -2,20 +2,20 @@
 
 ## Development
 
-Use the [build prerequisites](README.md#get-started) and Python 3 for the gate reference. Run the full check before delivery.
+Use the [build prerequisites](README.md#get-started) (Node.js 24+, Git, and Bash). Run the full check before delivery.
 
 ```bash
-bun install --frozen-lockfile --ignore-scripts
-bun run verify
+npm ci --ignore-scripts
+npm run verify
 ```
 
-Run `bun run build:engine` before focused tests. Use `bun run test` for the Pulse suite alone. Use a case-sensitive temporary filesystem for all filesystem test cases. The full check includes PR engine lint, formatting and type checks. Run them separately during development with the command below.
+Run `npm run build:engine` before focused tests. Use `npm run test` for the Pulse suite alone. Use a case-sensitive temporary filesystem for all filesystem test cases. The full check includes PR engine lint, formatting and type checks. Run them separately during development with the command below.
 
 ```bash
-bun run check:pr
+npm run check:pr
 ```
 
-The private `packages/pr-engine` workspace and Pulse share a single Bun lockfile. Run `bun run build` at the repository root. Run `bun run test:pr` for the PR engine and approval reference suites. Run `bun run test:evals` for the offline scenarios.
+The private `packages/pr-engine` workspace and Pulse share a single root `package-lock.json`. Run `npm run build` at the repository root. Run `npm run test:pr` for the PR engine suite. Run `npm run test:evals` for the offline scenarios.
 
 ## Commit Conventions
 

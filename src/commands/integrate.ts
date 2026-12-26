@@ -51,7 +51,7 @@ export function resolvePulseCliPath(options?: ResolveCliOptions): string {
   for (const candidate of candidates) {
     if (existsSync(candidate)) return realpathSync(candidate);
   }
-  throw new Error("Pulse CLI entrypoint not found. Run 'bun run build:pulse' first.");
+  throw new Error("Pulse CLI entrypoint not found. Run 'npm run build:pulse' first.");
 }
 
 function validateCliCommand(command: string): void {
@@ -212,7 +212,7 @@ export async function runIntegrateCommand(opts: IntegrateOptions): Promise<numbe
 
   if (opts.command === undefined && cliPath.endsWith(".ts")) {
     console.error(
-      "pulse integrate: dist/cli.js is not built yet; emitted 'bun' for src/cli.ts. Run 'bun run build:pulse' for Node.js MCP support.",
+      "pulse integrate: dist/cli.js is not built yet; emitted 'bun' for src/cli.ts. Run 'npm run build:pulse' for Node.js MCP support.",
     );
   }
   printIntegrateText(opts.format, mcp, skill, builtin);

@@ -70,7 +70,7 @@ describe("GitHub verification workflow", () => {
       );
     const commands = steps.filter((step) => step.run !== undefined);
     expect(commands.map((step) => step.run)).toEqual([
-      "npm install --ignore-scripts --no-audit --no-fund",
+      "npm ci --ignore-scripts --no-audit --no-fund",
       ...expandedVerify,
     ]);
     for (const step of steps) {

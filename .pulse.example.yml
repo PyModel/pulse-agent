@@ -3,8 +3,8 @@
 # Place this file at the repository root as `.pulse.yml` or `.pulse.yaml`.
 
 # Default agent when `pulse run` is invoked.
-# Built-in presets: claude, codex, pi, opencode, omp, gemini
-# Or name a custom CLI agent defined under `agents:` below.
+# Built-in presets: claude, codex, pi, opencode, omp, gemini, agy, acp
+# Or name a custom CLI/ACP agent defined under `agents:` below.
 agent: claude
 
 # Optional custom CLI coding agent definitions.

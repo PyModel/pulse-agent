@@ -3,7 +3,6 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { runProcess } from "../core/executor.js";
 import { redact, stripTerminalControl } from "../util.js";
@@ -19,6 +18,7 @@ export const shepherdWorker = inDist
     : resolve(root, "dist/shepherd-worker.js");
 
 const MAX_STDERR_DIAGNOSTIC_CHARS = 500;
+const MAX_SESSION_LINE_BYTES = 16 * 1024 * 1024;
 const WORKER_QUERY_TIMEOUT_MS = 60_000;
 
 function formatStderrDiagnostic(stderr: string): string {
@@ -29,12 +29,19 @@ function formatStderrDiagnostic(stderr: string): string {
   return cleaned ? `: ${cleaned}` : "";
 }
 
-function killGroup(pid: number | undefined): void {
+function killGroup(proc: ChildProcess): void {
+  const pid = proc.pid;
   if (pid === undefined || pid <= 1) return;
   try {
     process.kill(-pid, "SIGKILL");
-  } catch {
-    // Already exited.
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ESRCH") {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
   }
 }
 
@@ -43,90 +50,131 @@ export interface ShepherdSession {
   close(): void;
 }
 
+interface ActiveWorker {
+  proc: ChildProcess;
+  dir: string;
+  stderrTail: string;
+}
+
 /**
- * Persistent session-scoped Shepherd worker: imports `pr-engine` once and retains isolated
- * conditional-REST ETag / GraphQL caches across poll ticks while keeping hard-abort cleanup.
+ * Persistent session-scoped Shepherd worker: imports `pr-engine` once across poll ticks
+ * to avoid per-tick Node boot and module import overhead while keeping hard-abort cleanup.
  */
 export function createShepherdSession(
   apiUrl: string,
   env: NodeJS.ProcessEnv = process.env,
   binary = "node",
 ): ShepherdSession {
-  let child: ChildProcess | null = null;
-  let isolatedDir: string | null = null;
+  let active: ActiveWorker | null = null;
   let nextId = 1;
   let closed = false;
-  let stderrTail = "";
   const pending = new Map<
     number,
     { resolve: (raw: string) => void; reject: (err: Error) => void }
   >();
 
-  const teardown = (reason?: Error) => {
-    const proc = child;
-    child = null;
-    if (proc) {
-      proc.stdin?.destroy();
-      killGroup(proc.pid);
+  const teardownInstance = (inst: ActiveWorker | null, reason?: Error) => {
+    if (!inst) return;
+    const isCurrent = active === inst;
+    if (isCurrent) active = null;
+    inst.proc.stdin?.destroy();
+    inst.proc.stdout?.destroy();
+    inst.proc.stderr?.destroy();
+    killGroup(inst.proc);
+    try {
+      rmSync(inst.dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup; directory may still be draining or already removed.
     }
-    if (isolatedDir) {
-      rmSync(isolatedDir, { recursive: true, force: true });
-      isolatedDir = null;
-    }
-    if (reason) {
+    if (isCurrent && reason) {
       for (const [, p] of pending) p.reject(reason);
       pending.clear();
     }
   };
 
-  const ensureStarted = () => {
-    if (child && !child.killed && child.exitCode === null) return child;
-    isolatedDir = mkdtempSync(join(realpathSync(tmpdir()), "pulse-shepherd-sess-"));
-    chmodSync(isolatedDir, 0o700);
-    stderrTail = "";
+  const ensureStarted = (): ActiveWorker => {
+    if (
+      active &&
+      !active.proc.killed &&
+      active.proc.exitCode === null &&
+      active.proc.signalCode === null
+    ) {
+      return active;
+    }
+    const dir = mkdtempSync(join(realpathSync(tmpdir()), "pulse-shepherd-sess-"));
+    chmodSync(dir, 0o700);
     const proc = spawn(binary, [shepherdWorker, "--session", apiUrl], {
-      cwd: isolatedDir,
+      cwd: dir,
       detached: true,
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...env, TMPDIR: isolatedDir, TEMP: isolatedDir, TMP: isolatedDir },
+      env: { ...env, TMPDIR: dir, TEMP: dir, TMP: dir },
     });
-    child = proc;
+    const inst: ActiveWorker = { proc, dir, stderrTail: "" };
+    active = inst;
+
+    proc.stdin?.on("error", (err) => {
+      teardownInstance(inst, err);
+    });
     proc.stderr?.on("data", (chunk: Buffer) => {
-      if (stderrTail.length < 4096) stderrTail += chunk.toString("utf8");
+      if (inst.stderrTail.length < 4096) inst.stderrTail += chunk.toString("utf8");
     });
-    const rl = createInterface({ input: proc.stdout! });
-    rl.on("line", (line) => {
-      if (!line.trim()) return;
-      try {
-        const msg = JSON.parse(line) as { id?: number; payload?: string };
-        const id = msg.id ?? 0;
-        const entry = pending.get(id);
-        if (!entry) return;
-        pending.delete(id);
-        if (typeof msg.payload === "string") entry.resolve(msg.payload);
-        else entry.reject(new Error("Invalid Shepherd session frame"));
-      } catch {
-        // Non-protocol output triggers close error when worker exits.
+
+    let lineBuf = "";
+    proc.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+      if (active !== inst) return;
+      lineBuf += chunk;
+      let start = 0;
+      let nl = lineBuf.indexOf("\n", start);
+      while (nl >= 0) {
+        const line = lineBuf.slice(start, nl);
+        start = nl + 1;
+        if (Buffer.byteLength(line) > MAX_SESSION_LINE_BYTES) {
+          lineBuf = "";
+          teardownInstance(inst, new Error("Shepherd session response exceeded size limit"));
+          return;
+        }
+        if (line.trim()) {
+          try {
+            const msg = JSON.parse(line) as { id?: number; payload?: string };
+            const id = msg.id ?? 0;
+            const entry = pending.get(id);
+            if (entry) {
+              pending.delete(id);
+              if (typeof msg.payload === "string") entry.resolve(msg.payload);
+              else entry.reject(new Error("Invalid Shepherd session frame"));
+            }
+          } catch {
+            // Non-protocol output triggers close error when worker exits.
+          }
+        }
+        nl = lineBuf.indexOf("\n", start);
+      }
+      if (start > 0) lineBuf = lineBuf.slice(start);
+      if (Buffer.byteLength(lineBuf) > MAX_SESSION_LINE_BYTES) {
+        lineBuf = "";
+        teardownInstance(inst, new Error("Shepherd session response exceeded size limit"));
       }
     });
+
     proc.on("error", (err) => {
-      rl.close();
-      teardown(err);
+      teardownInstance(inst, err);
     });
     proc.on("close", (code) => {
-      rl.close();
-      teardown(
-        new Error(`${binary} session exited (${code ?? -1})${formatStderrDiagnostic(stderrTail)}`),
+      teardownInstance(
+        inst,
+        new Error(
+          `${binary} session exited (${code ?? -1})${formatStderrDiagnostic(inst.stderrTail)}`,
+        ),
       );
     });
-    return proc;
+    return inst;
   };
 
   return {
     async query(prRef: string, signal: AbortSignal): Promise<string> {
       signal.throwIfAborted();
       if (closed) throw new Error("Shepherd session closed");
-      const proc = ensureStarted();
+      const inst = ensureStarted();
       const id = nextId++;
       return new Promise<string>((resolveQuery, rejectQuery) => {
         const done = (fn: () => void) => {
@@ -138,24 +186,38 @@ export function createShepherdSession(
         const onAbort = () => {
           const reason =
             signal.reason instanceof Error ? signal.reason : new Error("Shepherd session aborted");
-          teardown(reason);
+          teardownInstance(inst, reason);
           done(() => rejectQuery(reason));
         };
         const timer = setTimeout(() => {
-          teardown(new Error(`${binary} timed out`));
-          done(() => rejectQuery(new Error(`${binary} timed out`)));
+          const err = new Error(`${binary} timed out`);
+          teardownInstance(inst, err);
+          done(() => rejectQuery(err));
         }, WORKER_QUERY_TIMEOUT_MS);
         signal.addEventListener("abort", onAbort, { once: true });
         pending.set(id, {
           resolve: (raw) => done(() => resolveQuery(raw)),
           reject: (err) => done(() => rejectQuery(err)),
         });
-        proc.stdin?.write(`${JSON.stringify({ id, pr: prRef })}\n`);
+        const stdin = inst.proc.stdin;
+        if (!stdin || stdin.destroyed || stdin.writableEnded || !stdin.writable) {
+          const err = new Error("Shepherd session stdin closed");
+          teardownInstance(inst, err);
+          done(() => rejectQuery(err));
+          return;
+        }
+        try {
+          stdin.write(`${JSON.stringify({ id, pr: prRef })}\n`);
+        } catch (err) {
+          const writeErr = err instanceof Error ? err : new Error(String(err));
+          teardownInstance(inst, writeErr);
+          done(() => rejectQuery(writeErr));
+        }
       });
     },
     close() {
       closed = true;
-      teardown(new Error("Shepherd session closed"));
+      teardownInstance(active, new Error("Shepherd session closed"));
     },
   };
 }
