@@ -15,6 +15,33 @@ afterEach(() => world.close());
 const failing = () => world.change((_, pr) => (pr.checks = [checkRun("unit", 11, "FAILURE")]));
 
 describe("testing before a push", () => {
+  it.each(["", "  verify: []\n", '  setup: ["touch prepared"]\n'])(
+    "refuses to start a repair without verification (%j)",
+    (settings) => {
+      failing();
+      world.config(settings);
+      world.agent('fs.writeFileSync("other.txt", "new"); report("fixed");');
+      const before = world.head();
+      const { first, status } = world.run();
+      expect(world.head()).toBe(before);
+      expect(world.prompts()).toEqual([]);
+      expect(status).toBe(1);
+      expect(first.detail).toContain("steward.verify");
+      expect(world.run("--dry-run").first.detail).toContain("steward.verify");
+      expect(world.state.calls).toEqual([]);
+    },
+  );
+
+  it.each(["   ", "# check this later"])("rejects empty command %j", (command) => {
+    failing();
+    world.config(`  verify: ["${command}"]\n`);
+    const result = world.run();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("Invalid steward setting verify");
+    expect(world.prompts()).toEqual([]);
+    expect(world.state.calls).toEqual([]);
+  });
+
   it("shows the agent the failure, tries once more and pushes one clean commit", () => {
     failing();
     world.config(
@@ -28,6 +55,13 @@ describe("testing before a push", () => {
     expect(world.prompts()[1]).toContain("Your previous attempt failed");
     expect(world.remote("rev-parse", "feature~1")).toBe(before);
     expect(world.remote("diff", "--name-only", before, "feature")).toBe("app.txt");
+  });
+
+  it("verifies a clean checkout without files the worker left in .git", () => {
+    failing();
+    world.agent(`fs.writeFileSync(".git/worker", "marker"); ${FIX}`);
+    world.config('  verify: ["test ! -f .git/worker && grep -q fixed app.txt"]\n');
+    expect(world.run().first.status).toBe("pushed");
   });
 
   it("pushes nothing when the tests still fail", () => {

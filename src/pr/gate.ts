@@ -37,6 +37,17 @@ export async function checkGate(
   const raw = options?.root
     ? readContainedRepoFile(options.root, path, DEFAULT_MAX_TEXT_BYTES)
     : readBoundedFile(resolve(path), DEFAULT_MAX_TEXT_BYTES);
+  return checkLiveInput(target, head, raw, signal, options);
+}
+
+export async function checkLiveInput(
+  target: Target,
+  head: string,
+  raw: string,
+  signal: AbortSignal,
+  options?: CheckGateOptions,
+): Promise<Gate> {
+  signal.throwIfAborted();
   let data: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(raw);

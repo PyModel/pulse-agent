@@ -39,6 +39,7 @@ for (const path of [
   "dist/shepherd-worker.js",
   "docs/consolidation.md",
   "docs/steward.md",
+  "docs/follow.md",
   "docs/policy/README.md",
   "examples/gate-input.example.json",
   "skills/pulse/SKILL.md",
@@ -77,6 +78,7 @@ if (
 ) {
   throw new Error("Pulse did not forward the engine arguments");
 }
+if (!cli("follow", "--help").includes("--expect-head")) throw new Error("Missing follow command");
 const listed = JSON.parse(cli("engine", "playbook", "--format", "json")).playbooks;
 if (listed.length !== playbooks.length || !listed.includes("CI failure triage")) {
   throw new Error("The PR playbook catalog is incomplete");

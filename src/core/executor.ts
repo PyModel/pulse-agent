@@ -85,8 +85,8 @@ function trimTailBytes(text: string, maxBytes: number): string {
   return buf.subarray(start).toString("utf8");
 }
 
-function buildJobEnv(job: CIJob): NodeJS.ProcessEnv {
-  const env = gitWorktreeEnv();
+function buildJobEnv(job: CIJob, base?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = base ? { ...base } : gitWorktreeEnv();
   env.CI = "true";
   if (job.env) {
     for (const [key, value] of Object.entries(job.env)) {
@@ -373,6 +373,7 @@ export class LocalExecutor {
   constructor(
     public repoRoot: string,
     public timeoutSeconds = 300,
+    private readonly baseEnvironment?: NodeJS.ProcessEnv,
   ) {
     validateTimeout(timeoutSeconds * 1000);
   }
@@ -432,7 +433,7 @@ export class LocalExecutor {
         ? Math.min(this.timeoutSeconds, job.timeoutSeconds)
         : this.timeoutSeconds;
     const deadline = start + effectiveTimeoutSeconds * 1000;
-    const env = buildJobEnv(job);
+    const env = buildJobEnv(job, this.baseEnvironment);
     let log = "";
     let logBytes = 0;
 

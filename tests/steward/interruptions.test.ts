@@ -9,6 +9,9 @@ const FIX = `fs.writeFileSync("app.txt", "fixed\\n"); report("fixed");`;
 let world: World;
 beforeEach(() => {
   world = new World();
+  world.config(
+    '  verify: ["grep -q fixed app.txt || grep -q again app.txt"]\n  reply_and_resolve: true\n',
+  );
   world.agent(FIX);
 });
 afterEach(() => world.close());
@@ -16,6 +19,24 @@ afterEach(() => world.close());
 const failing = () => world.change((_, pr) => (pr.checks = [checkRun("unit", 11, "FAILURE")]));
 
 describe("interruptions", () => {
+  it("leaves the thread open after a later commit undoes the verified fix", () => {
+    world.config('  verify: ["grep -q fixed app.txt"]\n  reply_and_resolve: true\n');
+    world.change((state, pr) => {
+      state.refuse = "resolve T1";
+      pr.threads = [thread("T1", [[person("bob"), "Fix app.txt"]])];
+    });
+    expect(world.run().first.status).toBe("pushed");
+    expect(world.state.prs[1].threads[0].isResolved).toBe(false);
+    world.git("pull", "--quiet", "--ff-only", "origin", "feature");
+    const undo = world.commit("feature", { "app.txt": "broken\n" });
+    world.change((state) => (state.refuse = ""));
+    const result = world.run();
+    expect(world.head()).toBe(undo);
+    expect(world.state.prs[1].threads[0].isResolved).toBe(false);
+    expect(result.first.status).not.toBe("answered");
+    expect(world.prompts()).toHaveLength(1);
+  });
+
   it("never overwrites a push that lands during the work, and tries again after it", () => {
     world.say("bob", "/steward Rename it");
     world.agent(`${FIX}
@@ -133,6 +154,22 @@ describe("interruptions", () => {
     expect(world.run().first.status).toBe("pushed");
     expect(world.prompts()[1]).toContain("And test it");
     expect(world.state.prs[1].threads[0].isResolved).toBe(true);
+  });
+
+  it("drops a refused rerun when the job already passed", () => {
+    failing();
+    world.change((state) => (state.refuse = "POST actions/runs"));
+    world.agent(`report("rerun", "The runner was lost.");`);
+    expect(world.run().first.status).toBe("failed");
+    world.change((state, pr) => {
+      state.refuse = "";
+      state.calls = [];
+      pr.checks = [checkRun("unit", 12, "SUCCESS")];
+    });
+    expect(world.run().first.status).toBe("failed");
+    expect(world.state.calls).not.toContain("POST actions/runs/1/rerun-failed-jobs");
+    expect(world.run().first.status).toBe("watching");
+    expect(world.prompts()).toHaveLength(1);
   });
 
   it("sends a refused rerun again without another agent round", () => {

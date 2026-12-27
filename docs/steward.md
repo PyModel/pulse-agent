@@ -1,6 +1,6 @@
 # Look after open pull requests
 
-`pulse steward` keeps open pull requests ready for review. It fixes failing checks, resolves merge conflicts, and handles review comments. It pushes each fix as a normal commit. People still approve and merge.
+`pulse steward` keeps open pull requests ready for review. It fixes failing checks, resolves merge conflicts, and handles review comments. It pushes verified changes as normal commits. This command never approves or merges a pull request.
 
 ```sh
 pulse steward owner/repository --dry-run          # show the work and change nothing
@@ -41,7 +41,7 @@ steward:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `start` | `manual` | `off`, `manual` (only when asked), `on` (every eligible pull request), or `on-with-drafts` |
-| `verify` | none | Commands that must pass before a push. After a failure the agent gets one more attempt |
+| `verify` | none | Required for repairs. Every command must pass on the candidate commit. The agent can try one more time after a failure |
 | `setup` | none | Commands that run before `verify` |
 | `regenerate` | none | The command that rebuilds a generated file after a conflict |
 | `authors`, `exclude_authors` | everyone, nobody | Whose pull requests it works on |
@@ -52,11 +52,13 @@ steward:
 | `checks` | `true` | Fix failing checks |
 | `bot_findings` | `true` | Handle review comments from bots, and their reviews that request changes |
 | `reviewer_comments` | `true` | Handle review comments from people with write access |
-| `reply_and_resolve` | `true` | Reply in review threads, and resolve the ones it fixed |
+| `reply_and_resolve` | `false` | Opt in to thread replies and resolution of findings on files changed by a verified fix |
 | `update_branch` | `conflicts` | Merge the base branch on `conflicts`, also when `behind`, or `never`. GitHub reports a branch as behind only if branch rules require it to be up to date |
 | `mute` | `false` | Always hide progress comments, whatever `/steward unmute` says |
 
 Steward also gives the agent `AGENTS.md`, `CLAUDE.md`, and `.claude/skills/steward/SKILL.md` from the default branch. A `steward:` block in the front matter of that skill file works too. `.pulse.yml` wins when both set the same key.
+
+Set at least one meaningful `steward.verify` command before first use or upgrade. Setup alone cannot authorize a repair. When work is available, a missing or empty verification plan fails even in `--dry-run`. Steward checks a clean checkout of the candidate. Choose commands that test the reported failure and the relevant suite. Passing these commands only proves what they test.
 
 Only agents that report their cost count towards `max_usd_per_pr`, such as `claude`. For the others, rely on `max_rounds_per_pr`. A round that has started always finishes, so the final cost can pass the limit.
 
@@ -64,15 +66,21 @@ Only agents that report their cost count towards `max_usd_per_pr`, such as `clau
 
 - **Failing check:** it reads the log and fixes code that the pull request touches. A failure that looks random is run again once for each commit.
 - **Conflict:** it merges the base branch and resolves the conflicts. It never pushes leftover conflict markers.
-- **Small review comment:** it makes the change, replies with the commit, and resolves the thread.
-- **Large or design comment:** it replies and leaves the thread open for you.
+- For a small review request, it can change the code. By default it leaves review threads open without a reply.
+- With `reply_and_resolve: true`, it can reply and resolve a finding after a verified push that changed the reviewed file. It leaves design questions open.
 - **Anything else:** it says that a person is needed. It leaves that problem alone until someone comments `/steward`. If the agent itself crashes, the next look tries again, within `max_rounds_per_pr`.
 
 It waits until all checks finish before it works on a failure. If GitHub refuses a reply or a rerun, it sends only that again, up to five times. It never forces a push. If somebody pushes during the work, it throws its own work away and starts from the new commit.
 
+Before sending a reply and again before resolving a thread, Steward checks the current head and base commits, settings, permissions, stop requests and conversation. It applies the same checks on retries. It discards stale requests and legacy replies without evidence. Inspect the thread and request fresh work with `/steward` if needed.
+
+GitHub cannot atomically compare those inputs when it resolves a thread. A reviewer or a push can still arrive between the final read and the mutation. Leave resolution off when that race is unacceptable.
+
 ## Run it in GitHub Actions
 
-Create a GitHub App with write access to actions, contents, issues, and pull requests, and read access to checks and commit statuses. Pushes with the built-in `GITHUB_TOKEN` do not start other workflows, so checks would not run on the fixes.
+For unattended CI, use a dedicated GitHub App installation token scoped to this repository. Grant write access to Actions, contents, issues and pull requests, plus read access to checks and commit statuses.
+
+GitHub [suppresses recursive `push` workflows](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) when a workflow uses `GITHUB_TOKEN`. The `pull_request` events `opened`, `synchronize` and `reopened` can create runs that [require approval by someone with write access](https://github.blog/changelog/2026-06-11-bot-created-pull-requests-can-run-workflows-if-approved/). For any token, confirm that required jobs actually ran and passed on the new commit before merging.
 
 ```yaml
 name: Steward
@@ -123,7 +131,7 @@ Each line describes one pull request. `--output ndjson` prints the same as JSON.
 | `watching` | Nothing to do |
 | `waiting` | Checks are running, the run reached `--max-usd`, or the pull request changed during the work |
 | `planned` | The work that `--dry-run` found |
-| `pushed` | Pushed a fix |
+| `pushed` | Git accepted the verified commit. This status gives no evidence that CI started or passed |
 | `answered` | Replied or reran a job without a commit |
 | `failed` | The work or a GitHub request failed. Without `--watch`, the exit code is `1` |
 | `stopped` | Stopped by a person, a limit, or a closed pull request |

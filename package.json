@@ -51,6 +51,7 @@
     "skills/pulse",
     "docs/consolidation.md",
     "docs/steward.md",
+    "docs/follow.md",
     ".pulse.example.yml",
     "CONTRIBUTING.md",
     "packages/pr-engine/README.md",

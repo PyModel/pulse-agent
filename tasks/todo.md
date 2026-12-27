@@ -323,3 +323,16 @@ Authorized actions: repair `B-pulse-streamline-1` items `S1`-`S9` (Option A, ski
 - PASS `npm run verify` (1m11s, Node v24.24.0 / npm 11.21.3): 0 oxlint warnings/errors, 100 files formatted, `tsc` typecheck clean, 40/40 Pulse test files (817/817 tests), 1,000 cancelled trees / 2,000 terminated PIDs (2,362 ms), 1,365 packaged files verified, PR evals bench gate 85/85 accepted (0 pending), `check:pr` clean, `test:pr` 966 passed / 3 skipped (11,400 passed / 26 skipped on case-insensitive APFS).
 - PASS `npm run knip` (0 issues across `.` and `packages/pr-engine`), `GITHUB_ACTIONS=true npm run test` (40/40, 817/817), `node dist/cli.js doctor --output json` (`ok: true`), `node dist/cli.js run --dry-run --output json` (1 runnable job `verify`), and `git diff --check`.
 - Coverage gaps: no case-sensitive local volume (26 APFS skips, covered by hosted Ubuntu CI), no local `actionlint`, no live model calls or PR mutations.
+
+## Autonomous PR loop
+
+Use 43579f0 as the verification baseline. See [the design and source review](../docs/research/pulse-verification-plan.md) and [the operator guide](../docs/follow.md). Keep write permissions explicit and local to one PR.
+
+- [x] Bind a single loop to one trusted PR, head, base, independent evidence producer and explicit grants.
+- [x] Reproduce scoped failures and verify each candidate before normal push. Retire stale evidence after a push.
+- [x] Bind Steward retries to current conversation and revision. Block empty verification.
+- [x] Use the live Pulse gate between matching observations. Submit only on strict protections or verified queue rules.
+- [x] Persist intent before writing. Confirm remote outcomes without replay. Test cancellation and recovery.
+- [x] Check current GitHub guidance, exercise local suites and validate read-only behavior on a closed GitHub PR.
+
+The verification report on the implementation PR tracks the final candidate and hosted checks. A controlled live write pilot requires a trusted policy producer, enforced strict protection or queue rules, and an authorized target. No merge, release or rule change is part of this implementation.

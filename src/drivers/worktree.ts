@@ -141,7 +141,7 @@ function hasSymlinkedParent(root: string, segments: readonly string[]): boolean 
   });
 }
 
-function isProtectedDestination(segments: readonly string[]): boolean {
+export function isProtectedDestination(segments: readonly string[]): boolean {
   const lower = segments.map((segment) => segment.toLowerCase());
   return (
     PROTECTED_TOP_DIRS.has(lower[0] ?? "") ||

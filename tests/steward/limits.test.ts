@@ -15,7 +15,9 @@ const failing = () => world.change((_, pr) => (pr.checks = [checkRun("unit", 11,
 describe("limits", () => {
   it("stops at the spending limit and starts fresh when asked", () => {
     failing();
-    world.config("  max_usd_per_pr: 1\n");
+    world.config(
+      '  max_usd_per_pr: 1\n  verify: ["grep -q fixed app.txt || grep -q again app.txt"]\n',
+    );
     expect(world.run().first.status).toBe("pushed");
     world.change((_, pr) => (pr.checks = [checkRun("unit", 12, "FAILURE")]));
     expect(world.run().first).toMatchObject({ status: "stopped" });
@@ -89,6 +91,7 @@ describe("limits", () => {
 
   it("waits until GitHub knows whether there is a conflict", () => {
     world.onMain({ "new.txt": "new\n" });
+    world.config('  verify: ["grep -qx new new.txt"]\n');
     world.change((state, pr) => {
       state.unknownReads = 1;
       pr.mergeable = "CONFLICTING";
