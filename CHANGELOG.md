@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/PyModel/pulse-agent/compare/v0.3.0...v0.4.0) (2026-12-27)
+
+
+### Added
+
+* follow one PR through verified repairs and safe landing ([@elkaix](https://github.com/elkaix)) ([99fe21c](https://github.com/PyModel/pulse-agent/commit/99fe21c4deeb0eea9ef206ab8ab4b3db60174cd2))
+
+
+### Documentation
+
+* require Conventional Commit PR titles in AGENTS.md ([#12](https://github.com/PyModel/pulse-agent/issues/12)) ([@elkaix](https://github.com/elkaix)) ([174bf1a](https://github.com/PyModel/pulse-agent/commit/174bf1a9fd06a85baa16bee26d1df3ff382302de))
+
 ## [0.3.0](https://github.com/PyModel/pulse-agent/compare/v0.2.0...v0.3.0) (2026-12-27)
 
 
