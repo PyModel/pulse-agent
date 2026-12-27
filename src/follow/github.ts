@@ -167,20 +167,59 @@ export async function guard(
   if (running) throw new WorkflowPending("Waiting for failed workflow to finish");
 }
 
+const pushRuns = z.object({
+  total_count: z.number().int().nonnegative(),
+  workflow_runs: z.array(
+    workflow
+      .pick({ check_suite_id: true, head_sha: true, head_branch: true, head_repository: true })
+      .extend({
+        event: z.string(),
+        status: z.string(),
+        conclusion: z.string().nullable(),
+      }),
+  ),
+});
+
 export async function postMerge(plan: FollowPlan, sha: string, signal: AbortSignal) {
   if (!plan.postMergeChecks.length) return "not_requested";
   const runs = await checkRuns(plan, sha, signal);
+  // A merge group and a base push can run the same job on exactly the same SHA.
+  const query = new URLSearchParams({
+    event: "push",
+    branch: plan.base,
+    head_sha: sha,
+    per_page: "100",
+  });
+  const page = pushRuns.parse(await api(`repos/${plan.repo}/actions/runs?${query}`, signal));
+  if (page.total_count !== page.workflow_runs.length)
+    throw new Error("Incomplete push workflow evidence");
+  const target = new Map<number, (typeof page.workflow_runs)[number]>();
+  for (const run of page.workflow_runs) {
+    if (
+      run.event !== "push" ||
+      run.head_sha !== sha ||
+      run.head_branch !== plan.base ||
+      run.head_repository.id !== plan.repositoryId
+    )
+      continue;
+    if (target.has(run.check_suite_id)) throw new Error("Ambiguous push workflow");
+    target.set(run.check_suite_id, run);
+  }
   let waiting = false;
   for (const name of plan.postMergeChecks) {
-    const checks = runs.filter((c) => c.name === name);
+    const checks = runs.filter(
+      (c) => c.name === name && c.check_suite && target.has(c.check_suite.id),
+    );
     const current = checks[0];
     if (
       checks.length > 1 ||
       (current && current.app.id !== plan.checks.find((c) => c.name === name)?.appId)
     )
       return "failed";
-    if (!current || current.status !== "completed") waiting = true;
-    else if (current.conclusion !== "success") return "failed";
+    const parent = current?.check_suite && target.get(current.check_suite.id);
+    if (!current || current.status !== "completed" || parent?.status !== "completed")
+      waiting = true;
+    else if (current.conclusion !== "success" || parent.conclusion !== "success") return "failed";
   }
   return waiting ? "pending" : "passed";
 }

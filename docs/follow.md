@@ -69,7 +69,7 @@ Pulse provides the adapters and policy evaluator. The operator supplies the inde
 
 ## Results and recovery
 
-Exit zero means `ready` without a merge grant or `merged` after remote confirmation. The latter requires the actual merged commit on the target branch. GitHub enforces queue checks on its temporary merge group. Pulse does not count enqueueing as a merge. Optional `postMergeChecks` use names from the plan and run against the merged SHA. A failure reports `post_merge_failed` and the SHA. The merge already happened. Pulse never attempts a rollback.
+Exit zero means `ready` without a merge grant or `merged` after remote confirmation. The latter requires the actual merged commit on the target branch. GitHub enforces queue checks on its temporary merge group. Pulse does not count enqueueing as a merge. Optional `postMergeChecks` use names from the plan. They require GitHub Actions checks from a `push` workflow on the target branch at the merged SHA. A passing merge group at that same SHA cannot satisfy them. A failure reports `post_merge_failed` and the SHA. The merge already happened. Pulse never attempts a rollback.
 
 Treat other outcomes as incomplete. Investigate the final detail, head, number of rounds, pending action and merged SHA. For changed reviews or an unmapped failure, fix the blocker outside the loop. Pulse does not post, approve or resolve threads. It blocks incomplete check pages, ambiguous sources, skipped, cancelled or neutral checks. Large PRs with more than 100 current check runs or incomplete review evidence can require manual handling.
 

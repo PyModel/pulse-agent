@@ -230,6 +230,38 @@ describe("follow guard", () => {
 
 describe("post-merge verification", () => {
   const completed = { ...check, head_sha: merged };
+  const targetRun = {
+    ...workflow,
+    head_sha: merged,
+    head_branch: "main",
+    event: "push",
+    conclusion: "success",
+  };
+  const pushed = { total_count: 1, workflow_runs: [targetRun] };
+  const queueCheck = { ...completed, check_suite: { id: 999 } };
+  it("waits for a target push even if the queue has already passed the exact SHA", async () => {
+    reply(runs(queueCheck), { total_count: 0, workflow_runs: [] });
+    await expect(postMerge(plan, merged, signal)).resolves.toBe("pending");
+  });
+  it("excludes merge-group checks before detecting duplicate names", async () => {
+    reply(runs(queueCheck, completed), pushed);
+    await expect(postMerge(plan, merged, signal)).resolves.toBe("passed");
+  });
+  it.each([
+    { event: "merge_group" },
+    { head_branch: "release" },
+    { head_repository: { id: 22 } },
+    { head_sha: head },
+    { check_suite_id: 888 },
+  ])("never credits a push with the wrong target %#", async (change) => {
+    reply(runs(completed), { total_count: 1, workflow_runs: [{ ...targetRun, ...change }] });
+    await expect(postMerge(plan, merged, signal)).resolves.toBe("pending");
+  });
+  it("rejects a partial list of push workflows", async () => {
+    reply(runs(completed), { ...pushed, total_count: 101 });
+    await expect(postMerge(plan, merged, signal)).rejects.toThrow("Incomplete");
+  });
+
   it("rejects an unmapped post-merge check before following the PR", () => {
     expect(planSchema.safeParse({ ...plan, postMergeChecks: ["Unknown"] }).success).toBe(false);
   });
@@ -248,7 +280,7 @@ describe("post-merge verification", () => {
     [runs({ ...completed, conclusion: "cancelled" }), "failed"],
     [runs({ ...completed, conclusion: "skipped" }), "failed"],
   ] as const)("uses the merged commit and pinned app %#", async (result, status) => {
-    reply(result);
+    reply(result, pushed);
     await expect(postMerge(plan, merged, signal)).resolves.toBe(status);
     expect(execute.mock.calls[0]![1][3]).toBe(
       `repos/owner/demo/commits/${merged}/check-runs?filter=latest&per_page=100`,

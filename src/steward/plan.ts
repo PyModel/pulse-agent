@@ -237,6 +237,10 @@ export function rerunRevision(pr: PullRequest, config: StewardConfig, run: numbe
   return revision(pr, config, [run, jobs]);
 }
 
+export function trustedComments(comments: Comment[], writers: ReadonlySet<string>) {
+  return comments.filter(({ author }) => isBot(author) || writers.has(author?.login ?? ""));
+}
+
 /** Keep a digest rather than copying reviewer text into the public record. */
 export function reviewRevision(
   pr: PullRequest,
@@ -261,9 +265,7 @@ function feedbackItems(
 ): Item[] {
   const threads = pr.reviewThreads.nodes.flatMap((thread): Item[] => {
     // Text from people without write access never reaches the agent, and cannot hide a request.
-    const trusted = thread.comments.nodes.filter(
-      ({ author }) => isBot(author) || writers.has(author?.login ?? ""),
-    );
+    const trusted = trustedComments(thread.comments.nodes, writers);
     const last = trusted.at(-1);
     if (thread.isResolved || !last || own(last) || !wanted(last.author, config, writers)) return [];
     const text = trusted.map((entry) => `${loginOf(entry.author)}: ${entry.body}`).join("\n\n");
@@ -276,7 +278,7 @@ function feedbackItems(
         text,
         thread: thread.id,
         comments: thread.comments.nodes.length,
-        revision: reviewRevision(pr, config, thread, thread.comments.nodes, writers),
+        revision: reviewRevision(pr, config, thread, trusted, writers),
       },
     ];
   });

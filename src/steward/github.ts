@@ -41,6 +41,8 @@ const pullRequest = z.object({
   body: z.string(),
   state: z.enum(["OPEN", "CLOSED", "MERGED"]),
   isDraft: z.boolean(),
+  viewerCanEditFiles: z.boolean(),
+  viewerCanLabel: z.boolean(),
   isCrossRepository: z.boolean(),
   mergeable: z.enum(["MERGEABLE", "CONFLICTING", "UNKNOWN"]),
   mergeStateStatus: z.string(),
@@ -63,6 +65,8 @@ const pullRequest = z.object({
       z.object({
         id: z.string(),
         isResolved: z.boolean(),
+        viewerCanReply: z.boolean(),
+        viewerCanResolve: z.boolean(),
         path: z.string(),
         line: z.number().nullable(),
         comments: commentPage,
@@ -93,7 +97,8 @@ export type Comment = z.infer<typeof comment>;
 export interface Viewer {
   login: string;
   email: string;
-  canWrite: boolean;
+  /** GitHub Apps have no repository role. Require explicit capabilities on the current PR. */
+  canWrite: boolean | null;
 }
 
 const COMMENT = "id databaseId body author{__typename login}";
@@ -101,6 +106,7 @@ const PULL_REQUEST = `query($owner:String!,$name:String!,$number:Int!,$after:Str
   $reviews:String,$threads:String){
   repository(owner:$owner,name:$name){pullRequest(number:$number){
     id number title body state isDraft isCrossRepository mergeable mergeStateStatus
+    viewerCanEditFiles viewerCanLabel
     headRefName headRefOid baseRefName baseRef{target{oid}} autoMergeRequest{enabledAt}
     author{__typename login} labels(first:100){nodes{name}} files(first:100){nodes{path}}
     timelineItems(itemTypes:[LABELED_EVENT],last:50){
@@ -108,7 +114,7 @@ const PULL_REQUEST = `query($owner:String!,$name:String!,$number:Int!,$after:Str
     comments(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{${COMMENT}}}
     reviews(first:100,after:$reviews){pageInfo{hasNextPage endCursor} nodes{${COMMENT} state}}
     reviewThreads(first:100,after:$threads){pageInfo{hasNextPage endCursor}
-      nodes{id isResolved path line
+      nodes{id isResolved viewerCanReply viewerCanResolve path line
         comments(first:50){pageInfo{hasNextPage endCursor} nodes{${COMMENT}}}}}
     commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100,after:$checks){
       pageInfo{hasNextPage endCursor}
@@ -196,7 +202,10 @@ export class GitHub {
       viewer: {
         login,
         email: `${databaseId}+${login}@users.noreply.${this.host}`,
-        canWrite: ["WRITE", "MAINTAIN", "ADMIN"].includes(repository.viewerPermission),
+        canWrite:
+          repository.viewerPermission === null
+            ? null
+            : ["WRITE", "MAINTAIN", "ADMIN"].includes(repository.viewerPermission),
       },
       defaultBranch: repository.defaultBranchRef.name,
       files: {

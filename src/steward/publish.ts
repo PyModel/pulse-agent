@@ -16,6 +16,7 @@ import {
   rerunId,
   rerunRevision,
   reviewRevision,
+  trustedComments,
 } from "./plan.js";
 
 const MAX_TRIES = 5;
@@ -45,7 +46,7 @@ async function writeTarget(
   head = pr.headRefOid,
 ): Promise<PullRequest> {
   const current = await github.repository();
-  if (current.viewer.login !== viewer.login || !current.viewer.canWrite)
+  if (current.viewer.login !== viewer.login || current.viewer.canWrite === false)
     throw new Changed("The publisher changed or lost write access");
   if (
     current.defaultBranch !== defaultBranch ||
@@ -53,6 +54,8 @@ async function writeTarget(
   )
     throw new Changed("Steward settings changed");
   const now = await github.pullRequest(pr.number);
+  if (current.viewer.canWrite === null && !(now.viewerCanEditFiles && now.viewerCanLabel))
+    throw new Changed("GitHub did not confirm App write capabilities for this pull request");
   if (now.state !== "OPEN") throw new Changed("The pull request is closed");
   if (now.id !== pr.id || now.headRefName !== pr.headRefName || now.headRefOid !== head)
     throw new Changed("Someone pushed in the meantime");
@@ -113,7 +116,8 @@ async function sendReply(
     const writers = new Set<string>();
     for (const login of people)
       if (await github.canWrite(login, { fresh: true })) writers.add(login);
-    const revision = reviewRevision(now, config, thread, comments.slice(0, seen), writers);
+    const trusted = trustedComments(comments.slice(0, seen), writers);
+    const revision = reviewRevision(now, config, thread, trusted, writers);
     if (revision !== evidence?.revision) throw new Changed("The review or its permissions changed");
 
     let answered = false;
@@ -128,6 +132,8 @@ async function sendReply(
         throw new Changed("The conversation changed");
     }
     if (item.replyId && !answered) throw new Changed("The reply disappeared");
+    if (!answered && !thread.viewerCanReply) throw new Changed("Cannot reply to this thread");
+    if (item.resolve && !thread.viewerCanResolve) throw new Changed("Cannot resolve this thread");
     return answered ? "answered" : "open";
   }
 

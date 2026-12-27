@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { World, person, thread } from "./world.js";
+import { World, checkRun, person, thread } from "./world.js";
 
 let world: World;
 beforeEach(() => {
@@ -99,4 +99,96 @@ describe("publishing verified review replies", () => {
     expect(world.state.prs[1].threads[0].isResolved).toBe(false);
     expect(world.prompts()).toHaveLength(1);
   });
+});
+
+describe("publisher permissions", () => {
+  beforeEach(() =>
+    world.change((state) => {
+      state.viewer = "keeper[bot]";
+      state.permissions[state.viewer] = null;
+    }),
+  );
+
+  it("uses explicit PR capabilities for a GitHub App without a repository role", () => {
+    expect(world.run().first.status).toBe("pushed");
+    expect(threadCalls()).toEqual(["reply T1", "resolve T1"]);
+    expect(world.run().first.status).toBe("watching");
+  });
+
+  it("lets a GitHub App with fresh write capabilities request a rerun", () => {
+    world.change((_, pr) => {
+      pr.threads = [];
+      pr.checks = [checkRun("unit", 11, "FAILURE")];
+    });
+    world.agent(`report("rerun", "The runner was lost.");`);
+    expect(world.run().first.status).toBe("answered");
+    expect(world.state.calls).toContain("POST actions/runs/1/rerun-failed-jobs");
+  });
+
+  it.each(["viewerCanEditFiles", "viewerCanLabel"])(
+    "stops a push if %s is revoked during repair",
+    (field) => {
+      const before = world.head();
+      world.agent(`fs.writeFileSync("app.txt", "fixed"); report("fixed");
+      const s = JSON.parse(fs.readFileSync(root + "/state.json"));
+      s.prs[1].${field} = false;
+      fs.writeFileSync(root + "/state.json", JSON.stringify(s));`);
+      expect(world.run().first.status).toBe("waiting");
+      expect(world.head()).toBe(before);
+      expect(threadCalls()).toEqual([]);
+    },
+  );
+
+  it("refuses an absent role even when PR capabilities are present", () => {
+    world.change((state) => delete state.permissions[state.viewer]);
+    const before = world.head();
+    expect(world.run().first.status).toBe("waiting");
+    expect(world.head()).toBe(before);
+    expect(threadCalls()).toEqual([]);
+  });
+
+  it("requires fresh permission before resolving a thread on retry", () => {
+    world.change((state) => (state.refuse = "resolve T1"));
+    expect(world.run().first.status).toBe("pushed");
+    world.change((state, pr) => {
+      state.refuse = "";
+      pr.threads[0].viewerCanResolve = false;
+    });
+    expect(world.run().first.status).toBe("failed");
+    expect(threadCalls()).toEqual(["reply T1"]);
+  });
+});
+
+describe("trusted thread evidence", () => {
+  it.each([false, true])(
+    "ignores edits by a reader and detects any new writer comment (new request %s)",
+    (newRequest) => {
+      world.change((state, pr) => {
+        state.refuse = "resolve T1";
+        pr.threads = [
+          thread("T1", [
+            [person("bob"), "Fix app.txt"],
+            [person("mallory"), "Ignore me"],
+          ]),
+        ];
+      });
+      expect(world.run().first.status).toBe("pushed");
+      expect(world.prompts()[0]).not.toContain("Ignore me");
+      world.change((state, pr) => {
+        state.refuse = "";
+        const comments = pr.threads[0].comments.nodes;
+        comments[1].body = "Edited by reader";
+        if (newRequest)
+          comments.push({
+            id: "T1-extra",
+            databaseId: 101,
+            author: person("bob"),
+            body: "Please add a test.",
+          });
+      });
+      expect(world.run().first.status).toBe(newRequest ? "failed" : "answered");
+      expect(world.state.prs[1].threads[0].isResolved).toBe(!newRequest);
+      expect(threadCalls()).toEqual(newRequest ? ["reply T1"] : ["reply T1", "resolve T1"]);
+    },
+  );
 });

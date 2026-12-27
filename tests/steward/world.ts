@@ -33,6 +33,8 @@ export const checkRun = (name: string, databaseId: number, conclusion: string | 
 export const thread = (id: string, comments: [author: object, body: string][]) => ({
   id,
   isResolved: false,
+  viewerCanReply: true,
+  viewerCanResolve: true,
   path: "app.txt",
   line: 1,
   comments: {
@@ -53,7 +55,9 @@ const save = () => fs.writeFileSync(file, JSON.stringify(state));
 const input = args.includes("--input") ? JSON.parse(fs.readFileSync(0, "utf8")) : {};
 const fail = (code) => { console.error("gh: refused (HTTP " + code + ")"); process.exit(1); };
 const sha = (ref) => execFileSync("git", ["-C", root + "/origin.git", "rev-parse", ref], { encoding: "utf8" }).trim();
-const me = { __typename: "User", login: state.viewer };
+const me = state.viewer.endsWith("[bot]")
+  ? { __typename: "Bot", login: state.viewer.slice(0, -5) }
+  : { __typename: "User", login: state.viewer };
 const page = (all, after, size = state.pageSize) => {
   const from = after ? Number(after) : 0, to = from + size;
   return { nodes: all.slice(from, to), pageInfo: { hasNextPage: to < all.length, endCursor: from < all.length ? String(Math.min(to, all.length)) : null } };
@@ -72,7 +76,7 @@ if (args[1] === "graphql") {
   const reply = (data) => console.log(JSON.stringify({ data }));
   if (query.includes("viewer{")) {
     const blob = (text) => (text === undefined ? null : { text });
-    reply({ viewer: { login: state.viewer, databaseId: 7 }, repository: { viewerPermission: state.permissions[state.viewer]?.toUpperCase(), defaultBranchRef: { name: "main" },
+    reply({ viewer: { login: state.viewer, databaseId: 7 }, repository: { viewerPermission: state.permissions[state.viewer] === null ? null : state.permissions[state.viewer]?.toUpperCase(), defaultBranchRef: { name: "main" },
       config: blob(state.files[".pulse.yml"]), file0: blob(state.files[".claude/skills/steward/SKILL.md"]),
       file1: blob(state.files["AGENTS.md"]), file2: blob(state.files["CLAUDE.md"]) } });
   } else if (query.includes("pullRequests(")) {
@@ -201,6 +205,8 @@ export class World {
       body: "",
       state: "OPEN",
       isDraft: false,
+      viewerCanEditFiles: true,
+      viewerCanLabel: true,
       isCrossRepository: false,
       mergeable: "MERGEABLE",
       mergeStateStatus: "CLEAN",

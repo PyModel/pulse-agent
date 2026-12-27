@@ -72,13 +72,15 @@ Only agents that report their cost count towards `max_usd_per_pr`, such as `clau
 
 It waits until all checks finish before it works on a failure. If GitHub refuses a reply or a rerun, it sends only that again, up to five times. It never forces a push. If somebody pushes during the work, it throws its own work away and starts from the new commit.
 
-Before sending a reply and again before resolving a thread, Steward checks the current head and base commits, settings, permissions, stop requests and conversation. It applies the same checks on retries. It discards stale requests and legacy replies without evidence. Inspect the thread and request fresh work with `/steward` if needed.
+Before sending a reply and again before resolving a thread, Steward checks the current head and base commits, settings, permissions, stop requests and conversation. Edits to comments from read-only participants do not change the trusted review evidence. It applies the same checks on retries. It discards stale requests and legacy replies without evidence. Inspect the thread and request fresh work with `/steward` if needed.
 
 GitHub cannot atomically compare those inputs when it resolves a thread. A reviewer or a push can still arrive between the final read and the mutation. Leave resolution off when that race is unacceptable.
 
 ## Run it in GitHub Actions
 
 For unattended CI, use a dedicated GitHub App installation token scoped to this repository. Grant write access to Actions, contents, issues and pull requests, plus read access to checks and commit statuses.
+
+GitHub reports a null [repository role](https://docs.github.com/en/graphql/reference/repos#repository) for an App. Before each push, rerun or review action, Steward requires explicit [permission to edit files and labels on that pull request](https://docs.github.com/en/graphql/reference/pulls#pullrequest). A missing role or a read-only user role blocks publication. Steward also checks the current thread permissions before replying or resolving. GitHub enforces the installation token’s permissions on each operation.
 
 GitHub [suppresses recursive `push` workflows](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) when a workflow uses `GITHUB_TOKEN`. The `pull_request` events `opened`, `synchronize` and `reopened` can create runs that [require approval by someone with write access](https://github.blog/changelog/2026-06-11-bot-created-pull-requests-can-run-workflows-if-approved/). For any token, confirm that required jobs actually ran and passed on the new commit before merging.
 
