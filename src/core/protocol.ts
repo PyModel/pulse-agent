@@ -41,6 +41,27 @@ export const DoctorOutputSchema = z
   })
   .strict();
 
+export const StewardEventSchema = z
+  .object({
+    schema_version: z.literal(PROTOCOL_SCHEMA_VERSION),
+    repo: z.string(),
+    pr: z.number().int().positive(),
+    status: z.enum([
+      "skipped",
+      "watching",
+      "waiting",
+      "planned",
+      "pushed",
+      "answered",
+      "failed",
+      "stopped",
+    ]),
+    detail: z.string(),
+    head: z.string().optional(),
+    usd: z.number().nonnegative().optional(),
+  })
+  .strict();
+
 export const DryRunJobSchema = z
   .object({
     name: z.string(),

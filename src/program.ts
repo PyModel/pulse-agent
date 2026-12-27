@@ -13,6 +13,7 @@ import { runIntegrateCommand } from "./commands/integrate.js";
 import { runMcpCommand } from "./commands/mcp.js";
 import { registerPr } from "./commands/pr.js";
 import { runRunCommand } from "./commands/run.js";
+import { registerSteward } from "./commands/steward.js";
 import { registerUpdate } from "./commands/update.js";
 import { emitCommandError } from "./core/protocol.js";
 import { isValidAgentName, listBuiltinAgents } from "./drivers/registry.js";
@@ -54,6 +55,7 @@ program
   .version(VERSION);
 
 registerPr(program);
+registerSteward(program);
 registerUpdate(program);
 
 program

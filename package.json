@@ -50,6 +50,7 @@
     "docs/policy",
     "skills/pulse",
     "docs/consolidation.md",
+    "docs/steward.md",
     ".pulse.example.yml",
     "CONTRIBUTING.md",
     "packages/pr-engine/README.md",

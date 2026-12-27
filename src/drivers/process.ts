@@ -7,6 +7,7 @@ import { runProcess } from "../core/executor.js";
 import { isPathInsideRoot, readBoundedFile, resolveRealPathLexical } from "../core/fs-guard.js";
 import type { FixContext } from "../core/models.js";
 import { redact, which } from "../util.js";
+import { OTHER_CI_FILES } from "./ci-files.js";
 import type { DriverFailureCode, DriverResult } from "./types.js";
 import { runInIsolatedWorktree } from "./worktree.js";
 
@@ -41,6 +42,7 @@ const TOP_PROTECTED = [
   ".github/actions",
   ".gitlab-ci.yml",
   "bitbucket-pipelines.yml",
+  ...OTHER_CI_FILES,
   ".pulse.yml",
   ".pulse.yaml",
   ".gitmodules",
