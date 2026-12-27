@@ -85,7 +85,11 @@ if (listed.length !== playbooks.length || !listed.includes("CI failure triage"))
 }
 const skillSource = readFileSync(join(root, "skills/pulse/SKILL.md"), "utf8");
 const exportedSkill = cli("integrate", "--format", "skill");
-if (!exportedSkill.includes("https://github.com/PyModel/pulse-agent/blob/main/docs/follow.md")) {
+if (
+  !exportedSkill.includes(
+    "https://github.com/PyModel/pulse-agent/blob/eedb52c28e7b10de6e790f52ebd43717f9b9515c/docs/follow.md",
+  )
+) {
   throw new Error("The standalone skill needs a portable follow guide link");
 }
 if (exportedSkill !== skillSource) {

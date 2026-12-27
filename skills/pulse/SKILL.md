@@ -49,7 +49,7 @@ Use `pulse gate decide /path/to/evidence.json --verify-pr` to verify gate eviden
 
 ## Follow one trusted PR
 
-Use `pulse follow OWNER/REPO NUMBER --plan /absolute/operator-plan.json --expect-head ORIGINAL_SHA` for one same-repository PR. Read [the follow guide](https://github.com/PyModel/pulse-agent/blob/main/docs/follow.md). Require an independent policy producer. Supply `--push AGENT` only with repair and branch publication authority. Supply `--merge METHOD` only with separate authority for this PR and its downstream effects. Never run another watcher or Steward on that PR. Resume with the same private plan and original SHA. Investigate uncertain writes before changing plans. Only `merged` confirms landing. A blocked or interrupted result can still have a pending mutation or a recorded merge.
+Use `pulse follow OWNER/REPO NUMBER --plan /absolute/operator-plan.json --expect-head ORIGINAL_SHA` for one same-repository PR. Read [the follow guide](https://github.com/PyModel/pulse-agent/blob/eedb52c28e7b10de6e790f52ebd43717f9b9515c/docs/follow.md). Require an independent policy producer. Supply `--push AGENT` only with repair and branch publication authority. Supply `--merge METHOD` only with separate authority for this PR and its downstream effects. Never run another watcher or Steward on that PR. Resume with the same private plan and original SHA. Investigate uncertain writes before changing plans. Only `merged` confirms landing. A blocked or interrupted result can still have a pending mutation or a recorded merge.
 
 ## Hand over routine PR upkeep
 
