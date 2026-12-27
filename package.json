@@ -1,6 +1,6 @@
 {
   "name": "@pymodel/pulse-agent",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Run CI locally, monitor GitHub pull requests, and verify fixes against the exact failing check. Works with coding agents through the CLI and MCP.",
   "repository": {
     "type": "git",

@@ -1,6 +1,6 @@
 ---
 name: pulse
-version: 0.3.0 # x-release-please-version
+version: 0.4.0 # x-release-please-version
 description: Take a repository change or GitHub PR through local CI, verified root-cause repairs, review triage, bounded waiting and head-pinned approval gates. Works with any CLI coding agent via CLI JSON/NDJSON or stdio MCP.
 ---
 
