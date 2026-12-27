@@ -170,4 +170,23 @@ describe("fixing", () => {
     world.run();
     expect(world.prompts()[0]).toMatch(/^log of job 11$/m);
   });
+
+  it("reads lists of different lengths once each", () => {
+    world.change((state, pr) => {
+      state.pageSize = 2;
+      pr.checks = [1, 2, 3, 4, 5, 6, 7].map((n) =>
+        checkRun(`c${n}`, n, n > 5 ? "FAILURE" : "SUCCESS"),
+      );
+      pr.reviews = [
+        {
+          id: "R",
+          databaseId: 1,
+          body: "Close the file",
+          author: person("bob"),
+          state: "COMMENTED",
+        },
+      ];
+    });
+    expect(world.run("--dry-run").first.detail).toBe("c6; c7; Review by bob");
+  });
 });

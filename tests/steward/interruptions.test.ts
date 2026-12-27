@@ -135,7 +135,7 @@ describe("interruptions", () => {
     expect(world.state.prs[1].threads[0].isResolved).toBe(true);
   });
 
-  it("retries a refused rerun or reply when somebody asks again", () => {
+  it("sends a refused rerun again without another agent round", () => {
     failing();
     world.change((state) => (state.refuse = "POST actions/runs"));
     world.agent(`report("rerun", "The runner was lost.");`);
@@ -144,9 +144,65 @@ describe("interruptions", () => {
       state.refuse = "";
       state.calls = [];
     });
-    expect(world.run().first.status).toBe("watching");
-    world.say("bob", "/steward");
     expect(world.run().first.status).toBe("answered");
     expect(world.state.calls).toContain("POST actions/runs/1/rerun-failed-jobs");
+    world.change((_, pr) => (pr.checks = [checkRun("unit", 12, "FAILURE")]));
+    world.run();
+    expect(world.prompts()).toHaveLength(2);
+    expect(world.prompts()[1]).toContain("It failed again after a rerun.");
+  });
+
+  it.each(["reply T1", "resolve T1"])("finishes a thread after GitHub refused to %s", (call) => {
+    world.change((state, pr) => {
+      state.refuse = call;
+      pr.threads = [thread("T1", [[person("bob"), "Rename this"]])];
+    });
+    expect(world.run().first.status).toBe("pushed");
+    expect(world.state.prs[1].threads[0].isResolved).toBe(false);
+    // Somebody without write access cannot get in the way.
+    world.change((state, pr) => {
+      state.refuse = "";
+      pr.threads[0].comments.nodes.push({
+        id: "M",
+        databaseId: 6,
+        body: "x",
+        author: person("mallory"),
+      });
+    });
+    expect(world.run().first.status).toBe("answered");
+    const { isResolved, comments } = world.state.prs[1].threads[0];
+    expect(isResolved).toBe(true);
+    const own = comments.nodes.filter(({ body }: { body: string }) =>
+      body.includes("pulse-steward"),
+    );
+    expect(own).toHaveLength(1);
+    expect(world.prompts()).toHaveLength(1);
+    expect(world.run().first.status).toBe("watching");
+  });
+
+  it("gives up on a request that GitHub keeps refusing, until somebody asks", () => {
+    failing();
+    world.change((state) => (state.refuse = "POST actions/runs"));
+    world.agent(`report("rerun", "The runner was lost.");`);
+    for (let i = 0; i < 5; i++) world.run();
+    expect(world.said().at(-1)).toContain("keeps refusing");
+    expect(world.run().first.status).toBe("watching");
+    expect(world.prompts()).toHaveLength(1);
+    world.change((state) => (state.refuse = ""));
+    world.say("bob", "/steward");
+    expect(world.run().first.status).toBe("answered");
+    expect(world.prompts()).toHaveLength(2);
+  });
+
+  it("sends nothing after a stop", () => {
+    world.change((state, pr) => {
+      state.refuse = "reply T1";
+      pr.threads = [thread("T1", [[person("bob"), "Rename this"]])];
+    });
+    world.run();
+    world.change((state) => (state.refuse = ""));
+    world.say("bob", "/steward stop");
+    expect(world.run().first.status).toBe("stopped");
+    expect(world.state.prs[1].threads[0].comments.nodes).toHaveLength(1);
   });
 });

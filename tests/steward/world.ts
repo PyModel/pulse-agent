@@ -56,7 +56,7 @@ const sha = (ref) => execFileSync("git", ["-C", root + "/origin.git", "rev-parse
 const me = { __typename: "User", login: state.viewer };
 const page = (all, after, size = state.pageSize) => {
   const from = after ? Number(after) : 0, to = from + size;
-  return { nodes: all.slice(from, to), pageInfo: { hasNextPage: to < all.length, endCursor: String(Math.min(to, all.length)) } };
+  return { nodes: all.slice(from, to), pageInfo: { hasNextPage: to < all.length, endCursor: from < all.length ? String(Math.min(to, all.length)) : null } };
 };
 const firstComments = (thread) => ({ ...thread, comments: page(thread.comments.nodes) });
 if (args[0] === "run") {

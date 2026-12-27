@@ -216,21 +216,27 @@ export class GitHub {
 
   /** Reads every page. A partial list could hide a request or make Steward repeat work. */
   async pullRequest(number: number): Promise<PullRequest> {
-    const read = async (cursors: Record<string, string | null | undefined> = {}) => {
-      const { repository } = await this.graphql(PULL_REQUEST, { number, ...cursors });
+    const read = async (from: Record<string, string | null> = {}) => {
+      const { repository } = await this.graphql(PULL_REQUEST, { number, ...from });
       if (!repository?.pullRequest) throw new Error("Pull request not found");
       return pullRequest.parse(repository.pullRequest);
     };
     const pr = await read();
     let last = pr;
+    const cursors: Record<string, string | null> = {};
     for (let i = 1; listsOf(last).some(({ pageInfo }) => pageInfo.hasNextPage); i++) {
       if (i >= MAX_PAGES) throw new Error("This pull request is too long to read safely");
-      last = await read({
-        after: last.comments.pageInfo.endCursor,
-        reviews: last.reviews.pageInfo.endCursor,
-        threads: last.reviewThreads.pageInfo.endCursor,
-        checks: checksOf(last)?.pageInfo.endCursor,
-      });
+      const lists = {
+        after: last.comments,
+        reviews: last.reviews,
+        threads: last.reviewThreads,
+        checks: checksOf(last),
+      };
+      // An empty page has no cursor. Without the previous one, a finished list would start again.
+      for (const [name, list] of Object.entries(lists)) {
+        cursors[name] = list?.pageInfo.endCursor ?? cursors[name] ?? null;
+      }
+      last = await read(cursors);
       if (last.headRefOid !== pr.headRefOid) throw new Error("The branch changed while reading it");
       pr.comments.nodes.push(...last.comments.nodes);
       pr.reviews.nodes.push(...last.reviews.nodes);

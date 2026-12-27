@@ -68,7 +68,7 @@ Only agents that report their cost count towards `max_usd_per_pr`, such as `clau
 - **Large or design comment:** it replies and leaves the thread open for you.
 - **Anything else:** it says that a person is needed. It leaves that problem alone until someone comments `/steward`. If the agent itself crashes, the next look tries again, within `max_rounds_per_pr`.
 
-It waits until all checks finish before it works on a failure. It never forces a push. If somebody pushes during the work, it throws its own work away and starts from the new commit.
+It waits until all checks finish before it works on a failure. If GitHub refuses a reply or a rerun, it sends only that again, up to five times. It never forces a push. If somebody pushes during the work, it throws its own work away and starts from the new commit.
 
 ## Run it in GitHub Actions
 

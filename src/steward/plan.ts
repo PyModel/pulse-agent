@@ -13,12 +13,35 @@ export const MARKER = "<!-- pulse-steward -->";
 const RECORD_RE = /<!-- pulse-steward-record:([A-Za-z0-9_-]+) -->/;
 const MAX_HANDLED = 500;
 
+const waiting = { title: z.string(), ids: z.array(z.string()), tries: z.number() };
+const pendingSchema = z.discriminatedUnion("kind", [
+  z.object({
+    ...waiting,
+    kind: z.literal("reply"),
+    thread: z.string(),
+    /** How many comments the thread had when the agent read it. */
+    seen: z.number(),
+    body: z.string(),
+    resolve: z.boolean(),
+  }),
+  z.object({
+    ...waiting,
+    kind: z.literal("rerun"),
+    run: z.number(),
+    head: z.string(),
+    checks: z.array(z.string()),
+  }),
+]);
+/** Something to send to GitHub that it has not accepted yet. */
+export type Pending = z.infer<typeof pendingSchema>;
+
 const recordSchema = z.object({
   status: z.enum(["watching", "stopped"]),
   /** Items that a finished round dealt with. Work that was cut short is tried again. */
   handled: z.array(z.string()),
   /** The handled items that nobody solved. A new `/steward` tries them again. */
   failed: z.array(z.string()),
+  pending: z.array(pendingSchema),
   /** The last `/steward` command that was read. */
   command: z.number(),
   rounds: z.number(),
@@ -30,6 +53,7 @@ export const newRecord = (): StewardRecord => ({
   status: "watching",
   handled: [],
   failed: [],
+  pending: [],
   command: 0,
   rounds: 0,
   usd: 0,
@@ -67,7 +91,7 @@ export function findRecord(
 type Actor = Comment["author"];
 export const isBot = (author: Actor) => author?.__typename === "Bot";
 /** GraphQL omits the `[bot]` suffix that people write. */
-const loginOf = (author: Actor) =>
+export const loginOf = (author: Actor) =>
   author ? `${author.login}${isBot(author) && !author.login.endsWith("[bot]") ? "[bot]" : ""}` : "";
 
 export interface Command {
