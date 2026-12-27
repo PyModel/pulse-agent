@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/PyModel/pulse-agent/compare/v0.2.0...v0.3.0) (2026-12-27)
+
+
+### Added
+
+* look after open pull requests with pulse steward ([#7](https://github.com/PyModel/pulse-agent/issues/7)) ([@elkaix](https://github.com/elkaix)) ([9a1a9e7](https://github.com/PyModel/pulse-agent/commit/9a1a9e723541fc3583bd2ca0408545a26fe9cbe5))
+
 ## [0.2.0](https://github.com/PyModel/pulse-agent/compare/v0.1.0...v0.2.0) (2026-12-26)
 
 
