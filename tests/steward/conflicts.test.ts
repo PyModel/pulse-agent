@@ -86,4 +86,15 @@ describe("conflicts", () => {
     world.config("  update_branch: behind\n");
     expect(world.run().first.status).toBe("pushed");
   });
+
+  it("finds markers of the size that .gitattributes sets", () => {
+    world.onMain({ ".gitattributes": "app.txt conflict-marker-size=10\n", "app.txt": "two\n" });
+    conflict();
+    world.commit("feature", { ".gitattributes": "app.txt conflict-marker-size=10\n" });
+    world.agent(`fs.writeFileSync("note.txt", "x"); report("fixed");`);
+    const before = world.head();
+    expect(world.run().first.status).toBe("failed");
+    expect(world.said().at(-1)).toContain("Conflict markers remain");
+    expect(world.head()).toBe(before);
+  });
 });

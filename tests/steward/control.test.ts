@@ -125,4 +125,35 @@ describe("starting and stopping", () => {
     expect(world.run().first.status).toBe("skipped");
     expect(world.prompts()).toEqual([]);
   });
+
+  it("refuses a settings block that is not a list of settings", () => {
+    failing();
+    world.change((state) => {
+      state.files[".claude/skills/steward/SKILL.md"] = "---\nsteward: { start: on }\n---\n";
+      state.files[".pulse.yml"] = "steward: false\n";
+    });
+    const { status, stderr } = world.run();
+    expect(status).not.toBe(0);
+    expect(stderr).toContain("steward");
+    expect(world.state.calls).toEqual([]);
+  });
+
+  it("reads a bot's review only when it asks for changes", () => {
+    const review = (id: string, state: string, body: string) => ({
+      id,
+      databaseId: 1,
+      body,
+      state,
+      author: robot("reviewer"),
+    });
+    world.change((_, pr) => {
+      pr.reviews = [
+        review("R1", "COMMENTED", "Walkthrough"),
+        review("R2", "CHANGES_REQUESTED", "Close the file"),
+      ];
+    });
+    expect(world.run().first.status).toBe("pushed");
+    expect(world.prompts()[0]).toContain("Close the file");
+    expect(world.prompts()[0]).not.toContain("Walkthrough");
+  });
 });

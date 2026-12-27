@@ -94,4 +94,26 @@ describe("testing before a push", () => {
     );
     expect(world.run().first.status).toBe("failed");
   });
+
+  it("keeps nothing that a failed test staged, committed or configured", () => {
+    failing();
+    world.config(`  verify:
+    - |
+      grep -q fixed app.txt && exit 0
+      echo dirt >> other.txt
+      git add other.txt
+      git commit -qm sneaky
+      echo more >> other.txt
+      git add other.txt
+      git config user.name Mallory
+      exit 1
+`);
+    world.agent(
+      `fs.writeFileSync("app.txt", run === 1 ? "wrong\\n" : "fixed\\n"); report("fixed");`,
+    );
+    const before = world.head();
+    expect(world.run().first.status).toBe("pushed");
+    expect(world.remote("diff", "--name-only", before, "feature")).toBe("app.txt");
+    expect(world.remote("log", "--format=%an", `${before}..feature`)).toBe("keeper");
+  });
 });

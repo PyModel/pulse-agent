@@ -138,7 +138,7 @@ export function startsAlone(pr: PullRequest, config: StewardConfig): boolean {
 
 export type Item = { id: string; title: string; text: string } & (
   | { kind: "check"; job: number | null; run: number | null }
-  | { kind: "thread"; thread: string }
+  | { kind: "thread"; thread: string; comments: number }
   | { kind: "review" | "instruction" }
 );
 
@@ -198,11 +198,24 @@ function feedbackItems(
     if (thread.isResolved || !last || own(last) || !wanted(last.author, config, writers)) return [];
     const text = trusted.map((entry) => `${loginOf(entry.author)}: ${entry.body}`).join("\n\n");
     const title = `Review comment on ${thread.path}${thread.line ? `:${thread.line}` : ""}`;
-    return [{ kind: "thread", id: `thread:${last.id}`, title, text, thread: thread.id }];
+    return [
+      {
+        kind: "thread",
+        id: `thread:${last.id}`,
+        title,
+        text,
+        thread: thread.id,
+        comments: thread.comments.nodes.length,
+      },
+    ];
   });
   const reviews = pr.reviews.nodes.flatMap((review): Item[] => {
-    if (own(review) || !review.body.trim() || isBot(review.author)) return [];
-    if (review.state !== "CHANGES_REQUESTED" && review.state !== "COMMENTED") return [];
+    if (own(review) || !review.body.trim()) return [];
+    // Bots put their findings in threads. Their other reviews are summaries, often after each push.
+    const asksForWork = isBot(review.author)
+      ? ["CHANGES_REQUESTED"]
+      : ["CHANGES_REQUESTED", "COMMENTED"];
+    if (!asksForWork.includes(review.state)) return [];
     if (!wanted(review.author, config, writers)) return [];
     const title = `Review by ${loginOf(review.author)}`;
     return [{ kind: "review", id: `review:${review.id}`, title, text: review.body }];

@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: MIT
 // One round of work in a temporary clone: merge, let the agent edit, test, commit and push.
-import {
-  appendFileSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -171,7 +164,7 @@ const plainEnvironment = (): NodeJS.ProcessEnv => ({
 const literal = (path: string) => `:(top,literal)${path}`;
 
 class Round {
-  private readonly tree: string;
+  private tree = "";
   private readonly url: string;
   usd = 0;
   /** Conflicts keep the merge open until the first commit, which then is the merge commit. */
@@ -181,7 +174,6 @@ class Round {
     private readonly input: RoundInput,
     private readonly base: string,
   ) {
-    this.tree = join(base, "tree");
     this.url = `https://${input.host}/${input.repo}.git`;
   }
 
@@ -197,11 +189,11 @@ class Round {
     let commit = start;
     let problem = "";
     for (let attempt = 1; attempt <= (needsAgent ? 2 : 1); attempt++) {
+      if (problem) await this.renew(commit);
       if (needsAgent) report = await this.askAgent(conflicts, problem, attempt);
       commit = await this.commit(report, stale, commit !== start);
       problem = commit === head ? "" : await this.check(conflicts);
       if (!problem) break;
-      await this.settle();
     }
     if (problem) this.fail(`The change did not pass. ${problem}`);
 
@@ -287,22 +279,35 @@ class Round {
   }
 
   private async checkout(): Promise<void> {
-    const { pr, viewer } = this.input;
+    const { pr } = this.input;
     const remote = await this.newRepository();
     const refs = [`+refs/heads/${pr.headRefName}:refs/heads/head`];
     refs.push(`+refs/heads/${pr.baseRefName}:refs/heads/base`);
     const problem = await this.online(remote, ["fetch", "--quiet", "--no-tags", this.url, ...refs]);
     if (problem) this.fail(problem, "retry");
-    mkdirSync(this.tree);
+    await this.newTree(remote, "+refs/heads/*:refs/remotes/origin/*", "refs/remotes/origin/head");
+    if ((await this.head()) !== pr.headRefOid) {
+      this.fail("The branch changed before work started", "changed");
+    }
+  }
+
+  private async newTree(source: string, refs: string, start: string): Promise<void> {
+    const { viewer } = this.input;
+    this.tree = mkdtempSync(join(this.base, "tree-"));
     await this.git(["init", "--quiet"]);
     await this.git(["config", "user.name", viewer.login]);
     await this.git(["config", "user.email", viewer.email]);
     await this.git(["config", "commit.gpgSign", "false"]);
-    await this.git(["fetch", "--quiet", remote, "+refs/heads/*:refs/remotes/origin/*"]);
-    await this.git(["checkout", "--quiet", "--detach", "refs/remotes/origin/head"]);
-    if ((await this.head()) !== pr.headRefOid) {
-      this.fail("The branch changed before work started", "changed");
-    }
+    await this.git(["fetch", "--quiet", "--no-tags", source, refs]);
+    await this.git(["checkout", "--quiet", "--detach", start]);
+  }
+
+  /** Go on from `commit` in a new checkout, without anything that the tests left behind. */
+  private async renew(commit: string): Promise<void> {
+    const used = this.tree;
+    await this.newTree(used, `+${RESULT_REF}:${RESULT_REF}`, RESULT_REF);
+    if ((await this.head()) !== commit) this.fail("The commit changed while the tests ran");
+    rmSync(used, { recursive: true, force: true, maxRetries: 3 });
   }
 
   private async head(): Promise<string> {
@@ -323,17 +328,6 @@ class Round {
     this.openMerge = paths.length > 0;
     if (this.openMerge) await this.git(["add", "--all"]);
     return { conflicts: paths.filter((path) => !stale.includes(path)), stale };
-  }
-
-  /** Undo what the tests did to tracked files, and never commit the files they created. */
-  private async settle(): Promise<void> {
-    await this.git(["checkout", "--quiet", "--", ":/"]);
-    const created = await this.git(["ls-files", "--others", "--exclude-standard", "-z"]);
-    const rules = created
-      .split("\0")
-      .filter((path) => path && !path.includes("\n"))
-      .map((path) => `/${path.replace(/[\\*?[\] ]/g, "\\$&")}\n`);
-    if (rules.length) appendFileSync(join(this.tree, ".git/info/exclude"), rules.join(""));
   }
 
   private async askAgent(conflicts: string[], problem: string, attempt: number): Promise<Report> {
@@ -394,12 +388,15 @@ class Round {
   }
 
   private async check(conflicts: string[]): Promise<string> {
-    if (conflicts.length) {
-      const marker = "^(<<<<<<<|>>>>>>>)( |$)";
-      const args = ["grep", "-lE", marker, "HEAD", "--", ...conflicts.map(literal)];
-      const marked = await this.git(args, { ok: [0, 1] });
-      if (marked) return `Conflict markers remain in:\n${marked}`;
+    const marked = [];
+    for (const path of conflicts) {
+      const attribute = await this.git(["check-attr", "-z", "conflict-marker-size", "--", path]);
+      const size = Number(attribute.split("\0")[2]) || 7;
+      const marker = `^(<{7}|>{7}|<{${size}}|>{${size}})( |$)`;
+      const args = ["grep", "-lE", marker, "HEAD", "--", literal(path)];
+      if (await this.git(args, { ok: [0, 1] })) marked.push(path);
     }
+    if (marked.length) return `Conflict markers remain in:\n${marked.join("\n")}`;
     for (const command of [...this.input.config.setup, ...this.input.config.verify]) {
       const failure = await this.shell(command);
       if (failure) return failure;

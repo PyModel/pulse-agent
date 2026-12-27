@@ -27,7 +27,7 @@ Steward ignores forks, authors without write access, and bots that are not in `b
 
 ## Settings
 
-Add a `steward` section to `.pulse.yml` on the default branch. Steward never reads settings from the pull request, so a pull request cannot change them.
+Add a `steward` section to `.pulse.yml` on the default branch. Pulse 0.2.0 and older reject a `.pulse.yml` with this section, so update Pulse everywhere first or use the skill file described below. Steward never reads settings from the pull request, so a pull request cannot change them.
 
 ```yaml
 steward:
@@ -50,7 +50,7 @@ steward:
 | `max_usd_per_pr` | `10` | Start no more work on a pull request after this cost |
 | `max_rounds_per_pr` | `10` | Start no more work after this many agent rounds |
 | `checks` | `true` | Fix failing checks |
-| `bot_findings` | `true` | Handle review comments from bots |
+| `bot_findings` | `true` | Handle review comments from bots, and their reviews that request changes |
 | `reviewer_comments` | `true` | Handle review comments from people with write access |
 | `reply_and_resolve` | `true` | Reply in review threads, and resolve the ones it fixed |
 | `update_branch` | `conflicts` | Merge the base branch on `conflicts`, also when `behind`, or `never`. GitHub reports a branch as behind only if branch rules require it to be up to date |
@@ -107,7 +107,7 @@ These events run the workflow from the default branch, so a pull request cannot 
 ## Security
 
 - **Protect the base branch.** Require an approval, dismiss old approvals after a push, and keep Steward's account off every bypass list. Steward has no code that approves, merges, or changes repository rules, but only branch rules can stop its commits from merging unreviewed.
-- **`setup`, `verify`, and `regenerate` run code from the pull request.** Steward removes GitHub credentials and API keys from their environment, but they run as your user and can read your files. If you use them, run Steward on a computer or CI runner that holds nothing else.
+- **`setup`, `verify`, and `regenerate` run code from the pull request.** Steward removes GitHub credentials and API keys from their environment, but that is no wall: they run as the same user as Steward, so hostile code could still find its GitHub token and your files. Use them only if you trust everyone with write access, and on a computer or CI runner that holds nothing else.
 - **Only trusted text starts work.** The agent sees review comments and requests from people with write access and from bots. It also sees the title, description, and check logs. Any of these can try to mislead it, so review its commits like any other.
 - **CI configuration is off limits.** Steward refuses agent changes to the configuration of common CI services, Git hooks, `.gitignore`, `.gitattributes`, `.pulse.yml`, and `POLICY.md`. A person must resolve conflicts in those files.
 - Files in Git LFS stay pointers, because fetching them needs credentials.

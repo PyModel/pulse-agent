@@ -276,6 +276,7 @@ async function doRound(
   commandBefore: number,
 ): Promise<StewardResult> {
   const { github, repo, host, config, instructions, viewer, driver, model, signal } = context;
+  const { defaultBranch } = context;
   const { pr, record } = session;
   const { number } = pr;
   const command = record.command;
@@ -283,20 +284,25 @@ async function doRound(
     const now = await github.pullRequest(number);
     if (now.state !== "OPEN") return "The pull request is closed";
     if (now.headRefOid !== pr.headRefOid) return "Someone pushed in the meantime";
+    if (now.baseRefName !== pr.baseRefName) return "The base branch changed";
     if (!hasLabel(now, WATCHING)) return "Someone removed the label";
+    const author = now.author && !isBot(now.author) ? now.author.login : null;
+    const canWrite = author !== null && (await github.canWrite(author, { fresh: true }));
+    const refused = refusal(now, config, defaultBranch, canWrite);
+    if (refused) return refused;
     for (const { action, author } of newCommands(now, command)) {
       if (action === "stop" && (await github.canWrite(author))) return `${author} stopped it`;
     }
     return null;
   };
   const all = [...(work.merge ? [work.mergeId] : []), ...work.items.map(({ id }) => id)];
-  /** `unsolved` is null when the work stays open for the next look. */
-  const finish = async (usd: number, unsolved: string[] | null) => {
+  const finish = async (usd: number, done: boolean) => {
     record.usd += usd;
     context.spent.usd += usd;
-    if (unsolved) {
+    if (done) {
       record.handled.push(...all);
-      record.failed.push(...unsolved);
+      // Everything counts as failed until GitHub has the answer, so a crash loses nothing.
+      record.failed.push(...all);
       record.command = command;
     }
     await session.save(WATCH_LINE);
@@ -333,7 +339,7 @@ async function doRound(
       signal.throwIfAborted();
       if (!(error instanceof RoundError)) throw error;
       const { message, usd, outcome } = error;
-      await finish(usd, outcome === "final" ? all : null);
+      await finish(usd, outcome === "final");
       if (outcome === "retry") return { pr: number, status: "failed", detail: message, usd };
       if (outcome === "changed") {
         await session.say(`Nothing was pushed. ${publicText(message)}.`, true);
@@ -342,17 +348,14 @@ async function doRound(
       await session.say(`This needs a person. Nothing was pushed.\n\n${publicText(message)}`);
       return { pr: number, status: "failed", detail: message, usd };
     }
-    const solved = new Set(
-      result.items.filter(({ outcome }) => outcome !== "needs_human").map(({ id }) => id),
-    );
-    await finish(
-      result.usd,
-      work.items.map(({ id }) => id).filter((id) => !solved.has(id)),
-    );
-    await publish(context, session, work, result);
+    await finish(result.usd, true);
+    const { solved, refused } = await publish(context, session, work, result);
+    record.failed = record.failed.filter((id) => !solved.has(id));
+    await session.save(WATCH_LINE);
     const { pushed, summary: detail, usd } = result;
-    return pushed
-      ? { pr: number, status: "pushed", detail, head: pushed, usd }
+    if (pushed) return { pr: number, status: "pushed", detail, head: pushed, usd };
+    return refused
+      ? { pr: number, status: "failed", detail: refused, usd }
       : { pr: number, status: "answered", detail, usd };
   } finally {
     // After Ctrl+C the shared signal is already aborted, so clean up with a short one of its own.
@@ -363,34 +366,53 @@ async function doRound(
   }
 }
 
-async function publish(context: Context, session: Session, work: Work, result: RoundResult) {
+/** Returns the items that need nothing more, and the last request that GitHub refused. */
+async function publish(
+  context: Context,
+  session: Session,
+  work: Work,
+  result: RoundResult,
+): Promise<{ solved: Set<string>; refused: string | null }> {
   const { github, config } = context;
-  const { pushed } = result;
   const { pr, record } = session;
+  const { pushed } = result;
+  const solved = new Set(work.merge ? [work.mergeId] : []);
   const notes: string[] = [];
-  const reruns = new Map<number, string[]>();
+  const reruns = new Map<number, Item[]>();
   let attention = false;
+  let refused: string | null = null;
   // One refused request must not hide the rest, least of all after a push.
-  const attempt = async (title: string, action: () => Promise<unknown>) => {
+  const attempt = async (title: string, items: Item[], action: () => Promise<unknown>) => {
     try {
       await action();
+      for (const { id } of items) solved.add(id);
     } catch (error) {
       context.signal.throwIfAborted();
-      attention = true;
-      notes.push(`- ${publicText(title)}: ${publicText((error as Error).message)}`);
+      refused = redact((error as Error).message);
+      notes.push(`- ${publicText(title)}: ${publicText(refused)}`);
     }
   };
+  const threads = new Map<string, number>();
+  if (config.reply_and_resolve && work.items.some(({ kind }) => kind === "thread")) {
+    const now = await github.pullRequest(pr.number);
+    for (const { id, comments } of now.reviewThreads.nodes) threads.set(id, comments.nodes.length);
+  }
   for (const item of work.items) {
     const answer = result.items.find(({ id }) => id === item.id);
     const outcome = answer?.outcome ?? "needs_human";
     const reply = publicText(answer?.reply ?? "");
     const title = publicText(item.title);
     if (item.kind === "thread") {
-      if (!config.reply_and_resolve) continue;
       const fixed = outcome === "fixed";
+      // Somebody added to the thread. Leave it open, and the next look reads all of it.
+      const same = threads.get(item.thread) === item.comments;
+      if (!config.reply_and_resolve || !same) {
+        if (outcome !== "needs_human") solved.add(item.id);
+        continue;
+      }
       const text = reply || (fixed ? "Fixed." : "This needs a person.");
       const commit = pushed && fixed ? ` (${pushed.slice(0, 7)})` : "";
-      await attempt(item.title, async () => {
+      await attempt(item.title, [item], async () => {
         await github.reply(item.thread, `${MARKER}\n${text}${commit}`);
         if (fixed) await github.resolve(item.thread);
       });
@@ -399,29 +421,40 @@ async function publish(context: Context, session: Session, work: Work, result: R
     if (outcome === "rerun" && item.kind === "check") {
       // A push starts every check again anyway.
       if (pushed) {
+        solved.add(item.id);
         notes.push(`- ${title}: runs again. ${reply}`);
         continue;
       }
       if (item.run && !record.handled.includes(rerunId(pr, item.title))) {
-        reruns.set(item.run, [...(reruns.get(item.run) ?? []), item.title]);
-        notes.push(`- ${title}: runs again. ${reply}`);
+        reruns.set(item.run, [...(reruns.get(item.run) ?? []), item]);
         continue;
       }
     }
+    if (outcome === "fixed" || outcome === "answered") solved.add(item.id);
     if (outcome !== "fixed") attention = true;
     notes.push(`- ${title}: ${reply || (outcome === "fixed" ? "fixed" : "needs a person")}`);
   }
   // GitHub refuses a second rerun while the first one is running, so ask once for each run.
-  for (const [run, titles] of reruns) {
-    record.handled.push(...titles.map((title) => rerunId(pr, title)));
-    await attempt(`Rerun of ${titles.join(", ")}`, () => github.rerunFailedJobs(run));
+  for (const [run, items] of reruns) {
+    const titles = items.map(({ title }) => title);
+    await attempt(`Rerun of ${titles.join(", ")}`, items, async () => {
+      await github.rerunFailedJobs(run);
+      record.handled.push(...titles.map((title) => rerunId(pr, title)));
+      for (const { id, title } of items) {
+        const reply = result.items.find((answer) => answer.id === id)?.reply ?? "";
+        notes.push(`- ${publicText(title)}: runs again. ${publicText(reply)}`);
+      }
+    });
   }
-  if (reruns.size) await session.save(WATCH_LINE);
   const summary = publicText(result.summary);
   const lines = [
     pushed ? `Pushed ${pushed}. ${summary}` : summary,
     notes.join("\n"),
+    refused && "GitHub refused a request. Comment `/steward` to try it again.",
     pushed && `To undo it, comment \`/steward stop\`, then revert ${pushed.slice(0, 7)}.`,
   ];
-  if (pushed || notes.length) await session.say(lines.filter(Boolean).join("\n\n"), !attention);
+  if (pushed || notes.length) {
+    await session.say(lines.filter(Boolean).join("\n\n"), !attention && !refused);
+  }
+  return { solved, refused };
 }

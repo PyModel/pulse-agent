@@ -63,6 +63,14 @@ function yamlObject(text: string, source: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function stewardBlock(text: string | null | undefined, source: string): object {
+  const block = text ? yamlObject(text, source).steward : undefined;
+  if (block === undefined) return {};
+  if (block !== null && typeof block === "object" && !Array.isArray(block)) return block;
+  // Ignoring `steward: false` could leave Steward on.
+  throw new Error(`Expected settings under steward in ${source} on the default branch`);
+}
+
 /** `.pulse.yml` wins over the `steward:` block in the skill file, key by key. */
 export function readStewardConfig(files: RepositoryFiles): {
   config: StewardConfig;
@@ -71,9 +79,10 @@ export function readStewardConfig(files: RepositoryFiles): {
   const skillFile = INSTRUCTION_FILES[0];
   const skill = files.instructions[skillFile] ?? "";
   const frontMatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(skill);
-  const shared = frontMatter ? yamlObject(frontMatter[1] ?? "", skillFile).steward : undefined;
-  const own = files.config ? yamlObject(files.config, ".pulse.yml").steward : undefined;
-  const merged = { ...(shared as object | undefined), ...(own as object | undefined) };
+  const merged = {
+    ...stewardBlock(frontMatter?.[1], skillFile),
+    ...stewardBlock(files.config, ".pulse.yml"),
+  };
   const parsed = StewardConfigSchema.safeParse(merged);
   if (!parsed.success) {
     const [issue] = parsed.error.issues;

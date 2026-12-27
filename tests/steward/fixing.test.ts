@@ -51,13 +51,14 @@ describe("fixing", () => {
       exit 1
 `);
     expect(world.run().first.status).toBe("pushed");
-    for (const file of ["agent-env", "verify-env", "filter-env"]) {
+    for (const file of ["agent-env", "verify-env"]) {
       expect(world.read(file)).toContain("PATH");
       expect(world.read(file)).not.toContain("ghp_secret");
     }
     // The agent needs its own key. The pull request's code must not see it.
     expect(world.read("agent-env")).toContain("sk-ant-agent-only");
-    expect(world.read("verify-env") + world.read("filter-env")).not.toContain("sk-ant");
+    expect(world.read("verify-env")).not.toContain("sk-ant");
+    expect(world.has("filter-env")).toBe(false);
   });
 
   it("answers review comments and resolves only what it fixed", () => {

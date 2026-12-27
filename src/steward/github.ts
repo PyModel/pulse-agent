@@ -205,14 +205,13 @@ export class GitHub {
   async openPullRequests(): Promise<number[]> {
     const numbers: number[] = [];
     let after: string | null = null;
-    for (let i = 0; i < MAX_PAGES; i++) {
+    for (;;) {
       const { pullRequests }: { pullRequests: OpenPage } = (await this.graphql(OPEN, { after }))
         .repository;
       numbers.push(...pullRequests.nodes.map(({ number }) => number));
-      if (!pullRequests.pageInfo.hasNextPage) break;
+      if (!pullRequests.pageInfo.hasNextPage) return numbers;
       after = pullRequests.pageInfo.endCursor;
     }
-    return numbers;
   }
 
   /** Reads every page. A partial list could hide a request or make Steward repeat work. */
@@ -261,9 +260,9 @@ export class GitHub {
   }
 
   /** GitHub reports the `maintain` role as `write` here. */
-  canWrite(login: string): Promise<boolean> {
+  canWrite(login: string, { fresh = false } = {}): Promise<boolean> {
     const known = this.writers.get(login);
-    if (known) return known;
+    if (known && !fresh) return known;
     const answer = this.rest("GET", `collaborators/${encodeURIComponent(login)}/permission`).then(
       (text) => ["admin", "write"].includes(JSON.parse(text).permission),
       (error: Error) => {
