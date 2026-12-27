@@ -6,6 +6,9 @@ const FIX = `fs.writeFileSync("app.txt", "fixed\\n"); report("fixed");`;
 let world: World;
 beforeEach(() => {
   world = new World();
+  world.config(
+    '  verify: ["grep -q fixed app.txt || grep -q again app.txt"]\n  reply_and_resolve: true\n',
+  );
   world.agent(FIX);
 });
 afterEach(() => world.close());

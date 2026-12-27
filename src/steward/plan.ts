@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Decides, without side effects, whether Steward works on a pull request and on what.
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { StewardConfig } from "./config.js";
 import { type Comment, type PullRequest, checksOf } from "./github.js";
@@ -19,8 +20,17 @@ const pendingSchema = z.discriminatedUnion("kind", [
     ...waiting,
     kind: z.literal("reply"),
     thread: z.string(),
+    replyId: z.string().min(1).optional(),
     /** How many comments the thread had when the agent read it. */
-    seen: z.number(),
+    seen: z.number().int().positive(),
+    // Legacy records have no evidence. They remain readable, but cannot authorize a reply.
+    evidence: z
+      .object({
+        head: z.string().regex(/^[0-9a-f]{40}$/),
+        base: z.string().regex(/^[0-9a-f]{40}$/),
+        revision: z.string().regex(/^[0-9a-f]{64}$/),
+      })
+      .optional(),
     body: z.string(),
     resolve: z.boolean(),
   }),
@@ -29,6 +39,10 @@ const pendingSchema = z.discriminatedUnion("kind", [
     kind: z.literal("rerun"),
     run: z.number(),
     head: z.string(),
+    revision: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
     checks: z.array(z.string()),
   }),
 ]);
@@ -162,7 +176,7 @@ export function startsAlone(pr: PullRequest, config: StewardConfig): boolean {
 
 export type Item = { id: string; title: string; text: string } & (
   | { kind: "check"; job: number | null; run: number | null }
-  | { kind: "thread"; thread: string; comments: number }
+  | { kind: "thread"; thread: string; comments: number; revision: string }
   | { kind: "review" | "instruction" }
 );
 
@@ -208,6 +222,42 @@ const wanted = (author: Actor, config: StewardConfig, writers: ReadonlySet<strin
   return config.reviewer_comments && writers.has(author.login);
 };
 
+function revision(pr: PullRequest, config: StewardConfig, inputs: unknown[]): string {
+  const target = [pr.id, pr.headRefName, pr.baseRefName, pr.baseRef?.target.oid];
+  return createHash("sha256")
+    .update(JSON.stringify([target, config, inputs]))
+    .digest("hex");
+}
+
+/** Do not replay a rerun after a different attempt, a successful check, or a policy change. */
+export function rerunRevision(pr: PullRequest, config: StewardConfig, run: number): string {
+  const jobs = checkItems(pr, new Set()).flatMap((item) =>
+    item.kind === "check" && item.run === run ? [[item.id, item.title]] : [],
+  );
+  return revision(pr, config, [run, jobs]);
+}
+
+export function trustedComments(comments: Comment[], writers: ReadonlySet<string>) {
+  return comments.filter(({ author }) => isBot(author) || writers.has(author?.login ?? ""));
+}
+
+/** Keep a digest rather than copying reviewer text into the public record. */
+export function reviewRevision(
+  pr: PullRequest,
+  config: StewardConfig,
+  thread: Pick<PullRequest["reviewThreads"]["nodes"][number], "id" | "path">,
+  comments: Comment[],
+  writers: ReadonlySet<string>,
+): string {
+  const inputs = comments.map(({ id, body, author }) => [
+    id,
+    body,
+    loginOf(author),
+    writers.has(author?.login ?? ""),
+  ]);
+  return revision(pr, config, [thread.id, thread.path, inputs]);
+}
+
 function feedbackItems(
   pr: PullRequest,
   config: StewardConfig,
@@ -215,9 +265,7 @@ function feedbackItems(
 ): Item[] {
   const threads = pr.reviewThreads.nodes.flatMap((thread): Item[] => {
     // Text from people without write access never reaches the agent, and cannot hide a request.
-    const trusted = thread.comments.nodes.filter(
-      ({ author }) => isBot(author) || writers.has(author?.login ?? ""),
-    );
+    const trusted = trustedComments(thread.comments.nodes, writers);
     const last = trusted.at(-1);
     if (thread.isResolved || !last || own(last) || !wanted(last.author, config, writers)) return [];
     const text = trusted.map((entry) => `${loginOf(entry.author)}: ${entry.body}`).join("\n\n");
@@ -230,6 +278,7 @@ function feedbackItems(
         text,
         thread: thread.id,
         comments: thread.comments.nodes.length,
+        revision: reviewRevision(pr, config, thread, trusted, writers),
       },
     ];
   });

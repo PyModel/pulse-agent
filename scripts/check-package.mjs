@@ -39,6 +39,7 @@ for (const path of [
   "dist/shepherd-worker.js",
   "docs/consolidation.md",
   "docs/steward.md",
+  "docs/follow.md",
   "docs/policy/README.md",
   "examples/gate-input.example.json",
   "skills/pulse/SKILL.md",
@@ -77,12 +78,20 @@ if (
 ) {
   throw new Error("Pulse did not forward the engine arguments");
 }
+if (!cli("follow", "--help").includes("--expect-head")) throw new Error("Missing follow command");
 const listed = JSON.parse(cli("engine", "playbook", "--format", "json")).playbooks;
 if (listed.length !== playbooks.length || !listed.includes("CI failure triage")) {
   throw new Error("The PR playbook catalog is incomplete");
 }
 const skillSource = readFileSync(join(root, "skills/pulse/SKILL.md"), "utf8");
 const exportedSkill = cli("integrate", "--format", "skill");
+if (
+  !exportedSkill.includes(
+    "https://github.com/PyModel/pulse-agent/blob/eedb52c28e7b10de6e790f52ebd43717f9b9515c/docs/follow.md",
+  )
+) {
+  throw new Error("The standalone skill needs a portable follow guide link");
+}
 if (exportedSkill !== skillSource) {
   throw new Error("The bundled CLI skill differs from skills/pulse/SKILL.md");
 }

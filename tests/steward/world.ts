@@ -33,6 +33,8 @@ export const checkRun = (name: string, databaseId: number, conclusion: string | 
 export const thread = (id: string, comments: [author: object, body: string][]) => ({
   id,
   isResolved: false,
+  viewerCanReply: true,
+  viewerCanResolve: true,
   path: "app.txt",
   line: 1,
   comments: {
@@ -53,7 +55,9 @@ const save = () => fs.writeFileSync(file, JSON.stringify(state));
 const input = args.includes("--input") ? JSON.parse(fs.readFileSync(0, "utf8")) : {};
 const fail = (code) => { console.error("gh: refused (HTTP " + code + ")"); process.exit(1); };
 const sha = (ref) => execFileSync("git", ["-C", root + "/origin.git", "rev-parse", ref], { encoding: "utf8" }).trim();
-const me = { __typename: "User", login: state.viewer };
+const me = state.viewer.endsWith("[bot]")
+  ? { __typename: "Bot", login: state.viewer.slice(0, -5) }
+  : { __typename: "User", login: state.viewer };
 const page = (all, after, size = state.pageSize) => {
   const from = after ? Number(after) : 0, to = from + size;
   return { nodes: all.slice(from, to), pageInfo: { hasNextPage: to < all.length, endCursor: from < all.length ? String(Math.min(to, all.length)) : null } };
@@ -72,7 +76,7 @@ if (args[1] === "graphql") {
   const reply = (data) => console.log(JSON.stringify({ data }));
   if (query.includes("viewer{")) {
     const blob = (text) => (text === undefined ? null : { text });
-    reply({ viewer: { login: state.viewer, databaseId: 7 }, repository: { defaultBranchRef: { name: "main" },
+    reply({ viewer: { login: state.viewer, databaseId: 7 }, repository: { viewerPermission: state.permissions[state.viewer] === null ? null : state.permissions[state.viewer]?.toUpperCase(), defaultBranchRef: { name: "main" },
       config: blob(state.files[".pulse.yml"]), file0: blob(state.files[".claude/skills/steward/SKILL.md"]),
       file1: blob(state.files["AGENTS.md"]), file2: blob(state.files["CLAUDE.md"]) } });
   } else if (query.includes("pullRequests(")) {
@@ -87,7 +91,13 @@ if (args[1] === "graphql") {
     state.calls.push(call);
     if (call.startsWith("resolve")) found.isResolved = true;
     else found.comments.nodes.push({ id: v.id + "-" + found.comments.nodes.length, databaseId: 99, body: v.body, author: me });
-    save(); reply({});
+    if (state.stopAfterReply && call.startsWith("reply")) {
+      state.prs[1].comments.push({ id: "S", databaseId: state.nextId++, body: "/steward stop", author: { __typename: "User", login: "bob" } });
+    }
+    save();
+    if (state.dropResponse === call) fail(502);
+    if (call.startsWith("resolve")) reply({ resolveReviewThread: { thread: { id: found.id, isResolved: found.isResolved } } });
+    else reply({ addPullRequestReviewThreadReply: { comment: { id: found.comments.nodes.at(-1).id } } });
   } else {
     const pr = state.prs[v.number];
     const unknown = state.unknownReads-- > 0;
@@ -161,7 +171,10 @@ export class World {
     this.commit("feature", { "app.txt": "broken\n" });
     this.state = {
       viewer: "keeper",
-      files: { ".pulse.yml": "steward: { start: on }\n" },
+      files: {
+        ".pulse.yml":
+          'steward:\n  start: on\n  verify: ["grep -q fixed app.txt || grep -q again app.txt"]\n',
+      },
       permissions: { keeper: "admin", alice: "write", bob: "write", mallory: "read" },
       calls: [],
       nextId: 1000,
@@ -192,6 +205,8 @@ export class World {
       body: "",
       state: "OPEN",
       isDraft: false,
+      viewerCanEditFiles: true,
+      viewerCanLabel: true,
       isCrossRepository: false,
       mergeable: "MERGEABLE",
       mergeStateStatus: "CLEAN",

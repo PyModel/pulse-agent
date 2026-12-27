@@ -41,6 +41,9 @@ describe("starting and stopping", () => {
       pr.labelledBy = { "pulse-steward-watching": person("mallory") };
     });
     expect(world.run().first.status).toBe("skipped");
+    world.change(
+      (state) => (state.files[".pulse.yml"] = 'steward: { verify: ["grep -qx fixed app.txt"] }\n'),
+    );
     world.change((_, pr) => (pr.labelledBy = { "pulse-steward-watching": person("bob") }));
     expect(world.run().first.status).toBe("pushed");
   });
@@ -77,7 +80,11 @@ describe("starting and stopping", () => {
     failing();
     world.change((_, pr) => (pr.isDraft = true));
     expect(world.run().first.status).toBe("skipped");
-    world.change((state) => (state.files[".pulse.yml"] = "steward: { start: on-with-drafts }\n"));
+    world.change(
+      (state) =>
+        (state.files[".pulse.yml"] =
+          'steward: { start: on-with-drafts, verify: ["grep -qx fixed app.txt"] }\n'),
+    );
     expect(world.run().first.status).toBe("pushed");
   });
 
@@ -92,7 +99,7 @@ describe("starting and stopping", () => {
     expect(world.run().first.status).toBe("skipped");
     failing();
     expect(world.run().first.status).toBe("skipped");
-    world.config("  allow_auto_merge: true\n");
+    world.config('  allow_auto_merge: true\n  verify: ["grep -qx fixed app.txt"]\n');
     expect(world.run().first.status).toBe("pushed");
     expect(world.prompts()[0]).toContain("Use tabs.");
   });

@@ -2,6 +2,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseCIConfig } from "../core/ci-parser.js";
+import { LocalExecutor } from "../core/executor.js";
 import { applyFilter } from "../core/filter.js";
 import type { CIJob } from "../core/models.js";
 import { Runner } from "../core/runner.js";
@@ -20,6 +21,7 @@ export interface RepairPlan {
   driver: AgentDriver;
   repoRoot?: string;
   host?: string;
+  jobEnvironment?: NodeJS.ProcessEnv;
   beforeFix?: (signal: AbortSignal) => Promise<void>;
 }
 
@@ -160,7 +162,7 @@ export async function repair(snapshot: Snapshot, plan: RepairPlan, external: Abo
   const lost = new AbortController();
   const signal = AbortSignal.any([external, lost.signal]);
   const startDir = resolve(plan.repoRoot ?? process.cwd());
-  const env = editEnvironment();
+  const env = plan.jobEnvironment ?? editEnvironment();
   const toplevel = (
     await capture("git", ["rev-parse", "--show-toplevel"], signal, env, startDir)
   ).replace(/\n$/, "");
@@ -278,7 +280,14 @@ export async function repair(snapshot: Snapshot, plan: RepairPlan, external: Abo
         return outcome;
       },
     };
-    const report = await new Runner(root, driver, { maxAttempts: 2 }).run(jobs, false, signal);
+    const executor = plan.jobEnvironment
+      ? new LocalExecutor(root, undefined, plan.jobEnvironment)
+      : undefined;
+    const report = await new Runner(root, driver, { maxAttempts: 2 }, executor).run(
+      jobs,
+      false,
+      signal,
+    );
     signal.throwIfAborted();
     if (report.overallStatus !== "passed") {
       const phase = patch ? "Verification failed after edits" : "No verified repair";

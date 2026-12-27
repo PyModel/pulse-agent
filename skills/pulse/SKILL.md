@@ -47,9 +47,13 @@ Use whole seconds for `--wait`, up to 86400. The selected repair check also coun
 
 Use `pulse gate decide /path/to/evidence.json --verify-pr` to verify gate evidence against GitHub. Use `pulse gate policy-chain --root . path/to/file.ts` to inspect policy. Check readiness for automation with `pulse gate setup --repo . --ref origin/main`. Inspect historical outcomes with `pulse gate health --repo . --branch main` when those refs apply.
 
+## Follow one trusted PR
+
+Use `pulse follow OWNER/REPO NUMBER --plan /absolute/operator-plan.json --expect-head ORIGINAL_SHA` for one same-repository PR. Read [the follow guide](https://github.com/PyModel/pulse-agent/blob/eedb52c28e7b10de6e790f52ebd43717f9b9515c/docs/follow.md). Require an independent policy producer. Supply `--push AGENT` only with repair and branch publication authority. Supply `--merge METHOD` only with separate authority for this PR and its downstream effects. Never run another watcher or Steward on that PR. Resume with the same private plan and original SHA. Investigate uncertain writes before changing plans. Only `merged` confirms landing. A blocked or interrupted result can still have a pending mutation or a recorded merge.
+
 ## Hand over routine PR upkeep
 
-`pulse steward OWNER/REPO` pushes commits, comments and resolves threads on open PRs. Start it only when the user asks for unattended upkeep. Preview it with `--dry-run`. Do not run your own repair loop on a PR that has the `pulse-steward-watching` label. Comment `/steward stop` first, with permission to post. It never approves or merges.
+`pulse steward OWNER/REPO` requires trusted verification commands before repairs. It pushes commits and leaves threads open unless `reply_and_resolve` is enabled. Start it only when the user asks for unattended upkeep. Preview it with `--dry-run`. Do not run your own repair loop on a PR that has the `pulse-steward-watching` label. Comment `/steward stop` first, with permission to post. It never approves or merges.
 
 ## MCP and cleanup
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Repository settings for `pulse steward`, always read from the default branch.
+import { hasShellCommand } from "../util.js";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 
@@ -9,7 +10,7 @@ const bot = z
   .string()
   .transform((name) => name.replace(/^bot:(.+)$/, "$1[bot]"))
   .pipe(login.refine((name) => name.endsWith("[bot]"), "Expected a login that ends in [bot]"));
-const command = z.string().min(1).max(2000);
+const command = z.string().max(2000).refine(hasShellCommand, "Expected a command");
 
 export const StewardConfigSchema = z
   .object({
@@ -26,7 +27,7 @@ export const StewardConfigSchema = z
     checks: z.boolean().default(true),
     bot_findings: z.boolean().default(true),
     reviewer_comments: z.boolean().default(true),
-    reply_and_resolve: z.boolean().default(true),
+    reply_and_resolve: z.boolean().default(false),
     update_branch: z.enum(["behind", "conflicts", "never"]).default("conflicts"),
     mute: z.boolean().default(false),
     /** Shell commands that prepare and test the checkout before a push. They run the PR's code. */

@@ -33,6 +33,7 @@ describe("conflicts", () => {
   it("still records the merge when the branch keeps its own version", () => {
     world.onMain({ "app.txt": "two\n" });
     conflict();
+    world.config('  verify: ["grep -qx broken app.txt"]\n');
     world.agent(`fs.writeFileSync("app.txt", "broken\\n"); report("fixed");`);
     expect(world.run().first.status).toBe("pushed");
     expect(world.remote("show", "feature:app.txt")).toBe("broken");
@@ -52,6 +53,7 @@ describe("conflicts", () => {
   it("merges a clean base without the agent and keeps the merge apart from fixes", () => {
     world.onMain({ "new.txt": "new\n" });
     conflict();
+    world.config('  verify: ["grep -qx new new.txt"]\n');
     expect(world.run().first).toMatchObject({ status: "pushed", usd: 0 });
     expect(world.prompts()).toEqual([]);
     expect(world.remote("show", "feature:new.txt")).toBe("new");
@@ -73,7 +75,9 @@ describe("conflicts", () => {
     world.commit("feature", { "app.txt": "one\n", "lock.txt": "ours\n" });
     world.onMain({ "lock.txt": "theirs\n" });
     conflict();
-    world.config(`  regenerate: { lock.txt: "cat lock.txt > seen; echo rebuilt > lock.txt" }\n`);
+    world.config(
+      `  verify: ["grep -qx rebuilt lock.txt"]\n  regenerate: { lock.txt: "cat lock.txt > seen; echo rebuilt > lock.txt" }\n`,
+    );
     expect(world.run().first).toMatchObject({ status: "pushed", usd: 0 });
     expect(world.remote("show", "feature:lock.txt")).toBe("rebuilt");
     expect(world.remote("ls-tree", "--name-only", "feature")).not.toContain("seen");
@@ -83,7 +87,7 @@ describe("conflicts", () => {
     world.onMain({ "new.txt": "new\n" });
     world.change((_, pr) => (pr.mergeStateStatus = "BEHIND"));
     expect(world.run().first.status).toBe("watching");
-    world.config("  update_branch: behind\n");
+    world.config('  update_branch: behind\n  verify: ["grep -qx new new.txt"]\n');
     expect(world.run().first.status).toBe("pushed");
   });
 

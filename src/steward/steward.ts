@@ -24,9 +24,10 @@ import {
   newRecord,
   refusal,
   rerunId,
+  rerunRevision,
   startsAlone,
 } from "./plan.js";
-import { type Sent, sendPending } from "./publish.js";
+import { type Sent, pushBlock, sendPending } from "./publish.js";
 import { RoundError, type RoundResult, publicText, runRound } from "./work.js";
 
 export interface StewardOptions {
@@ -222,17 +223,25 @@ async function tend(context: Context, number: number): Promise<StewardResult> {
 
   let resent: Sent | null = null;
   if (record.pending.length > 0 && !context.dryRun) {
-    resent = await sendPending(github, pr, viewer.login, record, context.signal);
+    resent = await sendPending(context, pr, record);
     // Commands stay unread until the work that they ask for is saved too.
     const read = record.command;
     record.command = before;
     await session.save(WATCH_LINE);
     record.command = read;
     if (resent.gaveUp) await session.say(refusedText(resent));
+    if (resent.discarded.length)
+      return { pr: number, status: "failed", detail: resent.discarded.join("; ") };
   }
 
   const work = findWork(pr, config, record, writers, instructions);
   const idle = !work.merge && work.items.length === 0;
+  if (!idle && !config.verify.length)
+    return {
+      pr: number,
+      status: "failed",
+      detail: "Configure steward.verify on the default branch before running repairs",
+    };
   if (!idle && context.maxUsd !== undefined && context.spent.usd >= context.maxUsd) {
     // Nothing is saved, so the next run still sees every command.
     const detail = `This run reached its limit of $${context.maxUsd}`;
@@ -255,7 +264,7 @@ async function tend(context: Context, number: number): Promise<StewardResult> {
     await session.say(`I stopped working on this pull request. ${limit}`);
     return result;
   }
-  // A push restarts every check, so wait for the full picture unless a conflict blocks them.
+  // Wait for the full picture unless a conflict blocks the checks.
   const waiting = checksRunning(pr) && !work.merge && instructions.length === 0;
   if (idle || waiting) {
     if (!watching || unread.length > 0) await session.save(WATCH_LINE);
@@ -296,25 +305,10 @@ async function doRound(
   commandBefore: number,
 ): Promise<StewardResult> {
   const { github, repo, host, config, instructions, viewer, driver, model, signal } = context;
-  const { defaultBranch } = context;
   const { pr, record } = session;
   const { number } = pr;
   const command = record.command;
-  const recheck = async () => {
-    const now = await github.pullRequest(number);
-    if (now.state !== "OPEN") return "The pull request is closed";
-    if (now.headRefOid !== pr.headRefOid) return "Someone pushed in the meantime";
-    if (now.baseRefName !== pr.baseRefName) return "The base branch changed";
-    if (!hasLabel(now, WATCHING)) return "Someone removed the label";
-    const author = now.author && !isBot(now.author) ? now.author.login : null;
-    const canWrite = author !== null && (await github.canWrite(author, { fresh: true }));
-    const refused = refusal(now, config, defaultBranch, canWrite);
-    if (refused) return refused;
-    for (const { action, author } of newCommands(now, command)) {
-      if (action === "stop" && (await github.canWrite(author))) return `${author} stopped it`;
-    }
-    return null;
-  };
+  const recheck = () => pushBlock(context, pr, command);
   const all = [...(work.merge ? [work.mergeId] : []), ...work.items.map(({ id }) => id)];
   /** `unsolved` is null when the work stays open for the next look. */
   const finish = async (usd: number, unsolved: string[] | null) => {
@@ -371,11 +365,12 @@ async function doRound(
     const answers = sortAnswers(session, config, work, result);
     record.pending.push(...answers.pending);
     await finish(result.usd, answers.unsolved);
-    const { refused } = await publish(context, session, result, answers);
+    const { refused, discarded } = await publish(context, session, result, answers);
     const { pushed, summary: detail, usd } = result;
     if (pushed) return { pr: number, status: "pushed", detail, head: pushed, usd };
-    return refused.length > 0
-      ? { pr: number, status: "failed", detail: refused.join("; "), usd }
+    const blocked = [...refused, ...discarded];
+    return blocked.length > 0
+      ? { pr: number, status: "failed", detail: blocked.join("; "), usd }
       : { pr: number, status: "answered", detail, usd };
   } finally {
     // After Ctrl+C the shared signal is already aborted, so clean up with a short one of its own.
@@ -411,9 +406,11 @@ function sortAnswers(
     if (item.kind === "check" && outcome === "rerun") {
       const { run } = item;
       const again = run !== null && !record.handled.includes(rerunId(pr, title));
-      // A push starts every check again anyway.
+      // Old-head reruns cannot verify a new commit.
       if (pushed || again) {
-        sorted.notes.push(`- ${publicText(title)}: runs again. ${reply}`);
+        sorted.notes.push(
+          `- ${publicText(title)}: ${pushed ? "waiting for new CI" : "rerun requested"}. ${reply}`,
+        );
         if (pushed || run === null) continue;
         // GitHub refuses a second rerun while the first one is running, so ask once for each run.
         const known = reruns.get(run);
@@ -421,7 +418,8 @@ function sortAnswers(
         const ids = [...(known?.ids ?? []), id];
         const name = `Rerun of ${checks.join(", ")}`;
         const head = pr.headRefOid;
-        reruns.set(run, { kind: "rerun", title: name, ids, tries: 0, run, head, checks });
+        const revision = rerunRevision(pr, config, run);
+        reruns.set(run, { kind: "rerun", title: name, ids, tries: 0, run, head, checks, revision });
         continue;
       }
       sorted.unsolved.push(id);
@@ -429,13 +427,26 @@ function sortAnswers(
     if (item.kind !== "thread") {
       const fallback = fixed ? "fixed" : "needs a person";
       sorted.notes.push(`- ${publicText(title)}: ${reply || fallback}`);
-    } else if (config.reply_and_resolve) {
+    } else if (config.reply_and_resolve && pr.baseRef) {
       const commit = pushed && fixed ? ` (${pushed.slice(0, 7)})` : "";
       const text = reply || (fixed ? "Fixed." : "This needs a person.");
       const body = `${MARKER}\n${text}${commit}`;
       const { thread, comments: seen } = item;
       const waiting = { title, ids: [id], tries: 0 };
-      sorted.pending.push({ kind: "reply", ...waiting, thread, seen, body, resolve: fixed });
+      const evidence = {
+        head: pushed ?? pr.headRefOid,
+        base: pr.baseRef.target.oid,
+        revision: item.revision,
+      };
+      sorted.pending.push({
+        kind: "reply",
+        ...waiting,
+        thread,
+        seen,
+        body,
+        evidence,
+        resolve: fixed && !!pushed,
+      });
     }
   }
   sorted.pending.push(...reruns.values());
@@ -443,19 +454,18 @@ function sortAnswers(
 }
 
 async function publish(
-  { github, viewer, signal }: Context,
+  context: Context,
   session: Session,
   { summary, pushed }: RoundResult,
   { notes, unsolved }: Answers,
 ): Promise<Sent> {
   const { pr, record } = session;
-  let sent: Sent = { accepted: 0, refused: [], gaveUp: false };
+  let sent: Sent = { accepted: 0, refused: [], discarded: [], gaveUp: false };
   if (record.pending.length > 0) {
     try {
-      const now = await github.pullRequest(pr.number);
-      sent = await sendPending(github, now, viewer.login, record, signal);
+      sent = await sendPending(context, pr, record);
     } catch (error) {
-      signal.throwIfAborted();
+      context.signal.throwIfAborted();
       sent.refused.push(redact((error as Error).message));
     }
     await session.save(WATCH_LINE);
@@ -464,9 +474,10 @@ async function publish(
     pushed ? `Pushed ${pushed}. ${publicText(summary)}` : publicText(summary),
     notes.join("\n"),
     sent.refused.length > 0 && refusedText(sent),
+    sent.discarded.length > 0 && `Skipped stale work. ${publicText(sent.discarded.join("; "))}`,
     pushed && `To undo it, comment \`/steward stop\`, then revert ${pushed.slice(0, 7)}.`,
   ];
-  const quiet = unsolved.length === 0 && sent.refused.length === 0;
+  const quiet = unsolved.length === 0 && sent.refused.length === 0 && sent.discarded.length === 0;
   if (pushed || notes.length > 0 || !quiet) {
     await session.say(lines.filter(Boolean).join("\n\n"), quiet);
   }

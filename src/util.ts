@@ -181,3 +181,8 @@ export function createRedactor(): (text: string) => string {
 export function redact(text: string): string {
   return redactWithEnvValues(text, collectSensitiveEnvValues());
 }
+
+/** Ignore blank lines and shell comments when admitting a trusted verification plan. */
+export function hasShellCommand(text: string) {
+  return !text.includes("\0") && /^\s*[^#\s]/m.test(text);
+}

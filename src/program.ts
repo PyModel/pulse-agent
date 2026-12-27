@@ -7,6 +7,7 @@ import {
   parsePositiveInt,
 } from "./commands/cli-util.js";
 import { runDoctorCommand } from "./commands/doctor.js";
+import { registerFollow } from "./commands/follow.js";
 import { runGenerateCommand } from "./commands/generate.js";
 import { runHistoryCommand } from "./commands/history.js";
 import { runIntegrateCommand } from "./commands/integrate.js";
@@ -55,6 +56,7 @@ program
   .version(VERSION);
 
 registerPr(program);
+registerFollow(program);
 registerSteward(program);
 registerUpdate(program);
 
@@ -268,7 +270,7 @@ function requestedOutputFormat(argv: string[]): string {
     if (arg?.startsWith("--output=")) return arg.slice("--output=".length);
   }
   const sub = argv.slice(2).find((a) => !a.startsWith("-"));
-  if (sub === "pr" || sub === "gate") return "json";
+  if (sub === "pr" || sub === "gate" || sub === "follow") return "json";
   return "text";
 }
 

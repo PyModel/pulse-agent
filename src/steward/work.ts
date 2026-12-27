@@ -178,7 +178,8 @@ class Round {
   }
 
   async run(): Promise<RoundResult> {
-    const { pr, work } = this.input;
+    const { pr, work, config } = this.input;
+    if (!config.verify.length) this.fail("Configure steward.verify on the default branch");
     const { baseRefName, headRefName, headRefOid: head } = pr;
     await this.checkout();
     const { conflicts, stale } = work.merge ? await this.merge() : { conflicts: [], stale: [] };
@@ -188,11 +189,22 @@ class Round {
     const needsAgent = work.items.length > 0 || conflicts.length > 0;
     let commit = start;
     let problem = "";
+    const review = config.reply_and_resolve && work.items.some(({ kind }) => kind === "thread");
+    let edited = new Set<string>();
     for (let attempt = 1; attempt <= (needsAgent ? 2 : 1); attempt++) {
       if (problem) await this.renew(commit);
       if (needsAgent) report = await this.askAgent(conflicts, problem, attempt);
       commit = await this.commit(report, stale, commit !== start);
-      problem = commit === head ? "" : await this.check(conflicts);
+      if (commit === head) {
+        problem = "";
+        break;
+      }
+      await this.renew(commit);
+      if (review) {
+        const paths = await this.git(["diff", "--no-renames", "--name-only", "-z", start, commit]);
+        edited = new Set(paths.split("\0").filter(Boolean));
+      }
+      problem = await this.check(conflicts);
       if (!problem) break;
     }
     if (problem) this.fail(`The change did not pass. ${problem}`);
@@ -203,11 +215,23 @@ class Round {
     if (commit === head) {
       // Without a commit nothing was fixed, whatever the report says.
       const honest = items.map((item) =>
-        item.outcome === "fixed" ? { ...item, outcome: "needs_human" as const } : item,
+        item.outcome === "fixed" ? { ...item, outcome: "needs_human" as const, reply: "" } : item,
       );
       const stop = await this.input.recheck();
       if (stop) this.fail(stop, "changed");
       return { pushed: null, summary: report.summary, items: honest, usd };
+    }
+    if (review) {
+      // A passing suite and an unrelated edit cannot prove that a review finding was fixed.
+      for (const item of work.items) {
+        if (item.kind !== "thread") continue;
+        const answer = items.find(({ id }) => id === item.id);
+        const thread = pr.reviewThreads.nodes.find(({ id }) => id === item.thread);
+        if (answer?.outcome === "fixed" && (!thread || !edited.has(thread.path))) {
+          answer.outcome = "needs_human";
+          answer.reply = "";
+        }
+      }
     }
     await this.push(commit);
     return { pushed: commit, summary: report.summary, items, usd };
@@ -286,6 +310,8 @@ class Round {
     const problem = await this.online(remote, ["fetch", "--quiet", "--no-tags", this.url, ...refs]);
     if (problem) this.fail(problem, "retry");
     await this.newTree(remote, "+refs/heads/*:refs/remotes/origin/*", "refs/remotes/origin/head");
+    const base = (await this.git(["rev-parse", "refs/remotes/origin/base"])).trim();
+    if (base !== pr.baseRef?.target.oid) this.fail("The base branch changed", "changed");
     if ((await this.head()) !== pr.headRefOid) {
       this.fail("The branch changed before work started", "changed");
     }
@@ -302,7 +328,7 @@ class Round {
     await this.git(["checkout", "--quiet", "--detach", start]);
   }
 
-  /** Go on from `commit` in a new checkout, without anything that the tests left behind. */
+  /** Check the committed tree only. Discard anything the agent or tests left behind. */
   private async renew(commit: string): Promise<void> {
     const used = this.tree;
     await this.newTree(used, `+${RESULT_REF}:${RESULT_REF}`, RESULT_REF);

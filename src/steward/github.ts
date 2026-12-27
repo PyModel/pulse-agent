@@ -41,6 +41,8 @@ const pullRequest = z.object({
   body: z.string(),
   state: z.enum(["OPEN", "CLOSED", "MERGED"]),
   isDraft: z.boolean(),
+  viewerCanEditFiles: z.boolean(),
+  viewerCanLabel: z.boolean(),
   isCrossRepository: z.boolean(),
   mergeable: z.enum(["MERGEABLE", "CONFLICTING", "UNKNOWN"]),
   mergeStateStatus: z.string(),
@@ -63,6 +65,8 @@ const pullRequest = z.object({
       z.object({
         id: z.string(),
         isResolved: z.boolean(),
+        viewerCanReply: z.boolean(),
+        viewerCanResolve: z.boolean(),
         path: z.string(),
         line: z.number().nullable(),
         comments: commentPage,
@@ -93,6 +97,8 @@ export type Comment = z.infer<typeof comment>;
 export interface Viewer {
   login: string;
   email: string;
+  /** GitHub Apps have no repository role. Require explicit capabilities on the current PR. */
+  canWrite: boolean | null;
 }
 
 const COMMENT = "id databaseId body author{__typename login}";
@@ -100,6 +106,7 @@ const PULL_REQUEST = `query($owner:String!,$name:String!,$number:Int!,$after:Str
   $reviews:String,$threads:String){
   repository(owner:$owner,name:$name){pullRequest(number:$number){
     id number title body state isDraft isCrossRepository mergeable mergeStateStatus
+    viewerCanEditFiles viewerCanLabel
     headRefName headRefOid baseRefName baseRef{target{oid}} autoMergeRequest{enabledAt}
     author{__typename login} labels(first:100){nodes{name}} files(first:100){nodes{path}}
     timelineItems(itemTypes:[LABELED_EVENT],last:50){
@@ -107,7 +114,7 @@ const PULL_REQUEST = `query($owner:String!,$name:String!,$number:Int!,$after:Str
     comments(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{${COMMENT}}}
     reviews(first:100,after:$reviews){pageInfo{hasNextPage endCursor} nodes{${COMMENT} state}}
     reviewThreads(first:100,after:$threads){pageInfo{hasNextPage endCursor}
-      nodes{id isResolved path line
+      nodes{id isResolved viewerCanReply viewerCanResolve path line
         comments(first:50){pageInfo{hasNextPage endCursor} nodes{${COMMENT}}}}}
     commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100,after:$checks){
       pageInfo{hasNextPage endCursor}
@@ -118,13 +125,14 @@ const PULL_REQUEST = `query($owner:String!,$name:String!,$number:Int!,$after:Str
 const THREAD = `query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{
   comments(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{${COMMENT}}}}}}`;
 const REPOSITORY = `query($owner:String!,$name:String!){
-  viewer{login databaseId} repository(owner:$owner,name:$name){defaultBranchRef{name}
+  viewer{login databaseId} repository(owner:$owner,name:$name){viewerPermission defaultBranchRef{name}
     config:object(expression:"HEAD:.pulse.yml"){... on Blob{text}}
     ${INSTRUCTION_FILES.map((path, i) => `file${i}:object(expression:"HEAD:${path}"){... on Blob{text}}`).join("\n")}}}`;
 const OPEN = `query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){
   pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){
     pageInfo{hasNextPage endCursor} nodes{number}}}}`;
-const RESOLVE = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}";
+const RESOLVE =
+  "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}";
 const REPLY = `mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(
   input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}`;
 
@@ -191,7 +199,14 @@ export class GitHub {
     if (!repository?.defaultBranchRef) throw new Error("Repository not found or empty");
     const { login, databaseId } = viewer;
     return {
-      viewer: { login, email: `${databaseId}+${login}@users.noreply.${this.host}` },
+      viewer: {
+        login,
+        email: `${databaseId}+${login}@users.noreply.${this.host}`,
+        canWrite:
+          repository.viewerPermission === null
+            ? null
+            : ["WRITE", "MAINTAIN", "ADMIN"].includes(repository.viewerPermission),
+      },
       defaultBranch: repository.defaultBranchRef.name,
       files: {
         config: repository.config?.text ?? null,
@@ -237,7 +252,12 @@ export class GitHub {
         cursors[name] = list?.pageInfo.endCursor ?? cursors[name] ?? null;
       }
       last = await read(cursors);
-      if (last.headRefOid !== pr.headRefOid) throw new Error("The branch changed while reading it");
+      if (
+        last.headRefOid !== pr.headRefOid ||
+        last.baseRefName !== pr.baseRefName ||
+        last.baseRef?.target.oid !== pr.baseRef?.target.oid
+      )
+        throw new Error("The branch changed while reading it");
       pr.comments.nodes.push(...last.comments.nodes);
       pr.reviews.nodes.push(...last.reviews.nodes);
       pr.reviewThreads.nodes.push(...last.reviewThreads.nodes);
@@ -308,10 +328,14 @@ export class GitHub {
       if (!/HTTP 404/.test((error as Error).message)) throw error;
     }
   }
-  reply(thread: string, body: string) {
-    return this.graphql(REPLY, { id: thread, body });
+  async reply(thread: string, body: string): Promise<string> {
+    const data = await this.graphql(REPLY, { id: thread, body });
+    return z.string().min(1).parse(data?.addPullRequestReviewThreadReply?.comment?.id);
   }
-  resolve(thread: string) {
-    return this.graphql(RESOLVE, { id: thread });
+  async resolve(thread: string): Promise<void> {
+    const data = await this.graphql(RESOLVE, { id: thread });
+    const result = data?.resolveReviewThread?.thread;
+    if (result?.id !== thread || result.isResolved !== true)
+      throw new Error("GitHub did not confirm the resolution");
   }
 }
