@@ -305,11 +305,42 @@ printf '{"isDraft":false,"headRefOid":"${head}","reviews":[]}'
   it("surfaces only identifiers for review work", async () => {
     const result = await read({
       action: "triage",
-      triage: { threads: [{ id: "PRRT_123", body: "private comment" }] },
+      triage: {
+        threads: [{ id: "PRRT_123", body: "private comment" }],
+        firstLookComments: [{ id: "IC_123", body: "private minimized" }],
+        editedSummaries: [{ id: "PRR_456", body: "private summary" }],
+        reviewSummaryIds: ["PRR_789"],
+      },
     });
     expect(result.state).toBe("blocked");
     expect(result.reasons.join()).toContain("PRRT_123");
+    expect(result.reasons.join()).toContain("firstLookComments IC_123");
+    expect(result.reasons.join()).toContain("editedSummaries PRR_456");
+    expect(result.reasons.join()).toContain("reviewSummaryIds PRR_789");
     expect(JSON.stringify(result)).not.toContain("private comment");
+    expect(JSON.stringify(result)).not.toContain("private minimized");
+    expect(JSON.stringify(result)).not.toContain("private summary");
+
+    const escalated = await read({
+      action: "escalate",
+      escalate: {
+        triggers: ["triage-thrash"],
+        editedSummaries: [{ id: "PRR_999", body: "private escalated summary" }],
+      },
+    });
+    expect(escalated.state).toBe("blocked");
+    expect(escalated.reasons.join()).toContain("editedSummaries PRR_999");
+    expect(JSON.stringify(escalated)).not.toContain("private escalated summary");
+
+    const sorted = await read({
+      observation: { ...candidate, minimizedCommentIds: ["IC_2", "IC_1"] },
+    });
+    expect(sorted.state).toBe("green");
+    expect(sorted.evidence?.minimizedCommentIds).toEqual(["IC_1", "IC_2"]);
+
+    await expect(
+      read({ observation: { ...candidate, minimizedCommentIds: ["bad id with space"] } }),
+    ).rejects.toThrow();
   });
   it("offers a current failure for reproduction without passing raw logs", async () => {
     const result = await read({
@@ -515,6 +546,8 @@ it.each([
   "resolved",
   "resolvedOutdated",
   "minimized",
+  "minimizedComment",
+  "visibleComment",
   "stale",
   "skipped",
   "neutral",
@@ -548,6 +581,17 @@ it.each([
       const approval = {id:"PRR_12",author:{login:"reviewer"},state:"APPROVED",body:"",isMinimized:true};
       pr.latestReviews.nodes.push(approval);
       pr.approvedReviews.nodes.push(approval);
+    }
+    if(scenario==="minimizedComment"||scenario==="visibleComment") {
+      pr.comments.nodes.push({
+        id:scenario==="minimizedComment"?"IC_min1":"IC_vis1",
+        isMinimized:scenario==="minimizedComment",
+        viewerCanMinimize:true,
+        author:{login:"coderabbitai",__typename:"Bot"},
+        body:"private comment body",
+        url:"https://github.com/owner/repo/pull/42#issuecomment-1",
+        createdAt:"2024-01-01T00:00:00Z"
+      });
     }
     if(scenario==="failure"||scenario==="jobMismatch") {
       check.conclusion="FAILURE";
@@ -636,6 +680,20 @@ it.each([
   }
   if (scenario === "minimized") {
     expect(result.evidence).toMatchObject({ approvalIds: ["PRR_12"] });
+    return;
+  }
+  if (scenario === "minimizedComment") {
+    expect(result).toMatchObject({
+      state: "green",
+      evidence: { minimizedCommentIds: ["IC_min1"] },
+    });
+    expect(JSON.stringify(result)).not.toContain("private comment body");
+    return;
+  }
+  if (scenario === "visibleComment") {
+    expect(result.state).toBe("blocked");
+    expect(result.reasons.join()).toContain("IC_vis1");
+    expect(JSON.stringify(result)).not.toContain("private comment body");
     return;
   }
   if (scenario === "jobMismatch") {

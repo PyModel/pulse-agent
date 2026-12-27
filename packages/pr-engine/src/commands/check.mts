@@ -93,7 +93,7 @@ import {
   type BatchPartition,
 } from "../classify/apply.mts";
 import { EXIT, ShepherdError } from "../exit-codes.mts";
-import { partitionStatusThreads, reportIdentity } from "./check-identity.mts";
+import { partitionStatusFeedback, reportIdentity } from "./check-identity.mts";
 import { getEffectiveCwd } from "../execution-context.mts";
 import { computeKnownEventFloorUnix, computeLastEventAtUnix } from "./ready-delay-events.mts";
 import type {
@@ -419,7 +419,8 @@ async function runScopedCheck(
   const ruleSet = await loadClassifyRules(getEffectiveCwd(), config.standardRules);
   const classifyIndex = buildClassifyIndex(ruleSet, batchData);
   const partition = partitionBatch(classifyIndex, batchData);
-  const { threadsForTriage, resolvedThreads } = partitionStatusThreads(batchData.reviewThreads);
+  const { threadsForTriage, resolvedThreads, commentsForTriage, minimizedCommentIds } =
+    partitionStatusFeedback(batchData);
   const reviewThreads = stripSuppressedThreadReplies(
     threadsForTriage,
     partition.suppressedThreadReplyIds,
@@ -439,7 +440,7 @@ async function runScopedCheck(
   };
   const removedQueueChecks =
     asideCount > 0 ? mergedWithAside.failing.slice(-asideCount) : undefined;
-  const minimizedCommentCandidates = batchData.comments.filter(
+  const minimizedCommentCandidates = commentsForTriage.filter(
     (c) => c.isMinimized && !partition.suppressedCommentIds.has(c.id),
   );
   const deniedRuleAutoResolveCommentIds = new Set(
@@ -454,7 +455,7 @@ async function runScopedCheck(
     ),
   );
   const visibleCommentClassification = classifyVisibleComments(
-    batchData.comments.filter(
+    commentsForTriage.filter(
       (c) => !partition.suppressedCommentIds.has(c.id) || deniedRuleAutoResolveCommentIds.has(c.id),
     ),
     seenMap,
@@ -875,7 +876,7 @@ async function runScopedCheck(
     lastEventAtUnix === undefined ? computeKnownEventFloorUnix(batchData, merged) : undefined;
   const report = {
     pr: prNumber,
-    ...reportIdentity(batchData, resolvedThreads),
+    ...reportIdentity(batchData, resolvedThreads, minimizedCommentIds),
     ...(batchData.transport && { transport: batchData.transport }),
     ...(batchData.transport && transportReasonField()),
     ...(batchData.transportUnavailable && {

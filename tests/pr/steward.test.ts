@@ -408,6 +408,16 @@ it.each([
     },
     "changed",
   ],
+  [
+    "minimized comments",
+    {
+      evidence: {
+        ...evidence,
+        minimizedCommentIds: ["IC_1"],
+      },
+    },
+    "changed",
+  ],
   ["approval", { evidence: { ...evidence, approvalIds: ["PRR_2"] } }, "changed"],
 ] satisfies [string, Partial<Snapshot>, string][])(
   "does not return ready when the %s changes while the gate runs",

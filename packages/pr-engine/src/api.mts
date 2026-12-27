@@ -124,7 +124,10 @@ export type IterateInput = SingleIterateInput | MultiIterateInput;
 export type StatusInput = Pick<
   SingleIterateInput,
   "pr" | "merge" | "readyDelaySeconds" | "stallTimeoutSeconds" | "transport" | "instructions"
-> & { reportResolvedThreadsSeparately?: boolean };
+> & {
+  reportResolvedThreadsSeparately?: boolean;
+  reportMinimizedCommentsSeparately?: boolean;
+};
 
 /**
  * One aggregate tick over one native stack. `refs` is one stack number (or `owner/repo#N` naming
@@ -346,7 +349,10 @@ export function createPrShepherd(options: CreatePrShepherdOptions = {}): PrSheph
               format: "json",
             });
           }),
-        input?.reportResolvedThreadsSeparately === true,
+        {
+          reportResolvedThreadsSeparately: input?.reportResolvedThreadsSeparately === true,
+          reportMinimizedCommentsSeparately: input?.reportMinimizedCommentsSeparately === true,
+        },
       );
     return worker?.ghAuthHome ? withGhAuthHome(worker.ghAuthHome, read) : read();
   }

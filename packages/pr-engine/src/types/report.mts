@@ -88,6 +88,7 @@ export interface ShepherdReport {
     baseTipOid?: string;
     approvalIds: string[];
     resolvedThreads?: Array<{ id: string; isOutdated: boolean; commentIds: string[] }>;
+    minimizedCommentIds?: string[];
     latestReviewsIncomplete?: true;
   };
   /** Internal. True when this report was reused from the fingerprint cache. */

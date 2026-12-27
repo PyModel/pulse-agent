@@ -1,10 +1,15 @@
-import { isReadOnly, reportResolvedThreadsSeparately } from "../execution-context.mts";
+import {
+  isReadOnly,
+  reportMinimizedCommentsSeparately,
+  reportResolvedThreadsSeparately,
+} from "../execution-context.mts";
 import type { BatchPrData } from "../types.mts";
 
 type Threads = BatchPrData["reviewThreads"];
+type Comments = BatchPrData["comments"];
 type ResolvedThread = { id: string; isOutdated: boolean; commentIds: string[] };
 
-export function partitionStatusThreads(threads: Threads) {
+function partitionStatusThreads(threads: Threads) {
   const resolvedThreads: ResolvedThread[] = [];
   if (!reportResolvedThreadsSeparately()) return { threadsForTriage: threads, resolvedThreads };
   const threadsForTriage = threads.filter((thread) => {
@@ -19,7 +24,31 @@ export function partitionStatusThreads(threads: Threads) {
   return { threadsForTriage, resolvedThreads };
 }
 
-export function reportIdentity(data: BatchPrData, resolvedThreads: ResolvedThread[]) {
+function partitionStatusComments(comments: Comments) {
+  const minimizedCommentIds: string[] = [];
+  if (!reportMinimizedCommentsSeparately()) {
+    return { commentsForTriage: comments, minimizedCommentIds };
+  }
+  const commentsForTriage = comments.filter((comment) => {
+    if (comment.isMinimized !== true) return true;
+    minimizedCommentIds.push(comment.id);
+    return false;
+  });
+  return { commentsForTriage, minimizedCommentIds };
+}
+
+export function partitionStatusFeedback(data: Pick<BatchPrData, "reviewThreads" | "comments">) {
+  return {
+    ...partitionStatusThreads(data.reviewThreads),
+    ...partitionStatusComments(data.comments),
+  };
+}
+
+export function reportIdentity(
+  data: BatchPrData,
+  resolvedThreads: ResolvedThread[],
+  minimizedCommentIds: string[] = [],
+) {
   return {
     nodeId: data.nodeId,
     headSha: data.headRefOid,
@@ -29,6 +58,7 @@ export function reportIdentity(data: BatchPrData, resolvedThreads: ResolvedThrea
     ...(isReadOnly() && {
       observation: {
         ...(resolvedThreads.length > 0 && { resolvedThreads }),
+        ...(minimizedCommentIds.length > 0 && { minimizedCommentIds }),
         headRepoWithOwner: data.headRepoWithOwner,
         ...(data.baseRefOid && { baseRefOid: data.baseRefOid }),
         ...(data.baseTipOid && { baseTipOid: data.baseTipOid }),
