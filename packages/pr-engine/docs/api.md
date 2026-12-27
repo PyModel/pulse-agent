@@ -86,7 +86,7 @@ Every `IterateResult` carries `headSha`, the PR head commit that tick evaluated 
 
 For open PRs, the bundled read-only `status` method includes an `observation` from the same batch. It carries the head repository, recorded base OID, live base tip when available, and the IDs of the latest approvals, including minimized approvals. It flags incomplete reviewer lists. Completed checks include the check run or status context ID, event and matching job attempt when available. Compare these fields after a wait or local reproduction. A repeated workflow run ID alone cannot identify the same job attempt.
 
-The bundled `status` API accepts `reportResolvedThreadsSeparately: true` for stateless callers. The API returns resolved threads with known outdated status in `observation.resolvedThreads` with thread IDs, comment IDs and outdated flags. They do not block each new read. The default keeps them in first-look review. Unknown and unresolved threads retain the existing review rules.
+The bundled `status` API accepts `reportResolvedThreadsSeparately: true` and `reportMinimizedCommentsSeparately: true` for stateless callers. With `reportResolvedThreadsSeparately: true`, the API returns resolved threads with known outdated status in `observation.resolvedThreads` with thread IDs, comment IDs and outdated flags, without blocking each new read. With `reportMinimizedCommentsSeparately: true`, the API returns already-minimized PR comment IDs in `observation.minimizedCommentIds` without blocking each new read. The defaults keep both in first-look review. Unknown, unresolved, and visible items retain the existing review rules.
 
 The contract is read-only:
 

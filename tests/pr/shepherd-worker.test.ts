@@ -200,7 +200,7 @@ globalThis.fetch = async (url, init) => {
       `import { statSync, writeFileSync } from "node:fs";
 export function createPrShepherd(opts) {
   return {
-    async status({ pr }) {
+    async status({ pr, reportResolvedThreadsSeparately, reportMinimizedCommentsSeparately }) {
       const mode = statSync(opts.cwd).mode & 0o777;
       writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({
         cwdOpt: opts.cwd,
@@ -213,6 +213,8 @@ export function createPrShepherd(opts) {
         ghHost: process.env.GH_HOST,
         stateDir: process.env.PR_SHEPHERD_STATE_DIR,
         pr,
+        reportResolvedThreadsSeparately,
+        reportMinimizedCommentsSeparately,
       }));
       return { ok: true, body: "must-strip", logExcerpt: "must-strip" };
     },
@@ -237,6 +239,8 @@ export function createPrShepherd(opts) {
     expect(observed.ghToken).toBe("ghp_preserved_token_value");
     expect(observed.ghHost).toBe("ghe.example.com");
     expect(observed.stateDir).toBe(join(workDir, "state"));
+    expect(observed.reportResolvedThreadsSeparately).toBe(true);
+    expect(observed.reportMinimizedCommentsSeparately).toBe(true);
     // Isolated temp directory must be removed in finally.
     expect(existsSync(String(observed.cwdOpt))).toBe(false);
     // Parent env restored.

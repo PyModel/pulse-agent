@@ -8,6 +8,7 @@ import {
   count,
   identifier,
   mergeRequirements,
+  minimizedCommentIds,
   oid,
   resolvedThreads,
   reviewDecision,
@@ -32,7 +33,10 @@ const review = z.object({
   unresolvedThreads: ids,
   ambiguousComments: ids,
   firstLookThreads: ids,
+  firstLookComments: ids,
   firstLookSummaries: ids,
+  editedSummaries: ids,
+  reviewSummaryIds: z.array(identifier).optional(),
   triggers: z.array(name).optional(),
 });
 const providerError = z.object({
@@ -55,6 +59,7 @@ const status = z.object({
       headRepoWithOwner: z.string().refine(isValidGitHubRepo).nullable(),
       approvalIds: z.array(identifier),
       resolvedThreads: resolvedThreads.optional(),
+      minimizedCommentIds: minimizedCommentIds.optional(),
       latestReviewsIncomplete: z.boolean().optional(),
     })
     .optional(),
@@ -204,6 +209,9 @@ function snapshotData(result: Status, required: string[]) {
     required,
     approvalIds: [...(observation?.approvalIds ?? [])].sort(),
     ...(observation?.resolvedThreads && { resolvedThreads: observation.resolvedThreads }),
+    ...(observation?.minimizedCommentIds && {
+      minimizedCommentIds: observation.minimizedCommentIds,
+    }),
     requirements: result.mergeRequirements,
     reviewDecision: result.reviewDecision,
   };

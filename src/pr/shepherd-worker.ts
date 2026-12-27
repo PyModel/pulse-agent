@@ -31,7 +31,11 @@ const SENSITIVE_ENV_KEY_RE =
 export interface ShepherdApiModule {
   createPrShepherd(options: { transport: "graphql" | "auto"; cwd?: string }): {
     status(
-      input: { pr: string; reportResolvedThreadsSeparately: boolean },
+      input: {
+        pr: string;
+        reportResolvedThreadsSeparately: boolean;
+        reportMinimizedCommentsSeparately: boolean;
+      },
       worker?: { ghAuthHome: string },
     ): Promise<unknown>;
   };
@@ -147,7 +151,11 @@ async function openIsolatedShepherd(apiUrl: string) {
         client = mod.createPrShepherd({ transport: "graphql", cwd: emptyDir });
       }
       const result = await client.status(
-        { pr: prRef, reportResolvedThreadsSeparately: true },
+        {
+          pr: prRef,
+          reportResolvedThreadsSeparately: true,
+          reportMinimizedCommentsSeparately: true,
+        },
         worker,
       );
       return JSON.stringify(result, (key, value) => (REDACTED_KEYS.has(key) ? undefined : value));

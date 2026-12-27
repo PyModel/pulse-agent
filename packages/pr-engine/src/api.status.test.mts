@@ -236,6 +236,75 @@ describe("createPrShepherd().status", () => {
     expect(mutations()).toEqual([]);
   });
 
+  it("separates already-minimized PR comments only when reportMinimizedCommentsSeparately is set", async () => {
+    const minimizedComment = {
+      id: "IC_minimized",
+      isMinimized: true,
+      viewerCanMinimize: true,
+      author: { login: "coderabbitai", __typename: "Bot" },
+      body: "Review skipped",
+      createdAt: "2026-10-09T00:00:00Z",
+    };
+    raw = readyPr({ comments: { ...page, nodes: [minimizedComment] } });
+    await serveRaw();
+    const shepherd = createPrShepherd({ cwd, transport: "graphql" });
+
+    // Default preserves the first-look visibility invariant.
+    const defaultResult = await shepherd.status({ pr: REF, merge: true, readyDelaySeconds: 0 });
+    expect(defaultResult.action).toBe("triage");
+    expect(JSON.stringify(defaultResult)).toContain("IC_minimized");
+    expect(defaultResult.observation?.minimizedCommentIds).toBeUndefined();
+
+    // Stateless callers opt into separate minimized-comment reporting.
+    const separated = await shepherd.status({
+      pr: REF,
+      merge: true,
+      readyDelaySeconds: 0,
+      reportMinimizedCommentsSeparately: true,
+    });
+    expect(separated).toMatchObject({
+      action: "merge",
+      headSha: HEAD,
+      observation: { minimizedCommentIds: ["IC_minimized"] },
+    });
+    expect(listing(stateDir)).toEqual([]);
+    expect(mutations()).toEqual([]);
+
+    // Visible and unknown-minimization comments still block even when reportMinimizedCommentsSeparately is true.
+    raw = readyPr({
+      comments: {
+        ...page,
+        nodes: [
+          minimizedComment,
+          {
+            ...minimizedComment,
+            id: "IC_visible",
+            isMinimized: false,
+            body: "Please address this issue.",
+          },
+          {
+            ...minimizedComment,
+            id: "IC_unknown",
+            isMinimized: undefined,
+            body: "Unknown visibility state.",
+          },
+        ],
+      },
+    });
+    const withVisible = await shepherd.status({
+      pr: REF,
+      merge: true,
+      readyDelaySeconds: 0,
+      reportMinimizedCommentsSeparately: true,
+    });
+    expect(withVisible.action).toBe("triage");
+    expect(withVisible.observation?.minimizedCommentIds).toEqual(["IC_minimized"]);
+    expect(JSON.stringify(withVisible)).toContain("IC_visible");
+    expect(JSON.stringify(withVisible)).toContain("IC_unknown");
+    expect(listing(stateDir)).toEqual([]);
+    expect(mutations()).toEqual([]);
+  });
+
   it("rejects a prs selector", async () => {
     await serveRaw();
     await expect(createPrShepherd({ cwd }).status({ prs: [REF] } as never)).rejects.toThrow(

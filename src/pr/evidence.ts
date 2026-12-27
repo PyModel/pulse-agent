@@ -105,12 +105,16 @@ export const reviewDecision = z
 export const resolvedThreads = z
   .array(z.object({ id: identifier, isOutdated: z.boolean(), commentIds: z.array(identifier) }))
   .transform((threads) => [...threads].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)));
+export const minimizedCommentIds = z
+  .array(identifier)
+  .transform((ids) => [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
 export const evidenceSchema = z
   .object({
     checks: z.array(completedCheck),
     required: z.array(checkName),
     approvalIds: z.array(identifier),
     resolvedThreads: resolvedThreads.optional(),
+    minimizedCommentIds: minimizedCommentIds.optional(),
     requirements: mergeRequirements.optional(),
     reviewDecision,
   })

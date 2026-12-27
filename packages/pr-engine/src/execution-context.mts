@@ -5,6 +5,12 @@ interface ExecutionContext {
   /** Set by the library `status` method: no GitHub mutation and no local state write. */
   readOnly?: boolean;
   reportResolvedThreadsSeparately?: boolean;
+  reportMinimizedCommentsSeparately?: boolean;
+}
+
+interface ReadOnlyOptions {
+  reportResolvedThreadsSeparately?: boolean;
+  reportMinimizedCommentsSeparately?: boolean;
 }
 
 const executionContext = new AsyncLocalStorage<ExecutionContext>();
@@ -23,15 +29,24 @@ export function runWithExecutionCwd<T>(cwd: string | undefined, work: () => T): 
  * Runs work in a read-only scope: state writes, deletes and directory creation become no-ops,
  * and the HTTP layer refuses GitHub mutations. Composes with `runWithExecutionCwd` in either order.
  */
-export function runReadOnly<T>(work: () => T, reportResolvedThreadsSeparately = false): T {
+export function runReadOnly<T>(work: () => T, options: ReadOnlyOptions = {}): T {
   return executionContext.run(
-    { ...executionContext.getStore(), readOnly: true, reportResolvedThreadsSeparately },
+    {
+      ...executionContext.getStore(),
+      readOnly: true,
+      reportResolvedThreadsSeparately: options.reportResolvedThreadsSeparately === true,
+      reportMinimizedCommentsSeparately: options.reportMinimizedCommentsSeparately === true,
+    },
     work,
   );
 }
 
 export function reportResolvedThreadsSeparately(): boolean {
   return executionContext.getStore()?.reportResolvedThreadsSeparately === true;
+}
+
+export function reportMinimizedCommentsSeparately(): boolean {
+  return executionContext.getStore()?.reportMinimizedCommentsSeparately === true;
 }
 
 /** True inside `runReadOnly`. */
