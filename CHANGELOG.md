@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/PyModel/pulse-agent/compare/v0.4.0...v0.5.0) (2026-12-27)
+
+
+### Fixed
+
+* **pr:** separate minimized comments in stateless status reads ([#14](https://github.com/PyModel/pulse-agent/issues/14)) ([@elkaix](https://github.com/elkaix)) ([8732b72](https://github.com/PyModel/pulse-agent/commit/8732b72847393fb569e8e358d98b47972d0e380a))
+
 ## [0.4.0](https://github.com/PyModel/pulse-agent/compare/v0.3.0...v0.4.0) (2026-12-27)
 
 
