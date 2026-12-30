@@ -57,6 +57,8 @@ pulse pr owner/repository 123
 
 The first read reports the head SHA, checks, review blockers, and missing evidence. Green checks alone return `gate_required`.
 
+The isolated monitor ignores CodeRabbit’s bot-authored walkthrough on the PR conversation. Human copies, unresolved threads, and separate review summaries still require review. `pulse pr` has no local acknowledgment across runs. After you review a summary, an authorized reviewer can minimize it on GitHub. This hides the whole summary, including later edits while minimized. Leave it visible to keep checking for edits.
+
 For unattended monitoring, set `HEAD_SHA` to the full lowercase SHA you reviewed. Replace `Verify` with an exact check name.
 
 ```sh
