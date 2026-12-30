@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/PyModel/pulse-agent/compare/v0.5.0...v0.6.0) (2026-12-30)
+
+
+### Fixed
+
+* **pr:** recognize CodeRabbit walkthroughs in isolated monitoring ([#19](https://github.com/PyModel/pulse-agent/issues/19)) ([@elkaix](https://github.com/elkaix)) ([b650056](https://github.com/PyModel/pulse-agent/commit/b65005697ed91d50c29cc21ba15e35d45b5bc8a2))
+
 ## [0.5.0](https://github.com/PyModel/pulse-agent/compare/v0.4.0...v0.5.0) (2026-12-29)
 
 
