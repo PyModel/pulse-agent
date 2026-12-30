@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Isolated PR Shepherd status worker (one-shot CLI and persistent `--session` NDJSON mode).
 // Self-contained (node:* imports only) so Node 24 can execute src/pr/shepherd-worker.ts directly.
-import { chmodSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -148,6 +148,12 @@ async function openIsolatedShepherd(apiUrl: string) {
     try {
       if (!client) {
         const mod = (await import(resolveImportSpecifier(apiUrl))) as ShepherdApiModule;
+        // Keep the monitor read-only and independent of checkout and user classification rules.
+        writeFileSync(
+          join(emptyDir, ".pr-shepherdrc.yml"),
+          "version: 1\nclassify:\n  standard:\n    coderabbit-walkthrough: true\n",
+          { flag: "wx", mode: 0o600 },
+        );
         client = mod.createPrShepherd({ transport: "graphql", cwd: emptyDir });
       }
       const result = await client.status(

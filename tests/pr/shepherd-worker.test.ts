@@ -60,9 +60,10 @@ describe("shepherd-worker isolation, rate-limit handling, and redacted diagnosti
     { platform: "darwin", envToken: true },
     { platform: "darwin", envToken: false },
     { platform: "linux", envToken: false },
+    { platform: "linux", envToken: true, human: true },
   ])(
     "isolates config and classification while authenticating on $platform (envToken=$envToken)",
-    async ({ platform, envToken }) => {
+    async ({ platform, envToken, human }) => {
       const evilRepo = join(workDir, "evil-repo");
       const evilHome = join(workDir, "evil-home");
       const sentinelRepo = join(workDir, "pwned-repo.txt");
@@ -121,6 +122,11 @@ const commit = {
   checkSuites: { pageInfo: { hasNextPage: false }, nodes: [{ id: "CS_1", ...finished, workflowRun: null }] },
 };
 const pr = makeRawPr({
+  comments: { pageInfo: { hasNextPage: false }, nodes: [{
+    id: "IC_walkthrough", author: { login: "coderabbitai", __typename: ${human ? '"User"' : '"Bot"'} },
+    body: "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->No actionable comments were generated in the recent review.",
+    createdAt: "2026-10-09T00:00:00Z", isMinimized: false, viewerCanMinimize: true,
+  }] },
   headRefOid: oid,
   baseRef: { rules: { pageInfo: { hasNextPage: false }, nodes: [] } },
   commits: { totalCount: 1, nodes: [{ commit }] },
@@ -131,7 +137,10 @@ globalThis.fetch = async (url, init) => {
   if (new Headers(init.headers).get("Authorization") !== "Bearer offline-fixture")
     throw new Error("Unexpected authorization");
   const path = new URL(url).pathname;
-  if (path === "/graphql") return Response.json(makeResponse(pr, "me"));
+  if (path === "/graphql") {
+    if (/\\bmutation\\b/.test(JSON.parse(init.body).query)) throw new Error("Unexpected mutation");
+    return Response.json(makeResponse(pr, "me"));
+  }
   if (path === "/repos/owner/repo/pulls/42") {
     return Response.json({ state: "open", draft: false, mergeable: true, mergeable_state: "clean", number: 42, head: { sha: oid } });
   }
@@ -177,7 +186,7 @@ globalThis.fetch = async (url, init) => {
       const payload = JSON.parse(result.stdout) as { repo: string; pr: number; status: string };
       expect(payload.repo).toBe("owner/repo");
       expect(payload.pr).toBe(42);
-      expect(payload.status).toBe("READY");
+      expect(payload.status).toBe(human ? "UNRESOLVED_COMMENTS" : "READY");
       expect(existsSync(sentinelRepo)).toBe(false);
       expect(existsSync(sentinelHome)).toBe(false);
     },
